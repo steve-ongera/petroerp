@@ -281,7 +281,7 @@ function AccountModal({ row, accounts, companyParams, onClose, onSaved }) {
           </Field>
           <Field label="Parent account">
             <select className="form-select" value={form.parent || ''} onChange={set('parent')}>
-              <option value="">� none �</option>
+              <option value=""> none </option>
               {parents.map((a) => <option key={a.id} value={a.id}>{a.code} · {a.name}</option>)}
             </select>
           </Field>

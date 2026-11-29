@@ -561,7 +561,7 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
         {po && (
           <div className="alert alert-info mt-3 mb-0" role="status">
             <div>
-              <strong>{po.reference}</strong> · {po.supplier_label || po.supplier} · {po.currency || 'functional currency'} �
+              <strong>{po.reference}</strong> · {po.supplier_label || po.supplier} · {po.currency || 'functional currency'} 
               payment terms {po.payment_terms_days} days · order total {fmtMoney(po.total, po.currency)}
             </div>
           </div>

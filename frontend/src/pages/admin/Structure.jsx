@@ -284,7 +284,7 @@ function StructureModal({ kind, row, branches, companyParams, onClose, onSaved }
           ) : (
             <Field label="Branch" span>
               <select className="form-select" value={form.branch} onChange={set('branch')}>
-                <option value="">� none �</option>
+                <option value=""> none </option>
                 {branches.map((b) => <option key={b.id} value={b.id}>{b.code} · {b.name}</option>)}
               </select>
             </Field>

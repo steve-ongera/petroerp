@@ -9,7 +9,7 @@
  * and which ones are still missing for the selected company. Click a missing key to map it.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp, useAuth } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import Modal from '../../components/Modal';
 import Field from '../../components/Field';
@@ -44,7 +44,17 @@ const HINT = {
 const SUGGESTED_KEYS = REQUIRED.flatMap((g) => g.keys);
 
 export default function AccountMappings() {
-  const { companyParams, activeCompanyObj, notify } = useApp();
+  const app = useApp();
+  const auth = useAuth();
+  const { companyParams, activeCompanyObj, notify } = app;
+  const companies = app.companies || auth.user?.companies || [];
+
+  // Company used on this page: the one in the top bar, else the one picked here, else the only one the user has.
+  const topCompany = companyParams()?.company || activeCompanyObj?.id || '';
+  const [pickedCompany, setPickedCompany] = useState('');
+  const companyId = String(topCompany || pickedCompany || (companies.length === 1 ? companies[0].id : '') || '');
+  const companyObj = companies.find((c) => String(c.id) === companyId) || activeCompanyObj || null;
+
   const [rows, setRows] = useState([]);
   const [accounts, setAccounts] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -54,16 +64,17 @@ export default function AccountMappings() {
   const [showList, setShowList] = useState(true);
 
   const load = useCallback(async () => {
+    if (!companyId) { setRows([]); setAccounts([]); setLoading(false); return; }
     setLoading(true); setError('');
     try {
       const [m, a] = await Promise.all([
-        api.accountMappings.listAll({ ...companyParams(), ordering: 'key' }),
-        api.accounts.listAll({ ...companyParams(), ordering: 'code' }),
+        api.accountMappings.listAll({ company: companyId, ordering: 'key' }),
+        api.accounts.listAll({ company: companyId, ordering: 'code' }),
       ]);
       setRows(m); setAccounts(a);
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [companyParams]);
+  }, [companyId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -117,7 +128,7 @@ export default function AccountMappings() {
           <div className="page-header__text">
             <h1 className="page-title">Account mappings</h1>
             <p className="page-subtitle">
-              System keys → GL accounts{activeCompanyObj ? ` · ${activeCompanyObj.name}` : ''}
+              System keys → GL accounts{companyObj ? ` · ${companyObj.name}` : ''}
             </p>
           </div>
         </div>
@@ -136,9 +147,22 @@ export default function AccountMappings() {
         </div>
       )}
 
-      {!companyParams()?.company && (
-        <div className="alert alert-warning" role="alert">
-          Select a company in the top bar. Mappings are saved per company.
+      {!topCompany && (
+        <div className="alert alert-info" role="group" aria-label="Company">
+          <i className="bi bi-building" aria-hidden="true"></i>
+          <span style={{ flex: 1 }}>
+            Mappings are saved per company. {companyId ? 'Showing' : 'Choose'} the company to work on:
+          </span>
+          <select
+            className="form-select"
+            style={{ maxWidth: '18rem' }}
+            value={companyId}
+            onChange={(e) => setPickedCompany(e.target.value)}
+            aria-label="Company"
+          >
+            <option value="">Select company...</option>
+            {companies.map((c) => <option key={c.id} value={c.id}>{c.code ? `${c.code} — ` : ''}{c.name}</option>)}
+          </select>
         </div>
       )}
 
@@ -276,7 +300,7 @@ export default function AccountMappings() {
         <MappingModal
           row={editing}
           accounts={accounts}
-          companyId={companyParams()?.company || activeCompanyObj?.id}
+          companyId={companyId}
           onClose={() => setEditing(null)}
           onSaved={() => { setEditing(null); notify('Mapping saved.', 'success'); load(); }}
         />
@@ -300,7 +324,7 @@ function MappingModal({ row, accounts, companyId, onClose, onSaved }) {
 
   const submit = async (e) => {
     e.preventDefault(); setError(''); setFieldErr({});
-    if (!companyId) { setError('Select a company in the top bar first.'); return; }
+    if (!companyId) { setError('Choose a company at the top of the page first.'); return; }
     setBusy(true);
     try {
       const body = { key: form.key.trim().toUpperCase(), account: Number(form.account), company: Number(companyId) };

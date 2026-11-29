@@ -496,7 +496,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
                   className="form-select" value={invoice ? String(invoice.id) : ''} disabled={loadingData}
                   onChange={(e) => chooseInvoice(invoices.find((i) => String(i.id) === e.target.value) || null)}
                 >
-                  <option value="">{loadingData ? 'Loading...' : '� none �'}</option>
+                  <option value="">{loadingData ? 'Loading...' : ' none '}</option>
                   {invoices.map((i) => (
                     <option key={i.id} value={i.id}>
                       {i.reference} · {i.supplier_label || i.supplier} · {i.supplier_invoice_no} · owes {fmtMoney(i.outstanding, i.currency)}
@@ -511,7 +511,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
             {invoice && (
               <div className="alert alert-info mt-3 mb-0" role="status">
                 <div>
-                  <strong>{invoice.reference}</strong> · due {invoice.due_date || '—'} · total {fmtMoney(invoice.total, invoice.currency)} �
+                  <strong>{invoice.reference}</strong> · due {invoice.due_date || '—'} · total {fmtMoney(invoice.total, invoice.currency)} 
                   paid {fmtMoney(invoice.amount_paid, invoice.currency)} · outstanding <strong>{fmtMoney(invoice.outstanding, invoice.currency)}</strong>
                 </div>
               </div>

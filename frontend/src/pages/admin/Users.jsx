@@ -291,7 +291,7 @@ function UserModal({ row, roles, companies, onClose, onSaved }) {
           </Field>
           <Field label="Role" err={fieldErr.role}>
             <select className="form-select" value={form.role} onChange={set('role')}>
-              <option value="">� none �</option>
+              <option value=""> none </option>
               {roles.map((r) => <option key={r.id} value={r.id}>{r.code} · {r.name}</option>)}
             </select>
           </Field>

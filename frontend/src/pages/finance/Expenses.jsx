@@ -331,7 +331,7 @@ function ExpenseModal({ row, cats, suppliers, bankAccounts, currencies, companyP
             </Field>
             <Field label="Supplier">
               <select className="form-select" value={form.supplier} onChange={set('supplier')}>
-                <option value="">� none �</option>
+                <option value=""> none </option>
                 {suppliers.map((s) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
               </select>
             </Field>

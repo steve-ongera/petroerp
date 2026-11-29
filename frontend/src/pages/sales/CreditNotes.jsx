@@ -310,7 +310,7 @@ function CreditNoteModal({ row, companyParams, onClose, onSaved }) {
           </Field>
           <Field label="Restock tank">
             <select className="form-select" value={form.restock_tank} onChange={set('restock_tank')}>
-              <option value="">� do not restock �</option>
+              <option value=""> do not restock </option>
               {tanks.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
             </select>
           </Field>

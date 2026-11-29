@@ -1,7 +1,7 @@
 /**
- * Purchase order detail · header, lines, actions.
+ * Purchase order detail · header, lines, additional estimated costs, actions.
  * Endpoints:
- *   /purchase-orders/:id/             (detail + lines, PUT while DRAFT)
+ *   /purchase-orders/:id/             (detail + lines + costs + landed_cost, PUT while DRAFT)
  *   /purchase-orders/:id/submit/
  *   /purchase-orders/:id/receive/     { line, tank, observed_volume, standardized_volume?, temperature_c?, density?,
  *                                       receipt_date?, delivery_note?, vehicle_reg? }
@@ -10,12 +10,16 @@
  *   /approvals/?doc_type=PurchaseOrder&status=PENDING   (finds the pending request while AWAITING_APPROVAL)
  *   /approvals/:id/approve/  /approvals/:id/reject/     { comment }
  *
- * Route can be either .../purchase-orders/:id or .../purchase-orders/new ? if no id, show create form.
+ * Route can be either .../purchase-orders/:id or .../purchase-orders/new — if no id, show create form.
  *
  * The same form (POForm) is used to create a PO and to edit one that is still DRAFT.
  * On create, an APPROVED requisition can be picked: its company, product, quantity and required date
  * pre-fill the form, and everything stays editable. The server marks the requisition CONVERTED on save.
  * The company is always sent explicitly and cannot be changed once the PO exists.
+ *
+ * Additional estimated costs (transport, customs, road use, other) are captured as editable rows after the lines.
+ * The server returns `landed_cost` (product subtotal + costs, per litre, per line). Estimates only: they are not
+ * posted to the ledger and do not change the stock value.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -32,8 +36,26 @@ const fmtMoney = (n, c = '') => {
   const x = Number(n);
   return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
+const fmtRate = (n, c = '') => {
+  if (n == null || n === '') return '—';
+  const x = Number(n);
+  return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 4 })}`;
+};
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const emptyLine = () => ({ product: '', quantity: '', unit_price: '', tax_code: '' });
+const emptyCost = () => ({
+  category: 'TRANSPORT', description: '', payee: '', amount: '', currency: '', tax_code: '', allocation_method: 'LITRES',
+});
+
+const COST_CATEGORIES = [
+  ['TRANSPORT', 'Transport fee'],
+  ['CUSTOMS', 'Customs duties'],
+  ['ROAD_USE', 'Road use charges'],
+  ['OTHER', 'Other costs'],
+];
+const catLabel = (c) => (COST_CATEGORIES.find(([k]) => k === c) || [, c])[1];
+const ALLOCATION = [['LITRES', 'By litres'], ['VALUE', 'By value']];
+const allocLabel = (a) => (ALLOCATION.find(([k]) => k === a) || [, a])[1];
 
 export default function PurchaseOrderDetail() {
   const { id } = useParams();
@@ -91,6 +113,12 @@ function POForm({ po, onSaved, onCancel }) {
       product: String(l.product), quantity: l.quantity, unit_price: l.unit_price, tax_code: l.tax_code || '',
     }))
     : [emptyLine()]));
+  const [costs, setCosts] = useState(() => (isEdit
+    ? (po.costs || []).map((c) => ({
+      category: c.category, description: c.description || '', payee: c.payee || '', amount: c.amount,
+      currency: c.currency || '', tax_code: c.tax_code || '', allocation_method: c.allocation_method || 'LITRES',
+    }))
+    : []));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
@@ -131,6 +159,7 @@ function POForm({ po, onSaved, onCancel }) {
   }, [company]);
 
   const setLine = (i, k, v) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
+  const setCost = (i, k, v) => setCosts((cs) => cs.map((c, j) => (j === i ? { ...c, [k]: v } : c)));
 
   const changeCompany = (value) => {
     setCompany(value);
@@ -151,6 +180,18 @@ function POForm({ po, onSaved, onCancel }) {
     setForm((f) => ({ ...f, expected_loading_date: f.expected_loading_date || r.required_date || '' }));
   };
 
+  // ---- live landed-cost preview (costs in another currency are converted by the server on save)
+  const poCurrency = form.currency || myCompanies.find((c) => String(c.id) === String(company))?.currency || '';
+  const num = (v) => Number(v) || 0;
+  const productTotal = lines.reduce((a, l) => a + num(l.quantity) * num(l.unit_price), 0);
+  const litres = lines.reduce((a, l) => a + num(l.quantity), 0);
+  const sameCcy = (c) => !c.currency || c.currency === poCurrency;
+  const extra = costs.filter(sameCcy).reduce((a, c) => a + num(c.amount), 0);
+  const foreign = costs.filter((c) => num(c.amount) > 0 && !sameCcy(c)).length;
+  const landed = productTotal + extra;
+  const perLitre = litres ? landed / litres : 0;
+  const basePerLitre = litres ? productTotal / litres : 0;
+
   const submit = async (e) => {
     e.preventDefault();
     if (!company) { setError('Select the company (legal entity) for this purchase order.'); return; }
@@ -162,6 +203,12 @@ function POForm({ po, onSaved, onCancel }) {
         lines: lines.filter((l) => l.product && l.quantity && l.unit_price).map((l) => ({
           product: l.product, quantity: l.quantity, unit_price: l.unit_price,
           ...(l.tax_code ? { tax_code: l.tax_code } : {}),
+        })),
+        // Rows without an amount are ignored. Sending [] on edit clears the costs.
+        costs: costs.filter((c) => c.amount !== '' && num(c.amount) > 0).map((c) => ({
+          category: c.category, description: c.description, payee: c.payee, amount: c.amount,
+          tax_code: c.tax_code, allocation_method: c.allocation_method,
+          ...(c.currency ? { currency: c.currency } : {}),
         })),
       };
       if (!body.lines.length) { setError('Add at least one line with product, quantity and unit price.'); setBusy(false); return; }
@@ -195,7 +242,6 @@ function POForm({ po, onSaved, onCancel }) {
     <div>
       <div className="page-header">
         <div className="page-header__lead">
-          
           <div className="page-header__text">
             <h1 className="page-title">{isEdit ? `Edit ${po.reference}` : 'New purchase order'}</h1>
             <p className="page-subtitle">
@@ -232,7 +278,7 @@ function POForm({ po, onSaved, onCancel }) {
                 <Field label="Approved requisition" err={fieldErr.requisition} span>
                   <>
                     <select className="form-select" value={requisition} onChange={(e) => pickRequisition(e.target.value)}>
-                      <option value="">� None (enter the order manually) �</option>
+                      <option value="">None (enter the order manually)</option>
                       {requisitions.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.reference} · {r.product_label || r.product} · {Number(r.quantity).toLocaleString()} L
@@ -351,6 +397,95 @@ function POForm({ po, onSaved, onCancel }) {
           </div>
         </section>
 
+        {/* ---------- additional estimated costs (landing and delivery) */}
+        <section className="page-card">
+          <SectionHeader
+            first
+            icon="bi-truck"
+            title="Additional estimated costs"
+            subtitle="Landing and delivery expenses: transport, customs, road use and other"
+          >
+            <button type="button" className="btn btn-sm btn-secondary" onClick={() => setCosts((cs) => [...cs, emptyCost()])}>
+              <i className="bi bi-plus-lg"></i> Add cost
+            </button>
+          </SectionHeader>
+
+          {costs.length === 0 ? (
+            <SectionBody>
+              <p className="text-muted-soft mb-0" style={{ fontSize: '0.8125rem' }}>
+                No additional costs. Use Add cost for each charge you expect to pay to get the fuel to its destination.
+                You can add several rows of the same type (for example two transport charges).
+              </p>
+            </SectionBody>
+          ) : (
+            <div className="table-wrap">
+              <div className="table-responsive">
+                <table className="table mb-0">
+                  <thead>
+                    <tr>
+                      <th style={{ minWidth: '10rem' }}>Cost category</th>
+                      <th style={{ minWidth: '12rem' }}>Description</th>
+                      <th style={{ minWidth: '11rem' }}>Supplier / payee</th>
+                      <th className="text-right" style={{ minWidth: '8rem' }}>Amount</th>
+                      <th style={{ minWidth: '7rem' }}>Currency</th>
+                      <th style={{ minWidth: '6rem' }}>Tax code</th>
+                      <th style={{ minWidth: '8rem' }}>Allocation</th>
+                      <th style={{ width: '3rem' }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {costs.map((c, i) => (
+                      <tr key={i}>
+                        <td>
+                          <select className="form-select" value={c.category} onChange={(e) => setCost(i, 'category', e.target.value)}>
+                            {COST_CATEGORIES.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                          </select>
+                        </td>
+                        <td><input className="form-control" value={c.description} onChange={(e) => setCost(i, 'description', e.target.value)} placeholder="Explanation of the charge" /></td>
+                        <td><input className="form-control" value={c.payee} onChange={(e) => setCost(i, 'payee', e.target.value)} placeholder="Who is paid" /></td>
+                        <td><input type="number" step="0.01" min="0" className="form-control num" value={c.amount} onChange={(e) => setCost(i, 'amount', e.target.value)} /></td>
+                        <td>
+                          <select className="form-select" value={c.currency} onChange={(e) => setCost(i, 'currency', e.target.value)}>
+                            <option value="">{poCurrency ? `${poCurrency} (order)` : 'Order currency'}</option>
+                            {currencies.filter((x) => x.code !== poCurrency).map((x) => <option key={x.code} value={x.code}>{x.code}</option>)}
+                          </select>
+                        </td>
+                        <td><input className="form-control" value={c.tax_code} onChange={(e) => setCost(i, 'tax_code', e.target.value)} /></td>
+                        <td>
+                          <select className="form-select" value={c.allocation_method} onChange={(e) => setCost(i, 'allocation_method', e.target.value)}>
+                            {ALLOCATION.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                          </select>
+                        </td>
+                        <td>
+                          <button type="button" className="btn btn-icon" title="Remove cost" aria-label="Remove cost"
+                                  onClick={() => setCosts((cs) => cs.filter((_, j) => j !== i))}>
+                            <i className="bi bi-x-lg"></i>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <SectionBody>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(11rem,1fr))', gap: '.6rem' }}>
+              <SummaryBox label="Product subtotal" value={fmtMoney(productTotal, poCurrency)} />
+              <SummaryBox label="Additional costs" value={fmtMoney(extra, poCurrency)} />
+              <SummaryBox label="Total estimated landed cost" value={fmtMoney(landed, poCurrency)} strong />
+              <SummaryBox label="Landed cost per litre" value={fmtRate(perLitre, poCurrency)} strong />
+              <SummaryBox label="Original price per litre" value={fmtRate(basePerLitre, poCurrency)} />
+              <SummaryBox label="Additional cost per litre" value={fmtRate(litres ? extra / litres : 0, poCurrency)} />
+            </div>
+            <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+              Estimates only. They are not posted to the ledger and do not change the stock value. Tax treatment and actual amounts must be verified.
+              {foreign > 0 && ` ${foreign} cost${foreign !== 1 ? 's are' : ' is'} in another currency and ${foreign !== 1 ? 'are' : 'is'} not in these totals; the server converts ${foreign !== 1 ? 'them' : 'it'} at the order-date rate when you save.`}
+            </p>
+          </SectionBody>
+        </section>
+
         <div className="d-flex gap-2">
           <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
           <button className="btn btn-primary" disabled={busy}>
@@ -359,6 +494,18 @@ function POForm({ po, onSaved, onCancel }) {
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function SummaryBox({ label, value, strong }) {
+  return (
+    <div style={{
+      border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', padding: '.55rem .75rem',
+      background: strong ? 'var(--blue-50)' : undefined,
+    }}>
+      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-500)' }}>{label}</div>
+      <div style={{ fontSize: 'var(--fs-lg)', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{value}</div>
     </div>
   );
 }
@@ -446,6 +593,12 @@ function EditPO({ id }) {
   };
 
   const lines = po.lines || [];
+  const costs = po.costs || [];
+  const lc = po.landed_cost;
+  const hasCosts = costs.length > 0 && !!lc;
+  const lcLine = (lineId) => lc?.lines?.find((x) => x.line === lineId);
+  const lcCost = (costId) => lc?.costs?.find((x) => x.id === costId);
+  const lcCcy = lc?.currency || po.currency || '';
   const canEdit = can('procurement.edit');
   // the person who submitted the request cannot approve it (the server enforces this too)
   const canDecide = po.status === 'AWAITING_APPROVAL' && approval && approval.created_by !== user?.id;
@@ -454,7 +607,6 @@ function EditPO({ id }) {
     <div>
       <div className="page-header">
         <div className="page-header__lead">
-          
           <div className="page-header__text">
             <h1 className="page-title">
               {po.reference}{' '}
@@ -462,6 +614,7 @@ function EditPO({ id }) {
             </h1>
             <p className="page-subtitle">
               {po.supplier_label || po.supplier} · {fmtMoney(po.total, po.currency)}
+              {hasCosts && ` · landed ${fmtMoney(lc.landed_total, lcCcy)}`}
             </p>
           </div>
         </div>
@@ -543,6 +696,7 @@ function EditPO({ id }) {
                     <th className="text-right">Unit price</th>
                     <th className="text-right">Total</th>
                     <th>Tax</th>
+                    {hasCosts && <th className="text-right">Landed / L</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -554,19 +708,89 @@ function EditPO({ id }) {
                       <td className="cell-num">{Number(l.unit_price).toFixed(6)}</td>
                       <td className="cell-num">{fmtMoney(l.line_total)}</td>
                       <td>{l.tax_code || '—'}</td>
+                      {hasCosts && <td className="cell-num">{fmtRate(lcLine(l.id)?.landed_per_litre)}</td>}
                     </tr>
                   ))}
                 </tbody>
                 <tfoot>
-                  <tr><td colSpan={4}>Subtotal</td><td className="cell-num">{fmtMoney(po.subtotal)}</td><td /></tr>
-                  <tr><td colSpan={4}>Tax</td><td className="cell-num">{fmtMoney(po.tax_total)}</td><td /></tr>
-                  <tr><td colSpan={4}><strong>Total</strong></td><td className="cell-num"><strong>{fmtMoney(po.total)}</strong></td><td /></tr>
+                  <tr><td colSpan={4}>Subtotal</td><td className="cell-num">{fmtMoney(po.subtotal)}</td><td />{hasCosts && <td />}</tr>
+                  <tr><td colSpan={4}>Tax</td><td className="cell-num">{fmtMoney(po.tax_total)}</td><td />{hasCosts && <td />}</tr>
+                  <tr><td colSpan={4}><strong>Total</strong></td><td className="cell-num"><strong>{fmtMoney(po.total)}</strong></td><td />{hasCosts && <td />}</tr>
                 </tfoot>
               </table>
             </div>
           </div>
         )}
       </section>
+
+      {costs.length > 0 && (
+        <section className="page-card">
+          <SectionHeader
+            first
+            icon="bi-truck"
+            title="Additional estimated costs"
+            subtitle={`${costs.length} cost${costs.length !== 1 ? 's' : ''} · estimates, not posted`}
+          />
+          <div className="table-wrap">
+            <div className="table-responsive">
+              <table className="table table-hover mb-0">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th>Description</th>
+                    <th>Supplier / payee</th>
+                    <th className="text-right">Amount</th>
+                    <th className="text-right">In {lcCcy || 'order currency'}</th>
+                    <th>Tax code</th>
+                    <th>Allocation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {costs.map((c) => (
+                    <tr key={c.id}>
+                      <td className="cell-name">{catLabel(c.category)}</td>
+                      <td>{c.description || '—'}</td>
+                      <td>{c.payee || '—'}</td>
+                      <td className="cell-num">{fmtMoney(c.amount, c.currency || '')}</td>
+                      <td className="cell-num">{fmtMoney(lcCost(c.id)?.amount_in_po_currency)}</td>
+                      <td>{c.tax_code || '—'}</td>
+                      <td>{allocLabel(c.allocation_method)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={4}><strong>Additional costs total</strong></td>
+                    <td className="cell-num"><strong>{fmtMoney(lc?.additional_total, lcCcy)}</strong></td>
+                    <td colSpan={2} />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {hasCosts && (
+        <section className="page-card">
+          <SectionHeader first icon="bi-calculator" title="Estimated landed cost" subtitle={`in ${lcCcy}`} />
+          <SectionBody>
+            {(lc.warnings || []).map((w, i) => <div key={i} className="alert alert-warning py-2">{w}</div>)}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(11rem,1fr))', gap: '.6rem' }}>
+              <SummaryBox label="Product subtotal" value={fmtMoney(lc.product_subtotal, lcCcy)} />
+              <SummaryBox label="Additional costs" value={fmtMoney(lc.additional_total, lcCcy)} />
+              <SummaryBox label="Total estimated landed cost" value={fmtMoney(lc.landed_total, lcCcy)} strong />
+              <SummaryBox label="Landed cost per litre" value={fmtRate(lc.landed_per_litre, lcCcy)} strong />
+              <SummaryBox label="Original price per litre" value={fmtRate(lc.product_price_per_litre, lcCcy)} />
+              <SummaryBox label="Additional cost per litre" value={fmtRate(lc.additional_per_litre, lcCcy)} />
+              <SummaryBox label="Total quantity" value={`${Number(lc.litres).toLocaleString()} L`} />
+            </div>
+            <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+              Estimates only. Not posted to the ledger and not yet part of the stock value. Tax treatment and actual amounts must be verified.
+            </p>
+          </SectionBody>
+        </section>
+      )}
 
       {deciding && (
         <DecisionModal
