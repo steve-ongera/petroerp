@@ -6,6 +6,8 @@
  * Endpoints used:
  *   /shipments/:id/ (detail + lines)         PUT = edit header + replace lines (DRAFT only) | DELETE = delete a DRAFT
  *   /shipments/:id/submit/  update-status/  record-loading/  record-delivery/  cost/  cost-sheets/  fuel/
+ *   /shipments/:id/financials/               money statement (revenue, fuel, extra costs, trip, profit); ?export=xlsx
+ *   /shipments/:id/import-po-costs/          turns the purchase order's estimated costs into DRAFT expenses
  *   /shipments/:id/compliance/               vehicle / driver / truck readiness checklist
  *   /shipments/:id/timeline/  history/       status history and audit trail
  *   /shipment-positions/                     position reports for the Tracking tab (map)
@@ -16,6 +18,10 @@
  *
  * Loading rule: LOADING -> LOADED needs a loaded quantity (and a source tank) on at least one line. That is
  * recorded on the Loading tab, so the status dialog checks it first and links to the tab.
+ *
+ * Money rule: the Financial Summary tab shows every amount in the shipment currency and in the entity currency.
+ * Estimated purchase order costs (customs, transport, road use) only become real shipment costs once they are posted
+ * as expenses, approved and posted in Expenses.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -25,6 +31,7 @@ import Modal from '../../components/Modal';
 import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import ShipmentTrackingTab from '../../components/ShipmentTrackingTab';
+import { ChangeTankModal } from '../../components/TankSource';
 
 const TABS = [
   { key: 'overview', label: 'Overview', icon: 'bi-info-circle' },
@@ -191,6 +198,7 @@ export default function ShipmentDetail() {
   const [error, setError] = useState('');
   const [showTransition, setShowTransition] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
+  const [showTank, setShowTank] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -306,6 +314,12 @@ export default function ShipmentDetail() {
               Submit
             </button>
           )}
+          {!s.stock_issued && ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'].includes(s.status) && can('shipments.edit') && (
+            <button className="btn btn-secondary" onClick={() => setShowTank(true)}>
+              <i className="bi bi-droplet-half"></i>
+              Change source tank
+            </button>
+          )}
           {forwardTransitions.length > 0 && can('shipments.edit') && (
             <button className="btn btn-primary" onClick={() => setShowTransition(true)}>
               <i className="bi bi-arrow-repeat"></i>
@@ -353,7 +367,7 @@ export default function ShipmentDetail() {
       {tab === 'overview' && (
         <Overview s={s} lines={lines} fuel={fuel} order={order} deliveries={deliveries} compliance={compliance} maintenance={maintenance} />
       )}
-      {tab === 'loading' && <LoadingTab shipment={s} lines={lines} onChanged={load} canEdit={can('shipments.edit')} />}
+      {tab === 'loading' && <LoadingTab key={lines.map((l) => `${l.id}:${l.tank}:${l.loaded_quantity}`).join('|')} shipment={s} lines={lines} onChanged={load} canEdit={can('shipments.edit')} />}
       {tab === 'tracking' && (
         <ShipmentTrackingTab shipment={s} timeline={timeline} canEdit={can('shipments.edit')} onChanged={load} />
       )}
@@ -365,7 +379,8 @@ export default function ShipmentDetail() {
         <DeliveryTab shipment={s} order={order} deliveries={deliveries} onChanged={load} canEdit={can('shipments.edit')} />
       )}
       {tab === 'financial' && (
-        <FinancialTab shipment={s} sheets={sheets} advances={advances} expenses={expenses} onChanged={load} canFinalize={can('costing.finalize')} />
+        <FinancialTab shipment={s} sheets={sheets} advances={advances} expenses={expenses} onChanged={load}
+                      canFinalize={can('costing.finalize')} canEdit={canWork} />
       )}
       {tab === 'activity' && <ActivityTab timeline={timeline} audit={audit} />}
 
@@ -380,6 +395,14 @@ export default function ShipmentDetail() {
         />
       )}
 
+      {showTank && (
+        <ChangeTankModal
+          shipment={s}
+          lines={lines}
+          onClose={() => setShowTank(false)}
+          onDone={() => { setShowTank(false); notify('Source tank changed.', 'success'); load(); }}
+        />
+      )}
       {showEdit && (
         <EditShipmentModal
           shipment={s}
@@ -577,6 +600,9 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
           </Field>
           <Field label="Sales order">
             <input className="form-control" value={shipment.sales_order_label || DASH} disabled />
+          </Field>
+          <Field label="Purchase order">
+            <input className="form-control" value={shipment.purchase_order_label || DASH} disabled />
           </Field>
           <Field label="Customer" err={fieldErr.customer}>
             <select className="form-select" value={form.customer} onChange={set('customer')}>
@@ -829,6 +855,7 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
             ['Shipment type', typeLabel(s.shipment_type)],
             ['Priority', <span className={`status-pill ${priorityPill(s.priority)}`} key="p">{label(s.priority)}</span>],
             ['Sales order', s.sales_order_label || DASH],
+            ['Purchase order', s.purchase_order_label || DASH],
             ['Customer', s.customer_label || DASH],
             ['Supplier', s.supplier_label || DASH],
             ['Created', fmtDT(s.created_at)],
@@ -869,7 +896,8 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
             ['Quantity loaded', fmtL(s.loading_quantity)],
             ['Quantity dispatched', s.stock_issued ? fmtL(dispatched) : 'Not dispatched yet'],
             ['Quantity delivered', fmtL(deliveredTotal)],
-            ['Unit selling price', fmtMoney(s.selling_price)],
+            ['Purchase price / L', fmtMoney(s.purchase_price, s.currency)],
+            ['Unit selling price', fmtMoney(s.selling_price, s.currency)],
             ['Total sales value', fmtMoney(s.total_sales_value, s.currency)],
           ]} />
           <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
@@ -2219,7 +2247,128 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
 /* ================================================================================================
  * Financial summary tab
  * ============================================================================================== */
-function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFinalize }) {
+
+/**
+ * Money statement: every amount of the shipment in its own currency and in the entity currency.
+ * Calculated by the server (GET /shipments/:id/financials/). Estimated purchase order costs show as "NOT POSTED"
+ * until they are posted as draft expenses with the button below, then approved and posted in Expenses.
+ */
+function MoneyStatement({ shipment, expenses, advances, onChanged, canEdit }) {
+  const { notify } = useApp();
+  const [f, setF] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api.shipments.financials(shipment.id)
+      .then((d) => { if (alive) { setF(d); setError(''); } })
+      .catch((e) => { if (alive) setError(errorMessage(e)); });
+    return () => { alive = false; };
+  }, [shipment.id, shipment.updated_at, expenses, advances]);
+
+  const importCosts = async () => {
+    setBusy(true);
+    try {
+      const r = await api.shipments.importPoCosts(shipment.id);
+      notify(`${r.created.length} draft expense(s) created. Approve and post them in Expenses so they reach the costing.`, 'success');
+      onChanged();
+    } catch (e) { notify(errorMessage(e), 'error'); }
+    finally { setBusy(false); }
+  };
+
+  const exportXlsx = async () => {
+    try { await api.shipments.exportFinancials(shipment.id); }
+    catch (e) { notify(errorMessage(e), 'error'); }
+  };
+
+  if (error) return <div className="alert alert-danger" role="alert">{error}</div>;
+  if (!f) return <section className="page-card"><TableSkeleton rows={6} columns={5} /></section>;
+
+  const same = f.currency === f.functional_currency;
+
+  return (
+    <section className="page-card">
+      <SectionHeader first icon="bi-cash-stack" title="Money Statement"
+                     subtitle={`${fmtL(f.litres)}${same ? '' : ` \u00b7 rate ${num(f.exchange_rate)} ${f.functional_currency}/${f.currency}`}`}>
+        <span className="row-actions">
+          {canEdit && f.pending_po_costs > 0 && (
+            <button className="btn btn-sm btn-primary" onClick={importCosts} disabled={busy}>
+              <i className="bi bi-box-arrow-in-down"></i>{' '}
+              {busy ? 'Creating...' : `Post ${f.pending_po_costs} PO cost${f.pending_po_costs !== 1 ? 's' : ''} as draft expenses`}
+            </button>
+          )}
+          <button className="btn btn-sm btn-secondary" onClick={exportXlsx}>
+            <i className="bi bi-file-earmark-excel"></i> Excel
+          </button>
+        </span>
+      </SectionHeader>
+
+      {f.warnings.length > 0 && (
+        <div className="alert alert-warning" role="status" style={{ margin: '1rem 1.25rem 0' }}>{f.warnings.join(' | ')}</div>
+      )}
+      {f.pending_po_costs > 0 && (
+        <div className="alert alert-info" role="status" style={{ margin: '1rem 1.25rem 0' }}>
+          {f.pending_po_costs} purchase order cost{f.pending_po_costs !== 1 ? 's are' : ' is'} still an estimate. Post them as draft
+          expenses, then approve and post them in Expenses to make them real shipment costs.
+        </div>
+      )}
+      {!f.has_po && shipment.shipment_type === 'EXPORT' && (
+        <div className="alert alert-warning" role="status" style={{ margin: '1rem 1.25rem 0' }}>
+          No purchase order is linked to this export shipment, so customs, transport and road use charges from the purchase are not included.
+        </div>
+      )}
+
+      <div className="table-wrap">
+        <div className="table-responsive">
+          <table className="table mb-0">
+            <thead>
+              <tr>
+                <th>Section</th>
+                <th>Item</th>
+                <th>Source</th>
+                <th>Status</th>
+                <th className="text-right">{f.currency}</th>
+                {!same && <th className="text-right">{f.functional_currency}</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {f.rows.map((r, i) => (
+                <tr key={i}>
+                  <td className="cell-name">{r.section}</td>
+                  <td>{r.item}</td>
+                  <td className="text-muted-soft">{r.source}</td>
+                  <td>{r.status ? <span className="status-pill status-pill--neutral">{label(r.status)}</span> : DASH}</td>
+                  <td className="cell-num">{fmtMoney(r.amount)}</td>
+                  {!same && <td className="cell-num">{fmtMoney(r.amount_functional)}</td>}
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colSpan={4}><strong>Total cost</strong></td>
+                <td className="cell-num"><strong>{fmtMoney(f.total_cost)}</strong></td>
+                {!same && <td className="cell-num"><strong>{fmtMoney(f.total_cost_functional)}</strong></td>}
+              </tr>
+              <tr>
+                <td colSpan={4}><strong>Profit ({num(f.margin_pct).toFixed(1)}%)</strong></td>
+                <td className="cell-num" style={num(f.profit) < 0 ? { color: '#b42318' } : undefined}><strong>{fmtMoney(f.profit)}</strong></td>
+                {!same && <td className="cell-num" style={num(f.profit_functional) < 0 ? { color: '#b42318' } : undefined}><strong>{fmtMoney(f.profit_functional)}</strong></td>}
+              </tr>
+              <tr>
+                <td colSpan={4}>Cost per litre</td>
+                <td className="cell-num">{num(f.cost_per_litre).toFixed(4)}</td>
+                {!same && <td className="cell-num">{num(f.cost_per_litre_functional).toFixed(4)}</td>}
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFinalize, canEdit }) {
   const latest = sheets[0];
   const live = advances.filter((a) => a.status !== 'CANCELLED');
   const sum = (key) => live.reduce((t, a) => t + num(a[key]), 0);
@@ -2230,8 +2379,10 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
 
   return (
     <>
+      <MoneyStatement shipment={shipment} expenses={expenses} advances={advances} onChanged={onChanged} canEdit={canEdit} />
+
       <section className="page-card">
-        <SectionHeader first icon="bi-graph-up" title="Shipment Profitability"
+        <SectionHeader first icon="bi-graph-up" title="Booked Profitability (cost sheet)"
                        subtitle={latest ? `Cost sheet v${latest.version}${latest.is_final ? ' \u00b7 final' : ' \u00b7 provisional'}` : 'No cost sheet yet'} />
         <Body>
           <KV items={[
@@ -2398,7 +2549,7 @@ function ExpensesTab({ expenses }) {
     <section className="page-card">
       <SectionHeader first icon="bi-receipt" title="Expenses on this shipment" subtitle={`${expenses.length} expense${expenses.length !== 1 ? 's' : ''}`} />
       {!expenses.length ? (
-        <EmptyState icon="bi-receipt" title="No expenses yet" text="Approved trip reconciliations create draft expenses here. Allocate other expenses from the Expenses page." />
+        <EmptyState icon="bi-receipt" title="No expenses yet" text="Approved trip reconciliations and posted purchase order costs create draft expenses here. Allocate other expenses from the Expenses page." />
       ) : (
         <div className="table-wrap">
           <div className="table-responsive">

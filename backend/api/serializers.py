@@ -10,6 +10,7 @@ from rest_framework import serializers
 
 from . import models as m
 from . import services as svc
+from . import tank_stock
 
 SYSTEM_RO = {'created_at', 'updated_at', 'created_by'}
 DOC_RO = {'subtotal', 'tax_total', 'total', 'amount_paid', 'amount_credited', 'match_status', 'match_notes',
@@ -130,9 +131,36 @@ PurchaseInvoiceSerializer = make_nested(m.PurchaseInvoice, m.PurchaseInvoiceLine
                                         read_only=('amount_paid', 'amount_credited'), computed=('outstanding',))
 SalesOrderSerializer = make_nested(m.SalesOrder, m.SalesOrderLine, 'order')
 SalesInvoiceSerializer = make_nested(m.SalesInvoice, m.SalesInvoiceLine, 'invoice', computed=('outstanding',))
-ShipmentSerializer = make_nested(m.Shipment, m.ShipmentLine, 'shipment',
-                                 read_only=('loading_quantity', 'dispatched_at', 'actual_delivery'),
-                                 computed=('total_sales_value',))
+_ShipmentBase = make_nested(m.Shipment, m.ShipmentLine, 'shipment',
+                            read_only=('loading_quantity', 'dispatched_at', 'actual_delivery'),
+                            computed=('total_sales_value',))
+
+
+class ShipmentSerializer(_ShipmentBase):
+    """A shipment is only saved when its source tanks have enough free stock."""
+
+    @transaction.atomic
+    def create(self, vd):
+        sh = super().create(vd)
+        tank_stock.check_shipment_stock(sh)
+        return sh
+
+    @transaction.atomic
+    def update(self, instance, vd):
+        sh = super().update(instance, vd)
+        tank_stock.check_shipment_stock(sh)
+        return sh
+
+
+class TankSourceIn(serializers.Serializer):
+    tank = serializers.PrimaryKeyRelatedField(queryset=m.StorageTank.objects.all())
+    quantity = serializers.DecimalField(max_digits=18, decimal_places=3)
+
+
+class ChangeSourceTankIn(serializers.Serializer):
+    line = serializers.IntegerField()
+    sources = TankSourceIn(many=True)
+    reason = serializers.CharField(required=False, allow_blank=True)
 TransporterInvoiceSerializer = make_serializer(m.TransporterInvoice, computed=('outstanding',),
                                                read_only=('tax_total', 'total', 'amount_paid', 'amount_credited'))
 TransportBookingSerializer = make_serializer(m.TransportBooking, read_only=('total_charge',), computed=('balance_payable',))

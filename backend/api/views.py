@@ -31,6 +31,7 @@ from . import serializers as sz
 from . import services as svc
 
 from . import shipment_extras as sx
+from . import tank_stock
 
 
 ROUTES = []          # (prefix, viewset) pairs consumed by api/urls.py
@@ -949,6 +950,25 @@ class ShipmentViewSet(make_viewset(m.Shipment,
                                            confirmed_by=v.get('confirmed_by', ''), attachment=v.get('attachment'))
         return Response({'status': sh.status, 'history_id': h.id})
 
+    @action(detail=False, methods=['get'], url_path='tank-availability')
+    def tank_availability(self, request):
+        ids = list(allowed(request.user))
+        company, exclude = request.query_params.get('company'), request.query_params.get('exclude_shipment')
+        if company:
+            ids = [i for i in ids if str(i) == company]
+        if exclude and not exclude.isdigit():
+            raise DRFValidationError({'detail': 'exclude_shipment must be a number.'})
+        return Response(tank_stock.tank_availability(ids, exclude_shipment=int(exclude) if exclude else None))
+
+    @action(detail=True, methods=['post'], url_path='change-source-tank')
+    def change_source_tank(self, request, pk=None):
+        d = sz.ChangeSourceTankIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        v = d.validated_data
+        sh = tank_stock.change_source_tank(self.get_object(), v['line'], [dict(s) for s in v['sources']],
+                                           request.user, v.get('reason', ''))
+        return Response({'status': sh.status})
+
     @action(detail=True, methods=['post'], url_path='record-loading')
     def record_loading(self, request, pk=None):
         d = sz.LoadingIn(data=request.data)
@@ -1014,6 +1034,28 @@ class ShipmentViewSet(make_viewset(m.Shipment,
         return Response([{'id': h.id, 'from': h.previous_status, 'to': h.new_status, 'at': h.changed_at, 'location': h.location,
                           'by': str(h.updated_by or ''), 'comments': h.comments, 'confirmation': h.confirmation_type,
                           'confirmed_by': h.confirmed_by, 'attachment': request.build_absolute_uri(h.attachment.url) if h.attachment else None} for h in qs])
+
+
+    @action(detail=True, methods=['get'])
+    def financials(self, request, pk=None):
+        d = svc.shipment_financials(self.get_object())
+        if request.query_params.get('export') in ('xlsx', 'pdf'):
+            title, cols, rows = svc.financials_table(d)
+            return table_response(request, {'title': title, 'columns': cols, 'rows': rows})
+        return Response(d)
+
+    @action(detail=True, methods=['post'], url_path='import-po-costs')
+    def import_po_costs(self, request, pk=None):
+        made = svc.import_po_costs(self.get_object(), request.user)
+        return Response({'created': [e.reference for e in made]}, status=201)
+
+    @action(detail=False, methods=['get'], url_path='financial-summary')
+    def financial_summary(self, request):
+        res = svc.financial_summary(list(self.filter_queryset(self.get_queryset())[:500]))
+        if request.query_params.get('export') in ('xlsx', 'pdf'):
+            title, cols, rows = svc.financial_summary_table(res)
+            return table_response(request, {'title': title, 'columns': cols, 'rows': rows})
+        return Response(res)
 
 
 reg('shipment-status-history', m.ShipmentStatusHistory, readonly=True, filters_=('shipment',))

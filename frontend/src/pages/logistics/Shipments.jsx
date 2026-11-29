@@ -1,20 +1,26 @@
 /**
  * Shipments list + "New shipment" wizard.
  *
+ * List: every shipment with its money (revenue, total cost, profit), totals cards and an Excel export.
+ *   - GET /shipments/                     (server-side pagination)
+ *   - GET /shipments/financial-summary/   (money of every filtered shipment; ?export=xlsx downloads it)
+ *
  * Wizard (5 sections): General information -> Route & destination -> Product & quantity ->
  * Fleet & driver -> Trip budget & documents.
  * After saving, the shipment is created (one call with its compartment lines), then the optional trip advance
  * request and the attached documents are saved, and the user lands on the shipment detail page.
+ * A shipment can be linked to its purchase order: the supplier, currency, purchase price and depot are filled in,
+ * and the landed cost per litre (product + customs + transport + road use) is shown before saving.
  *
  * - CRUD /shipments/  (header + lines atomically)
  * - POST /trip-advances/            (trip budget, optional)
  * - POST /shipment-documents/       (supporting documents, optional)
- * - Server-side pagination (page + count), so it uses a local ServerPagination.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
+import { useTankAvailability, eligibleTanks, takenByOthers, tankLabel, litres as tankLitres } from '../../components/TankSource';
 import Modal from '../../components/Modal';
 import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
@@ -50,6 +56,8 @@ const PAGE_SIZE = 25;
 const FINISHED = ['DELIVERED', 'RECONCILIATION_PENDING', 'CLOSED', 'CANCELLED'];
 // Statuses in which the truck and the driver are busy (same list the server uses at loading / dispatch).
 const ACTIVE = ['LOADING', 'LOADED', 'DISPATCHED', 'IN_TRANSIT', 'AT_BORDER', 'UNDER_CUSTOMS', 'CLEARED', 'ARRIVED'];
+// Purchase orders a shipment can draw stock from.
+const PO_USABLE = ['APPROVED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED'];
 
 const STEPS = [
   { key: 'general', label: 'General', icon: 'bi-card-text' },
@@ -62,11 +70,11 @@ const STEPS = [
 const NO_DATA = {
   orders: [], shipments: [], customers: [], suppliers: [], products: [], currencies: [],
   depots: [], tanks: [], vehicles: [], trailers: [], drivers: [], transporters: [], hiredTrucks: [],
-  categories: [], crossings: [],
+  categories: [], crossings: [], purchaseOrders: [],
 };
 const emptyForm = () => ({
   shipment_type: 'CUSTOMER_DELIVERY', priority: 'NORMAL', remarks: '',
-  sales_order: '', customer: '', supplier: '', currency: '',
+  sales_order: '', customer: '', supplier: '', purchase_order: '', currency: '',
   product: '', purchase_price: '', selling_price: '',
   depot: '', loading_tank: '', origin: '', destination: '', destination_county: '', delivery_address: '',
   planned_dispatch_date: '', expected_delivery: '', destination_country: '', consignee: '', border_crossing: '',
@@ -112,26 +120,46 @@ export default function Shipments() {
   const [priority, setPriority] = useState('');
   const [page, setPage] = useState(1);
   const [creating, setCreating] = useState(false);
+  const [fin, setFin] = useState({ rows: {}, totals: [] });
+
+  const filterParams = useCallback(() => ({
+    ...companyParams(),
+    ...(search ? { search } : {}),
+    ...(status ? { status } : {}),
+    ...(ownership ? { truck_ownership: ownership } : {}),
+    ...(type ? { shipment_type: type } : {}),
+    ...(priority ? { priority } : {}),
+  }), [companyParams, search, status, ownership, type, priority]);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
-      const res = await api.shipments.list({
-        ...companyParams(), ordering: '-id', page,
-        ...(search ? { search } : {}),
-        ...(status ? { status } : {}),
-        ...(ownership ? { truck_ownership: ownership } : {}),
-        ...(type ? { shipment_type: type } : {}),
-        ...(priority ? { priority } : {}),
-      });
+      const res = await api.shipments.list({ ...filterParams(), ordering: '-id', page });
       setRows(res?.results || res || []);
       setCount(res?.count ?? (res?.results || res || []).length);
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [companyParams, page, search, status, ownership, type, priority]);
+  }, [filterParams, page]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { setPage(1); }, [search, status, ownership, type, priority]);
+
+  // Money of every filtered shipment (revenue, total cost, profit). Calculated by the server.
+  useEffect(() => {
+    let alive = true;
+    api.shipments.financialSummary(filterParams())
+      .then((r) => {
+        if (!alive) return;
+        setFin({ rows: Object.fromEntries((r.rows || []).map((x) => [x.id, x])), totals: r.totals || [] });
+      })
+      .catch(() => { if (alive) setFin({ rows: {}, totals: [] }); });
+    return () => { alive = false; };
+  }, [filterParams, rows]);
+
+  const downloadExcel = async () => {
+    try { await api.shipments.exportFinancialSummary(filterParams()); }
+    catch (err) { notify(errorMessage(err), 'error'); }
+  };
 
   const hasActiveFilters = !!(search || status || ownership || type || priority);
   const clearFilters = () => { setSearch(''); setStatus(''); setOwnership(''); setType(''); setPriority(''); };
@@ -151,6 +179,10 @@ export default function Shipments() {
           </div>
         </div>
         <div className="page-header__actions">
+          <button className="btn btn-secondary" onClick={downloadExcel}>
+            <i className="bi bi-file-earmark-excel"></i>
+            Excel
+          </button>
           {can('shipments.edit') && (
             <button className="btn btn-primary" onClick={() => setCreating(true)}>
               <i className="bi bi-plus-lg"></i>
@@ -165,6 +197,24 @@ export default function Shipments() {
           <span style={{ flex: 1 }}>{error}</span>
           <button type="button" className="btn btn-sm btn-outline-danger" onClick={load}>Try again</button>
         </div>
+      )}
+
+      {/* ---------- Money totals of the filtered shipments ---------- */}
+      {fin.totals.length > 0 && (
+        <section className="page-card">
+          <div style={{ display: 'flex', gap: '2rem', flexWrap: 'wrap', padding: '1rem 1.25rem' }}>
+            {fin.totals.map((t) => (
+              <div key={t.currency} style={{ display: 'flex', gap: '2rem', flexWrap: 'wrap' }}>
+                <div><div className="text-muted-soft">Revenue ({t.currency})</div><strong>{fmtMoney(t.revenue)}</strong></div>
+                <div><div className="text-muted-soft">Total cost ({t.currency})</div><strong>{fmtMoney(t.cost)}</strong></div>
+                <div>
+                  <div className="text-muted-soft">Profit ({t.currency})</div>
+                  <strong style={Number(t.profit) < 0 ? { color: '#b42318' } : undefined}>{fmtMoney(t.profit)}</strong>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* ---------- One white card: search, filters, table, pagination ---------- */}
@@ -255,7 +305,7 @@ export default function Shipments() {
         </div>
 
         {loading ? (
-          <TableSkeleton rows={8} columns={9} />
+          <TableSkeleton rows={8} columns={12} />
         ) : rows.length === 0 ? (
           <div className="empty-state">
             <i className="bi bi-box-seam"></i>
@@ -275,6 +325,9 @@ export default function Shipments() {
                     <th>Customer / Supplier</th>
                     <th>Product</th>
                     <th className="text-right">Qty (L)</th>
+                    <th className="text-right">Revenue</th>
+                    <th className="text-right">Total cost</th>
+                    <th className="text-right">Profit</th>
                     <th>Route</th>
                     <th>Type</th>
                     <th>Ownership</th>
@@ -283,47 +336,63 @@ export default function Shipments() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((s) => (
-                    <tr key={s.id}>
-                      <td className="cell-mono fw-600">
-                        <Link to={`/logistics/shipments/${s.id}`} className="text-brand">{s.reference}</Link>
-                      </td>
-                      <td>{s.planned_dispatch_date || s.loading_date || DASH}</td>
-                      <td className="cell-name">
-                        {s.customer_label || s.supplier_label || DASH}
-                        {(s.customer || s.supplier) && (
-                          <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>
-                            {s.customer ? 'Customer' : 'Supplier'}
+                  {rows.map((s) => {
+                    const m = fin.rows[s.id];
+                    return (
+                      <tr key={s.id}>
+                        <td className="cell-mono fw-600">
+                          <Link to={`/logistics/shipments/${s.id}`} className="text-brand">{s.reference}</Link>
+                        </td>
+                        <td>{s.planned_dispatch_date || s.loading_date || DASH}</td>
+                        <td className="cell-name">
+                          {s.customer_label || s.supplier_label || DASH}
+                          {(s.customer || s.supplier) && (
+                            <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>
+                              {s.customer ? 'Customer' : 'Supplier'}
+                            </div>
+                          )}
+                        </td>
+                        <td>{s.product_label || s.product}</td>
+                        <td className="cell-num">{Number(s.quantity || 0).toLocaleString()}</td>
+                        <td className="cell-num">{m ? fmtMoney(m.revenue, m.currency) : DASH}</td>
+                        <td className="cell-num">
+                          {m ? fmtMoney(m.total_cost, m.currency) : DASH}
+                          {m && m.pending_po_costs > 0 && (
+                            <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>
+                              {m.pending_po_costs} estimate{m.pending_po_costs !== 1 ? 's' : ''} not posted
+                            </div>
+                          )}
+                        </td>
+                        <td className="cell-num" style={m && Number(m.profit) < 0 ? { color: '#b42318' } : undefined}>
+                          {m ? fmtMoney(m.profit, m.currency) : DASH}
+                          {m && <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{Number(m.margin_pct).toFixed(1)}%</div>}
+                        </td>
+                        <td>
+                          {s.origin || DASH} <i className="bi bi-arrow-right"></i> {s.destination || DASH}
+                          {s.destination_county && (
+                            <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{s.destination_county}</div>
+                          )}
+                        </td>
+                        <td>
+                          <span className="badge badge-neutral">{typeLabel(s.shipment_type)}</span>
+                          {s.priority && s.priority !== 'NORMAL' && (
+                            <div><span className={`status-pill ${priorityPill(s.priority)}`}>{label(s.priority)}</span></div>
+                          )}
+                        </td>
+                        <td><span className="badge badge-neutral">{s.truck_ownership || DASH}</span></td>
+                        <td>
+                          <span className={`status-pill ${statusPill(s.status)}`}>{label(s.status)}</span>
+                        </td>
+                        <td>
+                          <div className="row-actions">
+                            <Link to={`/logistics/shipments/${s.id}`} className="btn btn-icon" title="Open" aria-label="Open">
+                              <i className="bi bi-arrow-right"></i>
+                            </Link>
                           </div>
-                        )}
-                      </td>
-                      <td>{s.product_label || s.product}</td>
-                      <td className="cell-num">{Number(s.quantity || 0).toLocaleString()}</td>
-                      <td>
-                        {s.origin || DASH} <i className="bi bi-arrow-right"></i> {s.destination || DASH}
-                        {s.destination_county && (
-                          <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{s.destination_county}</div>
-                        )}
-                      </td>
-                      <td>
-                        <span className="badge badge-neutral">{typeLabel(s.shipment_type)}</span>
-                        {s.priority && s.priority !== 'NORMAL' && (
-                          <div><span className={`status-pill ${priorityPill(s.priority)}`}>{label(s.priority)}</span></div>
-                        )}
-                      </td>
-                      <td><span className="badge badge-neutral">{s.truck_ownership || DASH}</span></td>
-                      <td>
-                        <span className={`status-pill ${statusPill(s.status)}`}>{label(s.status)}</span>
-                      </td>
-                      <td>
-                        <div className="row-actions">
-                          <Link to={`/logistics/shipments/${s.id}`} className="btn btn-icon" title="Open" aria-label="Open">
-                            <i className="bi bi-arrow-right"></i>
-                          </Link>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -399,6 +468,7 @@ function NewShipmentModal({ onClose, onDone }) {
       hiredTrucks: api.transporterVehicles.listAll({ ...q, kind: 'TRUCK' }),
       categories: api.expenseCategories.listAll(),
       crossings: api.borderCrossings.listAll(),
+      purchaseOrders: api.purchaseOrders.listAll(q),
     };
     const keys = Object.keys(sources);
     Promise.allSettled(Object.values(sources)).then((results) => {
@@ -429,6 +499,9 @@ function NewShipmentModal({ onClose, onDone }) {
   const openOrders = data.orders.filter((o) => ['APPROVED', 'IN_FULFILMENT'].includes(o.status));
   const order = data.orders.find((o) => String(o.id) === String(form.sales_order));
   const orderLine = order?.lines?.find((l) => String(l.product) === String(form.product));
+  const openPOs = data.purchaseOrders.filter((p) => PO_USABLE.includes(p.status));
+  const purchaseOrder = data.purchaseOrders.find((p) => String(p.id) === String(form.purchase_order));
+  const landed = purchaseOrder?.landed_cost;
   const onDate = form.planned_dispatch_date || todayISO();
 
   /** Litres of an order line not yet delivered and not already on another unfinished shipment. */
@@ -443,9 +516,15 @@ function NewShipmentModal({ onClose, onDone }) {
   const total = Math.round(lines.reduce((t, l) => t + Number(l.quantity || 0), 0) * 1000) / 1000;
   const salesValue = total * Number(form.selling_price || 0);
 
-  const tankChoices = data.tanks.filter((t) =>
-    (!form.depot || String(t.depot) === String(form.depot))
-    && (!t.product || !form.product || String(t.product) === String(form.product)));
+  const stock = useTankAvailability(company);
+  /** Only tanks that can supply `need` litres, after what the other compartments take. */
+  const tanksFor = (need, index = -1) => eligibleTanks(stock.rows, {
+    product: form.product,
+    depot: form.depot,
+    need,
+    taken: (tank) => (index < 0 ? 0 : takenByOthers(lines, index, tank)),
+  });
+  const shortLine = lines.findIndex((l, i) => l.tank && !tanksFor(l.quantity, i).some((r) => String(r.tank) === String(l.tank)));
 
   const busyVehicles = new Set(data.shipments.filter((s) => ACTIVE.includes(s.status) && s.vehicle).map((s) => String(s.vehicle)));
   const busyDrivers = new Set(data.shipments.filter((s) => ACTIVE.includes(s.status) && s.driver).map((s) => String(s.driver)));
@@ -496,6 +575,25 @@ function NewShipmentModal({ onClose, onDone }) {
     if (line) applyOrderLine(o, line);
     else setForm((f) => ({ ...f, sales_order: String(o.id), customer: String(o.customer) }));
   };
+  /** Picking the purchase order fills the supplier, currency, purchase price, depot and route from it. */
+  const pickPO = (id) => {
+    const po = data.purchaseOrders.find((x) => String(x.id) === String(id));
+    if (!po) { setForm((f) => ({ ...f, purchase_order: '' })); return; }
+    const line = (po.lines || []).find((l) => !form.product || String(l.product) === String(form.product)) || po.lines?.[0];
+    const depot = data.depots.find((d) => String(d.id) === String(po.loading_depot));
+    setForm((f) => ({
+      ...f,
+      purchase_order: String(po.id),
+      supplier: String(po.supplier),
+      currency: f.sales_order ? f.currency : (po.currency || f.currency),
+      product: f.product || (line ? String(line.product) : ''),
+      purchase_price: line ? String(line.unit_price) : f.purchase_price,
+      depot: f.depot || (po.loading_depot ? String(po.loading_depot) : ''),
+      origin: f.origin || (depot ? `${depot.name}${depot.location ? `, ${depot.location}` : ''}` : ''),
+      destination: f.destination || po.delivery_location || '',
+      planned_dispatch_date: f.planned_dispatch_date || po.expected_loading_date || '',
+    }));
+  };
   const pickProduct = (id) => {
     const line = order?.lines?.find((l) => String(l.product) === String(id));
     if (line) { applyOrderLine(order, line); return; }
@@ -541,6 +639,11 @@ function NewShipmentModal({ onClose, onDone }) {
       if (!form.product) return 'Select the product.';
       if (lines.some((l) => !(Number(l.quantity) > 0))) return 'Every compartment needs a quantity above zero.';
       if (!(total > 0)) return 'Allocate a quantity above zero.';
+      if (stock.loading) return 'Still checking tank stock. Try again in a moment.';
+      if (stock.error) return `Tank stock could not be checked: ${stock.error}`;
+      if (shortLine >= 0) return `Compartment ${shortLine + 1}: the selected tank does not have enough free stock. Choose another tank or split the quantity.`;
+      const depotFree = tanksFor(0).reduce((t, r) => t + r.left, 0);
+      if (total > depotFree + 0.0005) return `This depot has only ${tankLitres(depotFree)} L free of this product, but ${tankLitres(total)} L is allocated.`;
       if (left != null && total > left + 0.0005) return `Allocated ${fmtLitres(total)} L is more than the ${fmtLitres(left)} L still to ship on this order.`;
     }
     if (n === 3 && !assignLater) {
@@ -611,7 +714,7 @@ function NewShipmentModal({ onClose, onDone }) {
     if (firstTank) body.loading_tank = firstTank;
     // The loading date drives the exchange rate date, so it follows the planned dispatch date.
     if (form.planned_dispatch_date) { body.planned_dispatch_date = form.planned_dispatch_date; body.loading_date = form.planned_dispatch_date; }
-    const optional = ['sales_order', 'customer', 'supplier', 'currency', 'depot', 'border_crossing'];
+    const optional = ['sales_order', 'customer', 'supplier', 'purchase_order', 'currency', 'depot', 'border_crossing'];
     optional.forEach((k) => { if (form[k]) body[k] = form[k]; });
     if (!assignLater) {
       (owned ? ['vehicle', 'trailer', 'driver'] : ['transporter', 'hired_truck']).forEach((k) => { if (form[k]) body[k] = form[k]; });
@@ -757,6 +860,12 @@ function NewShipmentModal({ onClose, onDone }) {
                   {options(data.customers, (c) => `${c.code} \u00b7 ${c.name}`)}
                 </select>
               </Field>
+              <Field label="Purchase order (stock source)" err={fieldErr.purchase_order}>
+                <select className="form-select" value={form.purchase_order} onChange={(e) => pickPO(e.target.value)} disabled={!company || loadingData}>
+                  <option value="">{DASH}</option>
+                  {options(openPOs, (p) => `${p.reference} \u00b7 ${p.supplier_label || p.supplier}`)}
+                </select>
+              </Field>
               <Field label="Supplier (inbound stock source)" err={fieldErr.supplier}>
                 <select className="form-select" value={form.supplier} onChange={set('supplier')}>
                   <option value="">{DASH}</option>
@@ -776,6 +885,13 @@ function NewShipmentModal({ onClose, onDone }) {
                 </div>
               </div>
             )}
+            {purchaseOrder && (
+              <div className="alert alert-info mt-3 mb-0" role="status">
+                <strong>{purchaseOrder.reference}</strong> &middot; supplier, currency, purchase price and depot were filled in from the
+                purchase order. Its estimated extra costs (customs, transport, road use) are posted as real shipment expenses from the
+                Financial tab after the shipment is saved.
+              </div>
+            )}
           </>
         )}
 
@@ -793,7 +909,7 @@ function NewShipmentModal({ onClose, onDone }) {
               <Field label="Origin tank" err={fieldErr.loading_tank}>
                 <select className="form-select" value={form.loading_tank} onChange={(e) => pickOriginTank(e.target.value)} disabled={!form.depot}>
                   <option value="">{form.depot ? 'Choose per compartment' : 'Select the depot first'}</option>
-                  {options(tankChoices, (t) => `${t.code}${t.product_label ? ` \u00b7 ${t.product_label}` : ''}`)}
+                  {tanksFor(total).map((r) => <option key={r.tank} value={r.tank}>{tankLabel(r)}</option>)}
                 </select>
               </Field>
               <Field label="Dispatch location" span err={fieldErr.origin}>
@@ -886,6 +1002,22 @@ function NewShipmentModal({ onClose, onDone }) {
               </Field>
             </div>
 
+            {purchaseOrder && landed && (
+              <div className="alert alert-info mt-3 mb-0" role="status">
+                <div>
+                  <strong>{purchaseOrder.reference}</strong> landed cost ({landed.currency}): product {fmtMoney(landed.product_price_per_litre)}
+                  {' '}+ extra costs {fmtMoney(landed.additional_per_litre)} = <strong>{fmtMoney(landed.landed_per_litre)} per litre</strong>.
+                </div>
+                {ccy === landed.currency && Number(form.selling_price) > 0 && (
+                  <div>
+                    Indicative margin: {fmtMoney(Number(form.selling_price) - Number(landed.landed_per_litre))} per litre
+                    {' '}&middot; {fmtMoney(total * (Number(form.selling_price) - Number(landed.landed_per_litre)), ccy)} on {fmtLitres(total)} L.
+                    The extra costs become real shipment expenses from the Financial tab.
+                  </div>
+                )}
+              </div>
+            )}
+
             <h6 className="modal-section-title"><i className="bi bi-columns-gap" aria-hidden="true"></i>Allocation by compartment</h6>
             <div className="table-wrap">
               <div className="table-responsive">
@@ -905,7 +1037,12 @@ function NewShipmentModal({ onClose, onDone }) {
                         <td>
                           <select className="form-select" value={l.tank} onChange={(e) => setLine(i, 'tank', e.target.value)} aria-label="Source tank">
                             <option value="">Choose at loading</option>
-                            {options(tankChoices, (t) => `${t.code}${t.product_label ? ` \u00b7 ${t.product_label}` : ''}`)}
+                            {tanksFor(l.quantity, i).map((r) => <option key={r.tank} value={r.tank}>{tankLabel(r)}</option>)}
+                            {l.tank && !tanksFor(l.quantity, i).some((r) => String(r.tank) === String(l.tank)) && (
+                              <option value={l.tank}>
+                                {`${stock.rows.find((r) => String(r.tank) === String(l.tank))?.code || 'Selected tank'} \u00b7 NOT ENOUGH STOCK`}
+                              </option>
+                            )}
                           </select>
                         </td>
                         <td><input type="number" min="0.001" step="0.001" className="form-control num" value={l.quantity} onChange={(e) => setLine(i, 'quantity', e.target.value)} aria-label="Quantity in litres" /></td>
@@ -929,6 +1066,11 @@ function NewShipmentModal({ onClose, onDone }) {
                 </table>
               </div>
             </div>
+            {form.product && !stock.loading && (shortLine >= 0 || lines.some((l, i) => Number(l.quantity) > 0 && !tanksFor(l.quantity, i).length)) && (
+              <div className="alert alert-danger mt-2 mb-0" role="alert">
+                {stock.error || 'A compartment is larger than the free stock of the tanks. Choose a bigger tank, or add a compartment and split the quantity.'}
+              </div>
+            )}
             <button type="button" className="btn btn-sm btn-secondary mt-2" onClick={() => setLines((ls) => [...ls, emptyLine(form.loading_tank)])}>
               <i className="bi bi-plus-lg"></i> Add compartment
             </button>
@@ -1206,6 +1348,7 @@ function NewShipmentModal({ onClose, onDone }) {
             <div className="kv">
               <KVItem k="Type / priority">{label(form.shipment_type)} &middot; {label(form.priority)}</KVItem>
               <KVItem k="Customer">{data.customers.find((c) => String(c.id) === String(form.customer))?.name || DASH}</KVItem>
+              <KVItem k="Purchase order">{purchaseOrder?.reference || DASH}</KVItem>
               <KVItem k="Route">{form.origin || DASH} {'\u2192'} {form.destination || DASH}</KVItem>
               <KVItem k="Product">{data.products.find((p) => String(p.id) === String(form.product))?.name || DASH}</KVItem>
               <KVItem k="Quantity">{fmtLitres(total)} L</KVItem>

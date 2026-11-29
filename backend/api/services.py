@@ -1246,6 +1246,9 @@ def expense_account(exp):
 def submit_document(obj, user, force_approval=False):
     """Route to approval when a policy applies (or when forced); otherwise auto-approve below thresholds."""
     name = obj.__class__.__name__
+    if name == 'Shipment':
+        from . import tank_stock                            # imported here to avoid a circular import
+        tank_stock.check_shipment_stock(obj)
     if force_approval or has_pending_policy(obj.company, name, _amount_of(obj)):
         return request_approval(obj, user)
     frm, _, ok, _ = APPROVAL_FLOW[name]
@@ -1502,7 +1505,7 @@ def update_shipment_status(sh, new_status, user, *, when=None, location='', comm
     d = as_date(when)
     if new_status == 'LOADING':
         check_dispatch_resources(sh, d)
-        if sh.truck_ownership == 'OWNED':
+        if sh.truck_ownership == 'OWNED' and not VehicleAssignment.objects.filter(shipment=sh, status='ACTIVE').exists():
             VehicleAssignment.objects.create(company=sh.company, vehicle=sh.vehicle, trailer=sh.trailer, driver=sh.driver,
                                              shipment=sh, created_by=user)
     elif new_status == 'LOADED':
@@ -1512,6 +1515,8 @@ def update_shipment_status(sh, new_status, user, *, when=None, location='', comm
         for l in lines:
             if l.loaded_quantity > 0 and not l.tank_id:
                 err('Each loaded line needs a source tank.')
+        from . import tank_stock
+        tank_stock.check_shipment_stock(sh, litres_of=lambda l: l.loaded_quantity)
         sh.loading_quantity = sum((l.loaded_quantity for l in lines), D0)
     elif new_status == 'DISPATCHED':
         check_dispatch_resources(sh, d)
@@ -1578,6 +1583,8 @@ def record_loading(sh, lines, user, loading_date=None):
     if loading_date:
         sh.loading_date = as_date(loading_date)
     sh.save()
+    from . import tank_stock
+    tank_stock.check_shipment_stock(sh, litres_of=lambda l: l.loaded_quantity)   # rolls back if a tank is short
     audit(user, 'RECORD_LOADING', sh, {'loaded': total})
     return sh
 
@@ -2929,3 +2936,176 @@ def landed_cost(po):
         'costs': costs_out,
         'warnings': warnings,
     }
+
+
+
+
+# =========================================================== shipment money statement
+PO_COST_CATEGORY = {   # PO cost category -> (expense category code, name, group, cost component)
+    'CUSTOMS':   ('PO_CUSTOMS', 'Customs duties', 'BORDER', 'CLEARING'),
+    'TRANSPORT': ('PO_TRANSPORT', 'Transport fee (purchase order)', 'TRANSPORT', 'TRANSPORT_HIRED'),
+    'ROAD_USE':  ('PO_ROAD_USE', 'Road use charges', 'BORDER', 'BORDER'),
+    'OTHER':     ('PO_OTHER', 'Other landed cost', 'PROCUREMENT', 'OTHER'),
+}
+
+
+def _po_share(sh):
+    """The shipment's share of its purchase order (by litres)."""
+    po = sh.purchase_order
+    if not po:
+        return None, D0
+    litres = sum((l.quantity for l in po.lines.all()), D0)
+    return po, (min(sh.quantity / litres, Decimal(1)) if litres else D0)
+
+
+def _po_marker(cost, sh):
+    return f'POC{cost.id}-S{sh.id}'
+
+
+@transaction.atomic
+def import_po_costs(sh, user):
+    """Turn the purchase order's estimated extra costs into DRAFT expenses on this shipment (once each)."""
+    if sh.status in ('CLOSED', 'CANCELLED'):
+        err(f'Shipment is {sh.status}.')
+    po, share = _po_share(sh)
+    if not po:
+        err('Link a purchase order to this shipment first.')
+    made = []
+    for c in po.costs.all():
+        marker = _po_marker(c, sh)
+        if Expense.objects.filter(company=sh.company, receipt_no=marker).exclude(status='REJECTED').exists():
+            continue
+        code, name, group, comp = PO_COST_CATEGORY.get(c.category, PO_COST_CATEGORY['OTHER'])
+        cat, _ = ExpenseCategory.objects.get_or_create(
+            code=code, defaults={'name': name, 'group': group, 'cost_component': comp})
+        made.append(Expense.objects.create(
+            company=sh.company, expense_date=sh.planned_dispatch_date or sh.loading_date or today(),
+            category=cat, description=f'{c.get_category_display()} {po.reference} / {sh.reference} {c.description}'.strip()[:255],
+            shipment=sh, payee=c.payee, amount=q2(c.amount * share), currency_id=c.currency_id or po.currency_id,
+            payment_method='CREDIT', receipt_no=marker, status='DRAFT', created_by=user))
+    audit(user, 'IMPORT_PO_COSTS', sh, {'expenses': [e.reference for e in made]})
+    return made
+
+
+def shipment_financials(sh):
+    """
+    Money statement of one shipment in its own currency and in the entity currency.
+      revenue = litres x selling price        fuel cost = litres x purchase price (actual issue cost once dispatched)
+      extra costs = shipment expenses (any status but rejected) + PO estimates not yet imported + trip advance lines
+                    not yet turned into expenses (actual > approved > requested)
+      cost per litre = total cost / litres
+    """
+    co = sh.company
+    fc = co.functional_currency_id
+    ccy = sh.currency_id or fc
+    rate = Decimal(1) if ccy == fc else (sh.exchange_rate or Decimal(1))
+    qty = sh.quantity
+    to_ccy = lambda f: q2(f / rate) if rate else D0
+    warnings, rows = [], []
+
+    def add(section, item, source, status, func):
+        rows.append({'section': section, 'item': item, 'source': source, 'status': status,
+                     'amount': to_ccy(func), 'amount_functional': func})
+
+    revenue_own = q2(qty * sh.selling_price)
+    revenue_f = q2(revenue_own * rate)
+    if sh.stock_issued:
+        fuel_f, fuel_src = sum((l.cost_total for l in sh.lines.all()), D0), 'ACTUAL ISSUE COST'
+        fuel_own = to_ccy(fuel_f)
+    else:
+        fuel_own, fuel_src = q2(qty * sh.purchase_price), 'PURCHASE PRICE'
+        fuel_f = q2(fuel_own * rate)
+
+    extras = []
+    exps = list(Expense.objects.filter(shipment=sh).exclude(status='REJECTED').select_related('category'))
+    markers = {e.receipt_no for e in exps}
+    for e in exps:
+        f = q2(e.total * (e.exchange_rate or 1))
+        extras.append(('Additional costs', f'{e.category.name}: {e.description}'[:120], f'EXPENSE {e.reference}', e.status, f))
+    pending = 0
+    po, share = _po_share(sh)
+    if po:
+        for c in po.costs.all():
+            if _po_marker(c, sh) in markers:
+                continue
+            cc = c.currency_id or po.currency_id or fc
+            try:
+                f = convert(q2(c.amount * share), cc, fc, po.order_date)
+            except ValidationError as ex:
+                warnings.append(' '.join(ex.messages))
+                continue
+            pending += 1
+            extras.append(('Additional costs', f'{c.get_category_display()}: {c.payee}', 'PURCHASE ORDER ESTIMATE', 'NOT POSTED', f))
+    for a in TripAdvance.objects.filter(shipment=sh).exclude(status='CANCELLED').prefetch_related('lines__category'):
+        for l in a.lines.all():
+            if l.expense_id:
+                continue
+            if a.status in ('RECONCILIATION_PENDING', 'RECONCILED'):
+                v, src = l.actual_amount, 'TRIP ACTUAL'
+            elif a.status in ('APPROVED', 'PAID'):
+                v, src = l.approved_amount, 'TRIP APPROVED'
+            else:
+                v, src = l.requested_amount, 'TRIP BUDGET'
+            if v:
+                extras.append(('Trip expenses', f'{l.category.name} {l.description}'.strip(), f'{src} {a.reference}', a.status, v))
+
+    rows.append({'section': 'Revenue', 'item': f'{qty} L x {sh.selling_price}', 'source': 'SHIPMENT PRICE', 'status': '',
+                 'amount': revenue_own, 'amount_functional': revenue_f})
+    rows.append({'section': 'Fuel cost', 'item': f'{qty} L x {sh.purchase_price}', 'source': fuel_src, 'status': '',
+                 'amount': fuel_own, 'amount_functional': fuel_f})
+    for s, i, src, st, f in extras:
+        add(s, i, src, st, f)
+    extra_f = sum((x[4] for x in extras), D0)
+    cost_f = fuel_f + extra_f
+    cost_own = fuel_own + sum((r['amount'] for r in rows[2:]), D0)
+    profit_f, profit_own = revenue_f - cost_f, revenue_own - cost_own
+    return {
+        'id': sh.id, 'reference': sh.reference, 'status': sh.status, 'currency': ccy, 'functional_currency': fc,
+        'exchange_rate': rate, 'litres': qty, 'rows': rows, 'pending_po_costs': pending, 'has_po': bool(po), 'warnings': warnings,
+        'revenue': revenue_own, 'revenue_functional': revenue_f, 'fuel_cost': fuel_own, 'fuel_cost_functional': fuel_f,
+        'extra_costs': cost_own - fuel_own, 'extra_costs_functional': extra_f,
+        'total_cost': cost_own, 'total_cost_functional': cost_f, 'profit': profit_own, 'profit_functional': profit_f,
+        'margin_pct': q3(profit_f / revenue_f * 100) if revenue_f else D0,
+        'cost_per_litre': q6(cost_own / qty) if qty else D0, 'cost_per_litre_functional': q6(cost_f / qty) if qty else D0,
+    }
+
+
+def financials_table(d):
+    rows = [[r['section'], r['item'], r['source'], r['status'], r['amount'], r['amount_functional']] for r in d['rows']]
+    rows += [['TOTAL', 'Total cost', '', '', d['total_cost'], d['total_cost_functional']],
+             ['RESULT', 'Profit', '', '', d['profit'], d['profit_functional']],
+             ['RESULT', 'Margin %', '', '', d['margin_pct'], d['margin_pct']],
+             ['RESULT', 'Cost per litre', '', '', d['cost_per_litre'], d['cost_per_litre_functional']]]
+    return (f"Shipment money {d['reference']}",
+            ['Section', 'Item', 'Source', 'Status', d['currency'], d['functional_currency']], rows)
+
+
+def financial_summary(shipments):
+    rows, tot = [], {}
+    for sh in shipments:
+        try:
+            d = shipment_financials(sh)
+        except ValidationError:
+            continue
+        rows.append({'id': sh.id, 'reference': sh.reference, 'status': sh.status, 'type': sh.shipment_type,
+                     'customer': str(sh.customer or ''), 'product': sh.product.name, 'litres': d['litres'],
+                     'currency': d['currency'], 'revenue': d['revenue'], 'total_cost': d['total_cost'],
+                     'profit': d['profit'], 'margin_pct': d['margin_pct'], 'functional_currency': d['functional_currency'],
+                     'revenue_functional': d['revenue_functional'], 'total_cost_functional': d['total_cost_functional'],
+                     'profit_functional': d['profit_functional'], 'pending_po_costs': d['pending_po_costs']})
+        t = tot.setdefault(d['functional_currency'], {'currency': d['functional_currency'], 'revenue': D0, 'cost': D0, 'profit': D0})
+        t['revenue'] += d['revenue_functional']
+        t['cost'] += d['total_cost_functional']
+        t['profit'] += d['profit_functional']
+    return {'rows': rows, 'totals': list(tot.values())}
+
+
+def financial_summary_table(res):
+    cols = ['Reference', 'Status', 'Type', 'Customer', 'Product', 'Litres', 'Currency', 'Revenue', 'Total cost', 'Profit',
+            'Margin %', 'Entity currency', 'Revenue (entity)', 'Total cost (entity)', 'Profit (entity)']
+    rows = [[r['reference'], r['status'], r['type'], r['customer'], r['product'], r['litres'], r['currency'], r['revenue'],
+             r['total_cost'], r['profit'], r['margin_pct'], r['functional_currency'], r['revenue_functional'],
+             r['total_cost_functional'], r['profit_functional']] for r in res['rows']]
+    for t in res['totals']:
+        rows.append(['TOTAL', '', '', '', '', '', '', '', '', '', '', t['currency'], t['revenue'], t['cost'], t['profit']])
+    return 'Shipments money summary', cols, rows

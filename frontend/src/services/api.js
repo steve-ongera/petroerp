@@ -391,6 +391,10 @@ const shipments = {
   updateStatus: (id, b) => post(`/shipments/${id}/update-status/`, toFormData(b)),
   /** body: { lines: [{ id, loaded_quantity, tank?, compartment? }], loading_date? } (status must be LOADING) */
   recordLoading: (id, b) => post(`/shipments/${id}/record-loading/`, b),
+  /** params: { company, exclude_shipment? } -> [{ tank, code, depot, product, on_hand, committed, free, held_by }] */
+  tankAvailability: (params) => get('/shipments/tank-availability/', params),
+  /** Before dispatch only. body: { line, sources: [{ tank, quantity }], reason? } */
+  changeSourceTank: (id, b) => post(`/shipments/${id}/change-source-tank/`, b),
   /** body: { distance_km?, fuel_issued_litres?, fuel_used_litres?, expected_delivery? } */
   tripData: (id, b) => post(`/shipments/${id}/trip-data/`, b),
   /**
@@ -406,6 +410,12 @@ const shipments = {
   /** Vehicle / driver / truck readiness checklist: { ready, checks:[{key,label,ok,detail}], vehicle, driver, ... } */
   compliance: (id) => get(`/shipments/${id}/compliance/`),
   timeline: (id) => get(`/shipments/${id}/timeline/`),
+  financials: (id) => get(`/shipments/${id}/financials/`),
+  exportFinancials: (id, fmt = 'xlsx') => download(`/shipments/${id}/financials/`, { export: fmt }),
+  /** Creates DRAFT expenses from the linked purchase order's estimated costs (once each). */
+  importPoCosts: (id) => post(`/shipments/${id}/import-po-costs/`),
+  financialSummary: (params) => get('/shipments/financial-summary/', params),
+  exportFinancialSummary: (params, fmt = 'xlsx') => download('/shipments/financial-summary/', { ...params, export: fmt }),
 };
 const shipmentStatusHistory = readOnly('shipment-status-history');
 const shipmentStages = crud('shipment-stages');
