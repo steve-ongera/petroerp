@@ -7,6 +7,9 @@
  * (INVENTORY, GRNI, AP, AR, VAT_INPUT, VAT_OUTPUT, COGS, SALARIES_EXP, ...).
  * The checklist at the top shows every key the system needs, grouped by the feature that uses it,
  * and which ones are still missing for the selected company. Click a missing key to map it.
+ *
+ * Expense categories (GET /expense-categories/) are listed too. Posting an expense looks for EXP_<category code>
+ * first, then EXP_<category group>. These keys are case sensitive, so they are saved exactly as shown.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useApp, useAuth } from '../../context/AppContext';
@@ -57,6 +60,7 @@ export default function AccountMappings() {
 
   const [rows, setRows] = useState([]);
   const [accounts, setAccounts] = useState([]);
+  const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
@@ -64,14 +68,15 @@ export default function AccountMappings() {
   const [showList, setShowList] = useState(true);
 
   const load = useCallback(async () => {
-    if (!companyId) { setRows([]); setAccounts([]); setLoading(false); return; }
+    if (!companyId) { setRows([]); setAccounts([]); setCategories([]); setLoading(false); return; }
     setLoading(true); setError('');
     try {
-      const [m, a] = await Promise.all([
+      const [m, a, c] = await Promise.all([
         api.accountMappings.listAll({ company: companyId, ordering: 'key' }),
         api.accounts.listAll({ company: companyId, ordering: 'code' }),
+        api.expenseCategories.listAll({ ordering: 'code' }),
       ]);
-      setRows(m); setAccounts(a);
+      setRows(m); setAccounts(a); setCategories(c.filter((x) => x.is_active));
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
   }, [companyId]);
@@ -85,6 +90,10 @@ export default function AccountMappings() {
     [mapped],
   );
   const total = SUGGESTED_KEYS.length;
+  const unmappedCategories = useMemo(
+    () => categories.filter((c) => !mapped.has(`EXP_${c.code}`) && !mapped.has(`EXP_${c.group}`)),
+    [categories, mapped],
+  );
 
   const remove = async (r) => {
     if (!window.confirm(`Remove mapping for "${r.key}"?`)) return;
@@ -170,7 +179,9 @@ export default function AccountMappings() {
         <i className="bi bi-info-circle" aria-hidden="true"></i>
         <span style={{ flex: 1 }}>
           Every posting looks up its account by key. If a key is not mapped, the server rejects the whole action with
-          {' '}<code>Account mapping "KEY" is not configured</code>. Map the account to the company named in that message.
+          {' '}<code>Account mapping "KEY" is not configured</code>, or for expenses
+          {' '}<code>No accounting code for category CODE</code>. Choose the company the record belongs to, then map the
+          {' '}missing key. For an expense error, click the category under &quot;Expense categories without an account&quot;.
         </span>
       </div>
 
@@ -199,6 +210,51 @@ export default function AccountMappings() {
                 Red keys are missing for this company. Click one to map it. Expense postings also use optional
                 {' '}<code>EXP_&lt;category code&gt;</code> / <code>EXP_&lt;group&gt;</code> keys when an expense has no account of its own.
               </p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {!loading && companyId && !error && (
+        <section className="page-card" style={{ marginBottom: '1rem' }}>
+          <div className="table-wrap__header">
+            <span className="panel-title">
+              <i className={`bi ${unmappedCategories.length ? 'bi-exclamation-triangle text-danger' : 'bi-check-circle text-success'}`}></i>
+              Expense categories without an account
+            </span>
+            <span className="chart-card__subtitle">
+              {unmappedCategories.length ? `${unmappedCategories.length} of ${categories.length} missing` : 'All mapped'}
+            </span>
+          </div>
+          {unmappedCategories.length > 0 && (
+            <div className="table-wrap">
+              <div className="table-responsive">
+                <table className="table table-hover mb-0">
+                  <thead>
+                    <tr><th>Category code</th><th>Name</th><th>Group</th><th>Shipment cost type</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    {unmappedCategories.map((c) => (
+                      <tr key={c.id}>
+                        <td className="cell-mono fw-600">{c.code}</td>
+                        <td className="cell-name">{c.name}</td>
+                        <td>{c.group}</td>
+                        <td>
+                          {c.cost_component === 'NONE'
+                            ? <span className="text-danger">NONE (cannot be used as a shipment cost)</span>
+                            : c.cost_component.replace(/_/g, ' ')}
+                        </td>
+                        <td className="text-right">
+                          <button type="button" className="btn btn-sm btn-primary"
+                                  onClick={() => setEditing({ key: `EXP_${c.code}`, account: '', label: `${c.name} (${c.code})` })}>
+                            <i className="bi bi-link-45deg"></i> Map account
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </section>
@@ -320,14 +376,17 @@ function MappingModal({ row, accounts, companyId, onClose, onSaved }) {
 
   // Only postable, active accounts can receive a posting; keep the current choice visible when editing.
   const options = accounts.filter((a) => (a.is_postable && a.is_active) || String(a.id) === String(row.account));
-  const hint = HINT[form.key.trim().toUpperCase()];
+  const isExpenseKey = form.key.trim().toUpperCase().startsWith('EXP_');
+  const hint = isExpenseKey ? 'EXPENSE' : HINT[form.key.trim().toUpperCase()];
 
   const submit = async (e) => {
     e.preventDefault(); setError(''); setFieldErr({});
     if (!companyId) { setError('Choose a company at the top of the page first.'); return; }
     setBusy(true);
     try {
-      const body = { key: form.key.trim().toUpperCase(), account: Number(form.account), company: Number(companyId) };
+      // A key picked from a list is kept exactly (category codes are case sensitive); typed system keys are upper-cased.
+      const key = keyLocked ? form.key : isExpenseKey ? form.key.trim() : form.key.trim().toUpperCase();
+      const body = { key, account: Number(form.account), company: Number(companyId) };
       if (isNew) await api.accountMappings.create(body); else await api.accountMappings.update(row.id, body);
       onSaved();
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
@@ -339,7 +398,7 @@ function MappingModal({ row, accounts, companyId, onClose, onSaved }) {
       show
       onClose={onClose}
       title={isNew ? (row.key ? `Map ${row.key}` : 'New mapping') : `Edit ${row.key}`}
-      subtitle="Link a system key to a GL account"
+      subtitle={row.label ? `Expense category: ${row.label}` : 'Link a system key to a GL account'}
       icon="bi-diagram-3"
       footer={
         <>
