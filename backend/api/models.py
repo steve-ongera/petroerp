@@ -714,6 +714,23 @@ class PurchaseOrderLine(Line):
     received_quantity = Qty()
 
 
+class PurchaseOrderCost(models.Model):
+    """Estimated landing / delivery cost on a purchase order (transport, customs, road use, other)."""
+    order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name='costs')
+    category = Choice('TRANSPORT CUSTOMS ROAD_USE OTHER')
+    description = Char(160)
+    payee = Char(150)                                   # who will be paid (transporter, clearing agent, authority ...)
+    amount = Money()                                    # in `currency`
+    currency = OFK('Currency')                          # blank = same currency as the purchase order
+    tax_code = Char(20)                                 # informational for now (not used in the landed cost maths)
+    allocation_method = Choice('LITRES VALUE')          # how the cost is spread over the PO lines
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f'{self.get_category_display()} {self.amount}'
+
 class GoodsReceipt(Doc):
     DOC_TYPE = 'GRN'
     purchase_order = FK('PurchaseOrder')

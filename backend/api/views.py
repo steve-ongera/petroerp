@@ -461,7 +461,6 @@ reg('supplier-quotations', m.SupplierQuotation, simple_status=('RECEIVED', 'ACCE
 # ====================================================================== procurement
 reg('purchase-requisitions', m.PurchaseRequisition, simple_status=('CONVERTED',), editable=('DRAFT',))
 
-
 @route('purchase-orders')
 class PurchaseOrderViewSet(make_viewset(m.PurchaseOrder, filters_=('supplier', 'requisition'), date_field='order_date')):
     def perform_create(self, serializer):
@@ -482,8 +481,27 @@ class PurchaseOrderViewSet(make_viewset(m.PurchaseOrder, filters_=('supplier', '
         d = sz.ReceiveGoodsIn(data=request.data)
         d.is_valid(raise_exception=True)
         v = d.validated_data
+        if v.get('vehicle_reg'):
+            v['vehicle_reg'] = ' '.join(v['vehicle_reg'].upper().split())      # KDA  123a -> KDA 123A
         grn = svc.receive_goods(po, v.pop('line'), v.pop('tank'), request.user, **v)
         return Response(sz.serializer_for(m.GoodsReceipt)(grn).data, status=201)
+
+    @action(detail=True, methods=['get'], url_path='vehicle-suggestion')
+    def vehicle_suggestion(self, request, pk=None):
+        """Truck of the latest live shipment linked to this purchase order (owned or hired), or {} when there is none."""
+        po = self.get_object()
+        sh = (m.Shipment.objects.filter(purchase_order=po)
+              .exclude(status__in=('DRAFT', 'AWAITING_APPROVAL', 'CANCELLED'))
+              .select_related('vehicle', 'hired_truck').order_by('-id').first())
+        if not sh:
+            return Response({})
+        if sh.truck_ownership == 'OWNED' and sh.vehicle_id:
+            reg, kind = sh.vehicle.registration_number, 'OWNED'
+        elif sh.hired_truck_id:
+            reg, kind = sh.hired_truck.registration_number, 'HIRED'
+        else:
+            return Response({})
+        return Response({'registration_number': reg, 'ownership': kind, 'shipment': sh.reference})
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -494,6 +512,7 @@ class PurchaseOrderViewSet(make_viewset(m.PurchaseOrder, filters_=('supplier', '
         po.save(update_fields=['status'])
         svc.audit(request.user, 'CANCEL', po)
         return Response({'status': po.status})
+
 
 
 reg('goods-receipts', m.GoodsReceipt, readonly=True, date_field='receipt_date')

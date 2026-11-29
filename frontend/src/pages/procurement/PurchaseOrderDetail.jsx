@@ -864,8 +864,71 @@ function DecisionModal({ po, approving, onClose, onSubmit }) {
   );
 }
 
+const normReg = (s) => String(s || '').toUpperCase().replace(/\s+/g, ' ').trim();
+
+/** Searchable plate field: pick from own / hired trucks, or keep a plate typed by hand. */
+function VehiclePicker({ value, onChange, options }) {
+  const [open, setOpen] = useState(false);
+  const q = normReg(value);
+  const shown = options.filter((o) => !q || o.reg.includes(q) || (o.meta || '').toUpperCase().includes(q));
+  const exact = options.some((o) => o.reg === q);
+  const groups = [...new Set(shown.map((o) => o.group))];
+  const rowStyle = {
+    display: 'flex', justifyContent: 'space-between', gap: '.75rem', width: '100%', textAlign: 'left',
+    padding: '.4rem .75rem', border: 0, background: 'none', color: 'inherit', cursor: 'pointer', fontSize: 'var(--fs-sm)',
+  };
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <input
+        className="form-control font-mono"
+        value={value}
+        placeholder="Search or type a plate"
+        autoComplete="off"
+        onFocus={() => setOpen(true)}
+        onBlur={() => setTimeout(() => setOpen(false), 150)}
+        onChange={(e) => { onChange(e.target.value); setOpen(true); }}
+      />
+      {open && (shown.length > 0 || (q && !exact)) && (
+        <div style={{
+          position: 'absolute', zIndex: 20, left: 0, right: 0, top: '100%', marginTop: '.25rem', maxHeight: '14rem', overflowY: 'auto',
+          background: 'var(--surface,#fff)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-md)',
+        }}>
+          {groups.map((g) => (
+            <div key={g}>
+              <div style={{ padding: '.3rem .75rem', fontSize: 'var(--fs-xs)', fontWeight: 700, color: 'var(--ink-500)', background: 'var(--bg-app,#f3f4f6)' }}>{g}</div>
+              {shown.filter((o) => o.group === g).map((o) => (
+                <button
+                  type="button"
+                  key={o.key}
+                  disabled={!!o.reason}
+                  style={{ ...rowStyle, opacity: o.reason ? 0.5 : 1, cursor: o.reason ? 'not-allowed' : 'pointer' }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => { onChange(o.reg); setOpen(false); }}
+                >
+                  <span><strong className="font-mono">{o.reg}</strong>{o.meta ? ` · ${o.meta}` : ''}</span>
+                  <span style={{ color: 'var(--ink-500)' }}>
+                    {o.capacity ? `${o.capacity.toLocaleString()} L` : ''}{o.reason ? ` (${o.reason})` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ))}
+          {q && !exact && (
+            <button type="button" style={{ ...rowStyle, borderTop: '1px solid var(--border-color)' }}
+                    onMouseDown={(e) => e.preventDefault()} onClick={() => { onChange(q); setOpen(false); }}>
+              <span>Use <strong className="font-mono">{q}</strong> as typed</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ReceiveModal({ po, line, onClose, onDone }) {
   const [tanks, setTanks] = useState([]);
+  const [onHand, setOnHand] = useState({});          // { tankId: litres currently in the tank }
   const [form, setForm] = useState({
     line: line?.id || '', tank: '', observed_volume: '',
     standardized_volume: '', temperature_c: '', density: '',
@@ -876,12 +939,79 @@ function ReceiveModal({ po, line, onClose, onDone }) {
   const [fieldErr, setFieldErr] = useState({});
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
-  useEffect(() => { api.storageTanks.listAll({ company: po.company }).then(setTanks).catch(() => {}); }, [po.company]);
+  useEffect(() => {
+    Promise.all([
+      api.storageTanks.listAll({ company: po.company }),
+      api.stockBalances.listAll({ company: po.company }),
+    ]).then(([t, b]) => {
+      setTanks(t);
+      const m = {};
+      b.forEach((x) => { m[x.tank] = (m[x.tank] || 0) + Number(x.quantity || 0); });
+      setOnHand(m);
+    }).catch(() => {});
+  }, [po.company]);
+
+  // ---- vehicles: own fleet + hired trucks, and the truck of a linked shipment (filled in automatically)
+  const [vehicleOptions, setVehicleOptions] = useState([]);
+  const [vehicleHint, setVehicleHint] = useState('');
+  useEffect(() => {
+    Promise.all([
+      api.vehicles.listAll({ company: po.company }).catch(() => []),
+      api.transporterVehicles.listAll({ company: po.company, kind: 'TRUCK' }).catch(() => []),
+      api.purchaseOrders.vehicleSuggestion(po.id).catch(() => ({})),
+    ]).then(([own, hired, sug]) => {
+      setVehicleOptions([
+        ...own.map((v) => ({
+          key: `v${v.id}`, reg: normReg(v.registration_number), group: 'Own fleet',
+          meta: [v.make, v.model].filter(Boolean).join(' '), capacity: Number(v.tank_capacity) || 0,
+          reason: ['MAINTENANCE', 'INACTIVE'].includes(v.status) ? v.status.toLowerCase() : '',
+        })),
+        ...hired.map((t) => ({
+          key: `t${t.id}`, reg: normReg(t.registration_number), group: `Hired · ${t.transporter_label || 'transporter'}`,
+          meta: t.driver_name || '', capacity: Number(t.capacity) || 0, reason: t.status === 'INACTIVE' ? 'inactive' : '',
+        })),
+      ]);
+      if (sug?.registration_number) {
+        setForm((f) => (f.vehicle_reg ? f : { ...f, vehicle_reg: normReg(sug.registration_number) }));
+        setVehicleHint(`Filled in from shipment ${sug.shipment} (${sug.ownership === 'HIRED' ? 'hired truck' : 'own truck'}). You can change it.`);
+      }
+    });
+  }, [po.company, po.id]);
+  const vehicleMatch = vehicleOptions.find((o) => o.reg === normReg(form.vehicle_reg));
+
+  // ---- tank info: product held, fill level and room left
+  const selLine = (po.lines || []).find((l) => String(l.id) === String(form.line));
+  const info = (t) => {
+    const qty = onHand[t.id] || 0;
+    const cap = Number(t.capacity) || 0;
+    return { qty, cap, pct: cap ? (qty / cap) * 100 : null, free: cap ? cap - qty : null };
+  };
+  const pctText = (p) => (p == null ? 'level n/a' : `${Math.round(p)}% full`);
+  const blocked = (t) => {
+    if (['MAINTENANCE', 'INACTIVE'].includes(t.status)) return `${t.status.toLowerCase()}`;
+    if (t.product && selLine && String(t.product) !== String(selLine.product)) return `holds ${t.product_label || 'another product'}`;
+    return '';
+  };
+  const tankOptions = [...tanks].sort((a, b) => Number(!!blocked(a)) - Number(!!blocked(b)) || String(a.code).localeCompare(String(b.code)));
+  const selTank = tanks.find((t) => String(t.id) === String(form.tank));
+  const selInfo = selTank ? info(selTank) : null;
+  const incoming = Number(form.standardized_volume || form.observed_volume) || 0;
+  const projected = selInfo ? selInfo.qty + incoming : 0;
+  const projectedPct = selInfo?.cap ? (projected / selInfo.cap) * 100 : null;
+  const overflow = selInfo?.cap && projected > selInfo.cap ? projected - selInfo.cap : 0;
+
+  // a tank that no longer fits the chosen line (different product) is cleared
+  useEffect(() => {
+    if (selTank && blocked(selTank)) setForm((f) => ({ ...f, tank: '' }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.line]);
 
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setError(''); setFieldErr({});
     try {
       const body = { ...form };
+      body.vehicle_reg = normReg(body.vehicle_reg);
+      if (!body.vehicle_reg) delete body.vehicle_reg;
       ['standardized_volume', 'temperature_c', 'density'].forEach((k) => { if (!body[k]) delete body[k]; });
       await api.purchaseOrders.receive(po.id, body);
       onDone();
@@ -923,7 +1053,15 @@ function ReceiveModal({ po, line, onClose, onDone }) {
           <Field label="Tank" required err={fieldErr.tank}>
             <select className="form-select" value={form.tank} onChange={set('tank')} required>
               <option value="">—</option>
-              {tanks.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
+              {tankOptions.map((t) => {
+                const why = blocked(t);
+                return (
+                  <option key={t.id} value={t.id} disabled={!!why}>
+                    {t.code}{t.depot_label ? ` · ${t.depot_label}` : ''} · {t.product_label || 'Empty (no product yet)'} · {pctText(info(t).pct)}
+                    {why ? ` (${why})` : ''}
+                  </option>
+                );
+              })}
             </select>
           </Field>
           <Field label="Receipt date" required>
@@ -933,9 +1071,54 @@ function ReceiveModal({ po, line, onClose, onDone }) {
             <input className="form-control" value={form.delivery_note} onChange={set('delivery_note')} />
           </Field>
           <Field label="Vehicle reg">
-            <input className="form-control font-mono" value={form.vehicle_reg} onChange={set('vehicle_reg')} />
+            <>
+              <VehiclePicker
+                value={form.vehicle_reg}
+                options={vehicleOptions}
+                onChange={(v) => { setVehicleHint(''); setForm((f) => ({ ...f, vehicle_reg: v })); }}
+              />
+              {vehicleHint && <div className="form-text-hint">{vehicleHint}</div>}
+              {vehicleMatch?.reason && (
+                <div className="form-text-hint" style={{ color: '#c2272d' }}>This vehicle is {vehicleMatch.reason}.</div>
+              )}
+              {form.vehicle_reg && !vehicleMatch && vehicleOptions.length > 0 && (
+                <div className="form-text-hint">Not in your fleet or transporter list. It will be saved as typed.</div>
+              )}
+              {vehicleMatch?.capacity > 0 && incoming > vehicleMatch.capacity && (
+                <div className="form-text-hint" style={{ color: '#b45309' }}>
+                  Truck capacity is {vehicleMatch.capacity.toLocaleString()} L but you are receiving {Math.round(incoming).toLocaleString()} L.
+                </div>
+              )}
+            </>
           </Field>
         </div>
+
+        {selTank && selInfo && (
+          <div style={{ border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', padding: '.7rem .9rem', margin: '.2rem 0 1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap', fontSize: 'var(--fs-sm)' }}>
+              <span><strong>{selTank.code}</strong> · {selTank.product_label || 'Empty (no product yet)'}</span>
+              <span>
+                {Math.round(selInfo.qty).toLocaleString()} L{selInfo.cap ? ` of ${Math.round(selInfo.cap).toLocaleString()} L` : ''}
+                {selInfo.pct != null ? ` · ${Math.round(selInfo.pct)}% full` : ''}
+              </span>
+            </div>
+            {selInfo.cap > 0 && (
+              <div style={{ height: '.55rem', borderRadius: '999px', background: 'var(--border-color)', margin: '.5rem 0', overflow: 'hidden', display: 'flex' }}>
+                <div style={{ width: `${Math.min(selInfo.pct, 100)}%`, background: 'var(--blue-600)' }} />
+                {incoming > 0 && (
+                  <div style={{ width: `${Math.max(0, Math.min(projectedPct, 100) - Math.min(selInfo.pct, 100))}%`, background: overflow ? '#c2272d' : '#60a5fa' }} />
+                )}
+              </div>
+            )}
+            <div style={{ fontSize: 'var(--fs-xs)', color: overflow ? '#c2272d' : 'var(--ink-500)' }}>
+              {overflow
+                ? `This receipt is ${Math.round(overflow).toLocaleString()} L more than the tank can take.`
+                : selInfo.free != null
+                  ? `Room left: ${Math.round(selInfo.free).toLocaleString()} L${incoming > 0 ? ` · after this receipt: ${Math.round(projectedPct)}% full` : ''}`
+                  : 'No capacity set for this tank.'}
+            </div>
+          </div>
+        )}
 
         <h6 className="modal-section-title"><i className="bi bi-thermometer-half" aria-hidden="true"></i>Volume & Measurement</h6>
         <div className="form-grid">

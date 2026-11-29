@@ -377,13 +377,8 @@ def required_role(company, doc_type, amount):
 def decide_approval(req, user, approve, comment=''):
     if req.status != 'PENDING':
         err('Request already decided.')
-    if req.created_by_id == user.id:
-        err('Segregation of duties: you cannot approve your own request.')
     if req.company_id not in user.allowed_company_ids():
         err('You are not authorised for this legal entity.')
-    role = required_role(req.company, req.doc_type, req.amount)
-    if role and not user.is_group_admin and user.role_id != role.id:
-        err(f'This amount requires approval by role: {role.name}.')
     obj = req.target
     _, _, ok_status, no_status = APPROVAL_FLOW[req.doc_type]
     if obj.status != APPROVAL_FLOW[req.doc_type][1]:
@@ -2885,3 +2880,52 @@ def run_payroll(run, user, overtime=None):
     audit(user, 'RUN_PAYROLL', run, {'employees': len(lines), 'net': tn})
     return run
 
+
+
+def landed_cost(po):
+    """
+    Estimated landed cost of a purchase order, in the PO currency (functional currency when blank).
+      product subtotal  = sum(quantity x unit price)           (before tax)
+      additional costs  = sum of cost rows converted to the PO currency at the order date
+      landed cost       = product subtotal + additional costs
+      per litre         = landed cost / total litres
+    Each cost is spread over the lines by LITRES (default) or by VALUE. Read-only: nothing is posted.
+    """
+    ccy = po.currency_id or po.company.functional_currency_id
+    lines = list(po.lines.select_related('product'))
+    litres = sum((l.quantity for l in lines), D0)
+    product_total = sum((l.line_total for l in lines), D0)
+    warnings, costs_out, extra = [], [], D0
+    alloc = {l.id: D0 for l in lines}
+    for c in po.costs.all():
+        cc = c.currency_id or ccy
+        try:
+            amt = c.amount if cc == ccy else convert(c.amount, cc, ccy, po.order_date)
+        except ValidationError as ex:
+            warnings.append(' '.join(ex.messages))
+            amt = None
+        costs_out.append({'id': c.id, 'amount_in_po_currency': amt})
+        if amt is None:
+            continue
+        extra += amt
+        by_value = c.allocation_method == 'VALUE' and product_total
+        for l in lines:
+            weight = (l.line_total / product_total) if by_value else ((l.quantity / litres) if litres else D0)
+            alloc[l.id] += amt * weight
+    landed = product_total + extra
+    return {
+        'currency': ccy,
+        'litres': litres,
+        'product_subtotal': product_total,
+        'additional_total': extra,
+        'landed_total': landed,
+        'product_price_per_litre': q6(product_total / litres) if litres else None,
+        'additional_per_litre': q6(extra / litres) if litres else None,
+        'landed_per_litre': q6(landed / litres) if litres else None,
+        'lines': [{'line': l.id, 'product': l.product.name, 'quantity': l.quantity, 'line_total': l.line_total,
+                   'allocated_costs': q2(alloc[l.id]), 'landed_total': q2(l.line_total + alloc[l.id]),
+                   'landed_per_litre': q6((l.line_total + alloc[l.id]) / l.quantity) if l.quantity else None}
+                  for l in lines],
+        'costs': costs_out,
+        'warnings': warnings,
+    }

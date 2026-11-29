@@ -86,7 +86,46 @@ def make_nested(model, line_model, parent_field, read_only=(), computed=()):
 
 
 # ---------------------------------------------------------------- explicit serializers
-PurchaseOrderSerializer = make_nested(m.PurchaseOrder, m.PurchaseOrderLine, 'order')
+POCostSerializer = make_serializer(m.PurchaseOrderCost, exclude=('order',))
+
+_PurchaseOrderBase = make_nested(m.PurchaseOrder, m.PurchaseOrderLine, 'order')
+
+
+class PurchaseOrderSerializer(_PurchaseOrderBase):
+    """Purchase order with its lines AND its estimated additional costs, written in one transaction."""
+    costs = POCostSerializer(many=True, required=False)
+    landed_cost = serializers.SerializerMethodField()
+
+    def get_landed_cost(self, obj):
+        return svc.landed_cost(obj)
+
+    def validate_costs(self, costs):
+        for c in costs:
+            if c.get('amount') is not None and c['amount'] < 0:
+                raise serializers.ValidationError('Cost amounts cannot be negative.')
+        return costs
+
+    def _save_costs(self, po, costs):
+        for c in costs:
+            m.PurchaseOrderCost.objects.create(order=po, **dict(c))
+
+    @transaction.atomic
+    def create(self, vd):
+        costs = vd.pop('costs', [])
+        po = super().create(vd)
+        self._save_costs(po, costs)
+        return po
+
+    @transaction.atomic
+    def update(self, instance, vd):
+        costs = vd.pop('costs', None)
+        po = super().update(instance, vd)
+        if costs is not None:                       # sending [] clears them; omitting the key keeps them
+            po.costs.all().delete()
+            self._save_costs(po, costs)
+        return po
+
+    
 PurchaseInvoiceSerializer = make_nested(m.PurchaseInvoice, m.PurchaseInvoiceLine, 'invoice',
                                         read_only=('amount_paid', 'amount_credited'), computed=('outstanding',))
 SalesOrderSerializer = make_nested(m.SalesOrder, m.SalesOrderLine, 'order')

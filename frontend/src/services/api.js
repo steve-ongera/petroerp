@@ -264,11 +264,14 @@ const supplierPrices = crud('supplier-prices');
 const supplierQuotations = withStatus('supplier-quotations', crud('supplier-quotations'));
 const purchaseRequisitions = withStatus('purchase-requisitions', withSubmit('purchase-requisitions', crud('purchase-requisitions')));
 const purchaseOrders = {
-  ...withSubmit('purchase-orders', crud('purchase-orders')),
-  /** body: { line, tank, observed_volume, standardized_volume?, temperature_c?, density?, receipt_date?, delivery_note?, vehicle_reg? } */
-  receive: (id, body) => post(`/purchase-orders/${id}/receive/`, body),
-  cancel: (id) => post(`/purchase-orders/${id}/cancel/`),
+   ...withSubmit('purchase-orders', crud('purchase-orders')),
+   /** body: { line, tank, observed_volume, standardized_volume?, temperature_c?, density?, receipt_date?, delivery_note?, vehicle_reg? } */
+   receive: (id, body) => post(`/purchase-orders/${id}/receive/`, body),
+   cancel: (id) => post(`/purchase-orders/${id}/cancel/`),
+   /** Truck of the linked shipment, if any: { registration_number, ownership, shipment } or {} */
+   vehicleSuggestion: (id) => get(`/purchase-orders/${id}/vehicle-suggestion/`),
 };
+
 const goodsReceipts = readOnly('goods-receipts');
 /** body: { goods_receipt, quantity, return_date?, reason? } */
 const purchaseReturns = { list: readOnly('purchase-returns').list, get: readOnly('purchase-returns').get, create: (b) => post('/purchase-returns/', b) };
