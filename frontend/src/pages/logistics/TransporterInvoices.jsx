@@ -2,6 +2,7 @@
  * Transporter invoices.
  * - CRUD /transporter-invoices/ (make_serializer, computed outstanding)
  * - POST /transporter-invoices/:id/post/  ? svc.post_transporter_invoice (creates a linked Expense + journal)
+ * Enter the FULL hire charge. Costs we paid for the truck (costs_taken_out) come off what we still owe.
  * An inbound-haul invoice can be posted only after its booking is linked to the received load (Bookings page);
  * the hire cost is then added to that load's stock cost.
  */
@@ -154,7 +155,7 @@ export default function TransporterInvoices() {
         </div>
 
         {loading ? (
-          <TableSkeleton rows={8} columns={9} />
+          <TableSkeleton rows={8} columns={10} />
         ) : rows.length === 0 ? (
           <div className="empty-state">
             <i className="bi bi-receipt"></i>
@@ -174,8 +175,9 @@ export default function TransporterInvoices() {
                     <th>Date</th>
                     <th>Transporter</th>
                     <th>Booking</th>
-                    <th className="text-right">Total</th>
-                    <th className="text-right">Outstanding</th>
+                    <th className="text-right">Hire charge</th>
+                    <th className="text-right">Costs we paid</th>
+                    <th className="text-right">Still to pay</th>
                     <th>Status</th>
                     <th className="text-center" style={{ width: '9rem' }}>Actions</th>
                   </tr>
@@ -189,7 +191,23 @@ export default function TransporterInvoices() {
                       <td className="cell-name">{i.transporter_label || i.transporter}</td>
                       <td className="cell-mono">{i.booking_label || i.booking}</td>
                       <td className="cell-num">{i.currency} {fmtMoney(i.total)}</td>
-                      <td className="cell-num">{fmtMoney(i.outstanding)}</td>
+                      <td className="cell-num">
+                        {i.costs_taken_out?.length ? (
+                          <details>
+                            <summary>
+                              {i.status === 'DRAFT'
+                                ? `${i.costs_taken_out.length} to take off`
+                                : fmtMoney(i.costs_taken_out.reduce((sum, c) => sum + Number(c.deducted_amount || 0), 0))}
+                            </summary>
+                            {i.costs_taken_out.map((c) => (
+                              <div key={c.id} className="text-muted-soft" style={{ textAlign: 'left', whiteSpace: 'normal' }}>
+                                {c.reference} {c.category}: {c.currency} {fmtMoney(c.amount)}
+                              </div>
+                            ))}
+                          </details>
+                        ) : '—'}
+                      </td>
+                      <td className="cell-num">{i.status === 'DRAFT' ? '—' : fmtMoney(i.outstanding)}</td>
                       <td>
                         <span className={`status-pill ${statusPill(i.status)}`}>{i.status.replace('_', ' ')}</span>
                       </td>
@@ -337,6 +355,10 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
         </div>
 
         <h6 className="modal-section-title"><i className="bi bi-cash-coin" aria-hidden="true"></i>Amounts</h6>
+        <p className="text-muted-soft" style={{ fontSize: '0.8125rem' }}>
+          Enter the full hire charge. Do not subtract fuel, mileage or border fees yourself: costs recorded as taken out
+          of the hire charge are subtracted automatically when the invoice is posted.
+        </p>
         <div className="form-grid">
           <Field label="Subtotal" required err={fieldErr.subtotal}>
             <input type="number" step="0.01" className="form-control num" value={form.subtotal} onChange={set('subtotal')} required />
