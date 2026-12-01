@@ -419,6 +419,7 @@ def load_row(gr, display):
     else:
         qs = m.Expense.objects.filter(Q(shipment_id=gr.shipment_id) | Q(goods_receipt=gr))
         excluded = excluded_expense_ids(gr.shipment, posted_only=True)
+    qs = qs.filter(haulier_booking__isnull=True)       # paid for a hired truck: already inside its hire charge
     items, costs, pending, internal = [], {k: D0 for k in BUCKET_KEYS}, D0, D0
     for e in qs.exclude(status='REJECTED').select_related('category', 'company').order_by('id'):
         if e.id in excluded:
@@ -594,7 +595,8 @@ def transporter_account(transporter, display, date_from=None, date_to=None):
         qs = qs.filter(booking_date__gte=date_from)
     if date_to:
         qs = qs.filter(booking_date__lte=date_to)
-    keys = ('charge', 'invoiced', 'paid', 'credited', 'unapplied_advance', 'balance', 'not_invoiced')
+    keys = ('charge', 'invoiced', 'paid', 'credited', 'unapplied_advance', 'unapplied_deduction', 'balance',
+            'not_invoiced')
     trucks, warnings = {}, []
     for b in qs:
         def show(amount, rate, ccy, day):
@@ -611,7 +613,10 @@ def transporter_account(transporter, display, date_from=None, date_to=None):
                 if p.unallocated_amount > 0:
                     row['unapplied_advance'] += show(p.unallocated_amount, p.exchange_rate, p.currency_id,
                                                      p.payment_date)
-            row['balance'] = row['invoiced'] - row['paid'] - row['credited'] - row['unapplied_advance']
+            for e in m.Expense.objects.filter(haulier_booking=b, status='PAID', deducted_amount=0):
+                row['unapplied_deduction'] += show(e.amount, e.exchange_rate, e.currency_id, e.expense_date)
+            row['balance'] = row['invoiced'] - row['paid'] - row['credited'] - row['unapplied_advance'] \
+                - row['unapplied_deduction']
             row['not_invoiced'] = D0 if invoices else row['charge']
         except ValidationError as ex:
             warnings.extend(x for x in ex.messages if x not in warnings)
