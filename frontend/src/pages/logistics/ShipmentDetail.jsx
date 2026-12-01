@@ -1372,13 +1372,15 @@ function DocumentModal({ shipment, onClose, onDone }) {
  * Trip expenses tab: trip budget -> advance -> reconciliation
  * ============================================================================================== */
 function TripExpensesTab({ shipment, advances, expenses, onChanged, canEdit, user }) {
+  const hired = shipment.truck_ownership === 'HIRED';
+  const takenOut = expenses.filter((e) => e.haulier_booking && e.status !== 'REJECTED');
   const [editing, setEditing] = useState(null);   // 'new' or an advance
   const active = advances.filter((a) => a.status !== 'CANCELLED');
 
   return (
     <>
       <section className="page-card">
-        <SectionHeader first icon="bi-wallet2" title="Trip Budget and Driver Expenses"
+        <SectionHeader first icon="bi-wallet2" title={hired ? 'Trip money paid for the hired truck' : 'Trip Budget and Driver Expenses'}
                        subtitle={`${active.length} advance${active.length !== 1 ? 's' : ''}`}>
           {canEdit && (
             <button className="btn btn-sm btn-primary" onClick={() => setEditing('new')}>
@@ -1392,13 +1394,45 @@ function TripExpensesTab({ shipment, advances, expenses, onChanged, canEdit, use
             a different user. Approving the reconciliation creates draft expenses for the actual spend, which are then approved and posted
             in Expenses so they reach the shipment costing.
           </p>
+          {hired && (
+            <p className="mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
+              <strong>Hired truck:</strong> fuel, mileage, county and border fees and other money we pay for this truck come
+              out of its hire charge. They are not added to the shipment cost again; we pay the haulier that much less.
+              We do not pay its driver. The transport booking must be approved first, and reconcile the advance before
+              you pay the haulier in full.
+            </p>
+          )}
         </Body>
       </section>
+
+      {takenOut.length > 0 && (
+        <section className="page-card">
+          <SectionHeader first icon="bi-dash-circle" title="Taken out of the hire charge"
+                         subtitle={`${takenOut.length} cost${takenOut.length !== 1 ? 's' : ''}`} />
+          <div className="table-responsive">
+            <table className="table table-sm mb-0">
+              <thead><tr><th>Expense</th><th>Date</th><th>Description</th><th className="text-right">Amount</th><th>Status</th></tr></thead>
+              <tbody>
+                {takenOut.map((e) => (
+                  <tr key={e.id}>
+                    <td className="cell-mono">{e.reference}</td>
+                    <td>{e.expense_date}</td>
+                    <td>{e.category_label}: {e.description}</td>
+                    <td className="cell-num">{fmtMoney(e.total, e.currency)}</td>
+                    <td>{e.status.replace(/_/g, ' ')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {advances.length === 0 && (
         <section className="page-card">
           <EmptyState icon="bi-wallet2" title="No trip advance for this shipment"
-                      text="Create one to budget the driver's meals, accommodation, route charges and other approved trip expenses." />
+                      text={hired ? "Create one for fuel, county and border fees or other money paid for this truck."
+                        : "Create one to budget the driver's meals, accommodation, route charges and other approved trip expenses."} />
         </section>
       )}
 
