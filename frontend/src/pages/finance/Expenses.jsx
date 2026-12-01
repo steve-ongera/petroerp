@@ -1,193 +1,209 @@
 /**
- * Expenses.
- * - CRUD /expenses/ (withSubmit)         ? ExpenseSerializer (total, outstanding computed)
- * - POST /expenses/:id/submit/           ? request approval / auto-approve below policy
- * - POST /expenses/:id/post/             ? svc.post_expense (journal + optional direct allocation)
- * - POST /expenses/:id/allocate/         ? svc.allocate_expense (DIRECT/PERCENT/AMOUNT/LITRES/EQUAL)
+ * Expenses.   NEW: src/pages/finance/Expenses.jsx
  *
- * Expense.duplicate_key is set server-side; posting is rejected if status != APPROVED.
- * Paging is server-side (25 per page).
+ *   /expenses/                     list, create, delete (draft)
+ *   /expenses/:id/submit/          approval (or automatic approval when no policy applies)
+ *   /expenses/:id/post/            posts the journal
+ *   /goods-receipts/:id/costs/     a cost that goes INTO the cost of a load (and the own-truck charge on a load)
+ *   /shipments/:id/own-truck-charge/
+ *
+ * What the expense is FOR decides where it is counted:
+ *   LOAD      landed cost of a truckload we bought -> added to the stock value
+ *   SHIPMENT  cost of a delivery                   -> shipment cost sheet
+ *   TRIP      our truck's mileage / fuel / repairs bringing a load in -> truck account only
+ *   VEHICLE   truck cost not tied to a trip        -> truck account only
+ *   CHARGE    our own truck's transport charge on a shipment (no money paid)
+ *   GENERAL   any other business expense
+ *
+ * Can be opened prefilled:  ?shipment=<id>   ?trip_load=<goods receipt id>   ?vehicle=<id>
  */
-import { useCallback, useEffect, useState } from 'react';
-import { useApp } from '../../context/AppContext';
-import { useAccess } from '../../utils/access';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import Modal from '../../components/Modal';
 import Field from '../../components/Field';
-import ServerPager from '../../components/ServerPager';
+import Pagination, { usePagination } from '../../components/Pagination';
 import TableSkeleton from '../../components/TableSkeleton';
+import { LoadCostModal, StatBox, litres, money, statGrid, today } from '../../components/LandedCosts';
 
-const PAY_METHODS = ['CREDIT', 'CASH', 'BANK', 'MPESA'];
 const STATUSES = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'POSTED', 'PAID', 'REJECTED'];
-const PAGE_SIZE = 25;
+const GROUPS = ['PROCUREMENT', 'TRANSPORT', 'BORDER', 'DELIVERY', 'ADMIN', 'FINANCE'];
+const COMPONENTS = [
+  ['NONE', 'None (never on a shipment)'], ['LOADING', 'Loading'], ['DEPOT', 'Depot'],
+  ['TRANSPORT_HIRED', 'Hired transport'], ['TRANSPORT_OWNED', 'Own transport'], ['DRIVER', 'Driver / mileage'],
+  ['FUEL', 'Truck fuel'], ['BORDER', 'Border / cess / road'], ['CLEARING', 'Customs clearing'],
+  ['INSURANCE', 'Insurance'], ['TRANSIT', 'Transit'], ['OFFLOADING', 'Offloading'], ['BANK', 'Bank'], ['OTHER', 'Other'],
+];
+const RUNNING = ['TRANSPORT_OWNED', 'DRIVER', 'FUEL', 'OTHER', 'NONE'];   // costs of the truck itself
+const KINDS = [
+  ['LOAD', 'Landed cost of a load we bought (goes into stock cost)'],
+  ['SHIPMENT', 'Cost of a shipment / delivery'],
+  ['TRIP', "Our truck's cost on a trip bringing a load in"],
+  ['VEHICLE', 'Truck cost not tied to a trip'],
+  ['CHARGE', "Our own truck's transport charge on a shipment"],
+  ['GENERAL', 'General business expense'],
+];
 
-const PILL = {
-  DRAFT: 'status-pill--neutral',
-  AWAITING_APPROVAL: 'status-pill--warning',
-  APPROVED: 'status-pill--success',
-  POSTED: 'status-pill--success',
-  PAID: 'status-pill--success',
-  REJECTED: 'status-pill--danger',
-};
-const pill = (s) => `status-pill ${PILL[s] || 'status-pill--neutral'}`;
+const statusPill = (s) => ({
+  PAID: 'status-pill--success', POSTED: 'status-pill--info', APPROVED: 'status-pill--info',
+  AWAITING_APPROVAL: 'status-pill--warning', REJECTED: 'status-pill--danger',
+}[s] || 'status-pill--neutral');
 
-const fmtMoney = (n, c = '') => {
-  if (n == null || n === '') return '—';
-  const x = Number(n);
-  return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const kindOf = (e) => {
+  if (e.internal_charge) return ['Own-truck charge', e.shipment_label || e.goods_receipt_label];
+  if (e.goods_receipt) return ['Load cost', e.goods_receipt_label];
+  if (e.trip_load) return ['Truck trip', e.trip_load_label];
+  if (e.shipment) return ['Shipment', e.shipment_label];
+  if (e.vehicle) return ['Truck', e.vehicle_label];
+  return ['General', ''];
 };
 
 export default function Expenses() {
-  const { can } = useAccess();
+  const { can } = useAuth();
   const { companyParams, activeCompanyObj, notify } = useApp();
+  const [params, setParams] = useSearchParams();
   const [rows, setRows] = useState([]);
-  const [cats, setCats] = useState([]);
-  const [suppliers, setSuppliers] = useState([]);
-  const [bankAccounts, setBankAccounts] = useState([]);
-  const [currencies, setCurrencies] = useState([]);
+  const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
-  const [category, setCategory] = useState('');
-  const [search, setSearch] = useState('');
-  const [page, setPage] = useState(1);
-  const [count, setCount] = useState(0);
-  const [editing, setEditing] = useState(null);
-  const [allocating, setAllocating] = useState(null);
+  const [filter, setFilter] = useState({ search: '', status: '', category: '', currency: '', date_from: '', date_to: '' });
+  const [creating, setCreating] = useState(null);
+  const [newCategory, setNewCategory] = useState(false);
+  const [busyId, setBusyId] = useState(null);
+
+  const mayEdit = can('expenses.edit') || can('shipments.edit') || can('fleet.edit') || can('payments.edit');
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
-      const res = await api.expenses.list({
-        ...companyParams(), ordering: '-id', page,
-        ...(status ? { status } : {}),
-        ...(category ? { category } : {}),
-        ...(search ? { search } : {}),
-      });
-      const items = res?.results || res || [];
-      setRows(items);
-      setCount(res?.count ?? items.length);
+      const query = { ...companyParams(), ordering: '-expense_date' };
+      ['status', 'category', 'currency', 'date_from', 'date_to'].forEach((k) => { if (filter[k]) query[k] = filter[k]; });
+      setRows(await api.expenses.listAll(query));
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [companyParams, page, status, category, search]);
+  }, [companyParams, filter.status, filter.category, filter.currency, filter.date_from, filter.date_to]);
+
+  const loadCategories = useCallback(() => {
+    api.expenseCategories.listAll().then(setCategories).catch(() => {});
+  }, []);
 
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { setPage(1); }, [status, category, search]);
+  useEffect(() => { loadCategories(); }, [loadCategories]);
 
+  // open the form prefilled when another page links here
   useEffect(() => {
-    Promise.all([
-      api.expenseCategories.listAll(),
-      api.suppliers.listAll({ ...companyParams() }),
-      api.bankAccounts.listAll({ ...companyParams() }),
-      api.currencies.listAll(),
-    ]).then(([c, s, b, cur]) => { setCats(c); setSuppliers(s); setBankAccounts(b); setCurrencies(cur); }).catch(() => {});
-  }, [companyParams]);
+    const preset = params.get('trip_load') ? { kind: 'TRIP', trip_load: params.get('trip_load') }
+      : params.get('vehicle') ? { kind: 'VEHICLE', vehicle: params.get('vehicle') }
+        : params.get('shipment') ? { kind: 'SHIPMENT', shipment: params.get('shipment') } : null;
+    if (preset) { setCreating(preset); setParams({}, { replace: true }); }
+  }, [params, setParams]);
 
-  const post = async (e) => {
-    if (!window.confirm(`Post expense ${e.reference}?`)) return;
-    try { await api.expenses.post(e.id); notify('Expense posted.', 'success'); load(); }
-    catch (err) { notify(errorMessage(err), 'error'); }
-  };
-  const submit = async (e) => {
+  const shown = useMemo(() => {
+    const q = filter.search.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((e) => [e.reference, e.description, e.payee, e.receipt_no, e.shipment_label, e.vehicle_label,
+      e.goods_receipt_label, e.trip_load_label, e.category_label].some((v) => String(v ?? '').toLowerCase().includes(q)));
+  }, [rows, filter.search]);
+  const { pageRows, paginationProps } = usePagination(shown);
+
+  // per currency: never adds USD to KES
+  const totals = useMemo(() => {
+    const out = {};
+    shown.filter((e) => e.status !== 'REJECTED' && !e.internal_charge).forEach((e) => {
+      out[e.currency] = out[e.currency] || { total: 0, unpaid: 0 };
+      out[e.currency].total += Number(e.total || 0);
+      if (e.status === 'POSTED') out[e.currency].unpaid += Number(e.outstanding || 0);
+    });
+    return Object.entries(out);
+  }, [shown]);
+
+  const run = async (e, action, done) => {
+    setBusyId(e.id); setError('');
     try {
-      const res = await api.expenses.submit(e.id);
-      notify(res.approval_request ? 'Sent for approval.' : 'Auto-approved.', 'success');
-      load();
-    } catch (err) { notify(errorMessage(err), 'error'); }
+      const res = await action();
+      notify(typeof done === 'function' ? done(res) : done, 'success');
+      await load();
+    } catch (err) { setError(`${e.reference}: ${errorMessage(err)}`); }
+    finally { setBusyId(null); }
   };
 
-  const hasActiveFilters = !!(search || status || category);
-  const clearFilters = () => { setSearch(''); setStatus(''); setCategory(''); };
-  const catName = (id) => cats.find((c) => String(c.id) === String(id))?.name || id;
+  const setF = (k) => (ev) => setFilter((f) => ({ ...f, [k]: ev.target.value }));
 
   return (
     <div>
-      {/* ---------- Page header ---------- */}
       <div className="page-header">
         <div className="page-header__lead">
-          
           <div className="page-header__text">
             <h1 className="page-title">Expenses</h1>
-            <p className="page-subtitle">
-              Operating costs, shipment costs and payments{activeCompanyObj ? ` · ${activeCompanyObj.name}` : ''}
-            </p>
+            <p className="page-subtitle">Money spent, in USD or KES{activeCompanyObj ? ` · ${activeCompanyObj.name}` : ''}</p>
           </div>
         </div>
-        <div className="page-header__actions">
-          {can('expenses.edit') && (
-            <button className="btn btn-primary" onClick={() => setEditing({})}>
-              <i className="bi bi-plus-lg"></i>
-              New expense
+        {mayEdit && (
+          <div className="page-header__actions">
+            <button className="btn btn-secondary" onClick={() => setNewCategory(true)}>
+              <i className="bi bi-tags"></i> New category
             </button>
-          )}
-        </div>
+            <button className="btn btn-primary" onClick={() => setCreating({ kind: 'GENERAL' })}>
+              <i className="bi bi-plus-lg"></i> New expense
+            </button>
+          </div>
+        )}
       </div>
 
       {error && (
         <div className="alert alert-danger" role="alert">
-          <span style={{ flex: 1 }}>{error}</span>
-          <button type="button" className="btn btn-sm btn-outline-danger" onClick={load}>Try again</button>
+          <span style={{ flex: 1 }}>
+            {error}
+            {/accounting code|Account mapping/i.test(error) && (
+              <> <Link to="/admin/account-mappings">Open Account mappings</Link></>
+            )}
+          </span>
+          <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => { setError(''); load(); }}>Refresh</button>
         </div>
+      )}
+
+      {totals.length > 0 && (
+        <section className="page-card" style={{ padding: '.9rem' }}>
+          <div style={statGrid}>
+            {totals.map(([ccy, t]) => (
+              <StatBox key={ccy} label={`Spent in ${ccy} (listed, with VAT)`} value={money(t.total)} strong
+                hint={`Not yet paid: ${money(t.unpaid)}`} />
+            ))}
+          </div>
+        </section>
       )}
 
       <section className="page-card">
         <div className="search-bar">
           <div className="search-bar__field">
             <i className="bi bi-search" aria-hidden="true"></i>
-            <input
-              type="text"
-              className="form-control"
-              placeholder="Search reference or description..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              aria-label="Search expenses"
-            />
-            {search && (
-              <button type="button" className="search-bar__clear" onClick={() => setSearch('')} aria-label="Clear search">
-                <i className="bi bi-x-lg"></i>
-              </button>
-            )}
+            <input className="form-control" placeholder="Search reference, description, payee, truck, load..."
+              value={filter.search} onChange={setF('search')} aria-label="Search expenses" />
           </div>
-          <select className="form-select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Category">
-            <option value="">All categories</option>
-            {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
-          <select className="form-select" value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status">
+          <select className="form-select" value={filter.status} onChange={setF('status')} aria-label="Status">
             <option value="">All statuses</option>
             {STATUSES.map((s) => <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>)}
           </select>
-          {hasActiveFilters && (
-            <button className="btn btn-secondary" onClick={clearFilters}>
-              <i className="bi bi-x-lg"></i> Clear
-            </button>
-          )}
-        </div>
-
-        {hasActiveFilters && (
-          <div className="chip-row">
-            {search && <span className="filter-chip">Search: "{search}"<button onClick={() => setSearch('')}><i className="bi bi-x"></i></button></span>}
-            {category && <span className="filter-chip">Category: {catName(category)}<button onClick={() => setCategory('')}><i className="bi bi-x"></i></button></span>}
-            {status && <span className="filter-chip">Status: {status.replace(/_/g, ' ')}<button onClick={() => setStatus('')}><i className="bi bi-x"></i></button></span>}
-          </div>
-        )}
-
-        <div className="table-wrap__header" style={{ borderTop: '1px solid var(--border-color)' }}>
-          <span className="panel-title">
-            <i className="bi bi-list-ul text-brand"></i>
-            Expense List
-          </span>
-          <span className="chart-card__subtitle">{count} expense{count !== 1 ? 's' : ''}</span>
+          <select className="form-select" value={filter.category} onChange={setF('category')} aria-label="Category">
+            <option value="">All categories</option>
+            {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <select className="form-select" value={filter.currency} onChange={setF('currency')} aria-label="Currency">
+            <option value="">All currencies</option>
+            <option value="USD">USD</option>
+            <option value="KES">KES</option>
+          </select>
+          <input type="date" className="form-control" value={filter.date_from} onChange={setF('date_from')} aria-label="From date" />
+          <input type="date" className="form-control" value={filter.date_to} onChange={setF('date_to')} aria-label="To date" />
         </div>
 
         {loading ? (
-          <TableSkeleton rows={8} columns={8} />
-        ) : rows.length === 0 ? (
+          <TableSkeleton rows={8} columns={9} />
+        ) : !shown.length ? (
           <div className="empty-state">
             <i className="bi bi-receipt"></i>
-            <h6>{hasActiveFilters ? 'No expenses match your filters' : 'No expenses yet'}</h6>
-            <p className="text-muted-soft">
-              {hasActiveFilters ? 'Try adjusting your search or filters' : "Click 'New expense' to create the first one"}
-            </p>
+            <h6>No expenses to show</h6>
           </div>
         ) : (
           <div className="table-wrap">
@@ -195,291 +211,385 @@ export default function Expenses() {
               <table className="table table-hover mb-0">
                 <thead>
                   <tr>
-                    <th>Reference</th>
-                    <th>Date</th>
-                    <th>Category</th>
-                    <th>Description</th>
-                    <th className="text-right">Total</th>
-                    <th className="text-right">Outstanding</th>
-                    <th>Status</th>
-                    <th className="text-center" style={{ width: '9rem' }}>Actions</th>
+                    <th>Reference</th><th>Date</th><th>Category</th><th>For</th><th>Description / payee</th>
+                    <th className="text-right">Amount</th><th>Paid by</th><th>Status</th><th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.id} style={{ cursor: 'pointer' }} onClick={() => setEditing(r)}>
-                      <td className="cell-mono text-brand fw-600">{r.reference}</td>
-                      <td>{r.expense_date}</td>
-                      <td>{r.category_label || r.category}</td>
-                      <td className="cell-name" style={{ maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.description}</td>
-                      <td className="cell-num">{fmtMoney(r.total, r.currency)}</td>
-                      <td className="cell-num">{fmtMoney(r.outstanding)}</td>
-                      <td><span className={pill(r.status)}>{r.status.replace(/_/g, ' ')}</span></td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <div className="row-actions">
-                          {r.status === 'DRAFT' && can('expenses.edit') && (
-                            <button className="btn btn-sm btn-secondary" onClick={() => submit(r)}>Submit</button>
+                  {pageRows.map((e) => {
+                    const [kind, ref] = kindOf(e);
+                    return (
+                      <tr key={e.id}>
+                        <td className="cell-mono text-brand fw-600">{e.reference}</td>
+                        <td>{e.expense_date}</td>
+                        <td>{e.category_label}</td>
+                        <td>{kind}{ref && <div className="text-muted-soft cell-mono">{ref}</div>}</td>
+                        <td>{e.description || '—'}{e.payee && <div className="text-muted-soft">{e.payee}</div>}</td>
+                        <td className="cell-num">{e.currency} {money(e.total)}</td>
+                        <td>{e.internal_charge ? 'No cash (internal)' : e.payment_method}</td>
+                        <td><span className={`status-pill ${statusPill(e.status)}`}>{e.status.replace(/_/g, ' ')}</span></td>
+                        <td>
+                          {mayEdit && (
+                            <div className="row-actions">
+                              {e.status === 'DRAFT' && (
+                                <button className="btn btn-sm btn-primary" disabled={busyId === e.id}
+                                  onClick={() => run(e, () => api.expenses.submit(e.id),
+                                    (r) => (r.approval_request ? 'Sent for approval.' : 'Approved.'))}>
+                                  Submit
+                                </button>
+                              )}
+                              {e.status === 'APPROVED' && (
+                                <button className="btn btn-sm btn-primary" disabled={busyId === e.id}
+                                  onClick={() => run(e, () => api.expenses.post(e.id), 'Posted.')}>
+                                  Post
+                                </button>
+                              )}
+                              {e.status === 'DRAFT' && (
+                                <button className="btn btn-icon" title="Delete draft" aria-label={`Delete ${e.reference}`}
+                                  onClick={() => window.confirm(`Delete draft ${e.reference}?`)
+                                    && run(e, () => api.expenses.remove(e.id), 'Deleted.')}>
+                                  <i className="bi bi-trash"></i>
+                                </button>
+                              )}
+                              {e.status === 'AWAITING_APPROVAL' && <Link to="/approvals">Approvals</Link>}
+                            </div>
                           )}
-                          {r.status === 'APPROVED' && can('expenses.edit') && (
-                            <button className="btn btn-sm btn-primary" onClick={() => post(r)}>Post</button>
-                          )}
-                          {['POSTED', 'PAID'].includes(r.status) && can('costing.edit') && (
-                            <button className="btn btn-sm btn-secondary" onClick={() => setAllocating(r)}>Allocate</button>
-                          )}
-                          {['DRAFT', 'AWAITING_APPROVAL'].includes(r.status) && can('expenses.edit') && (
-                            <button className="btn btn-icon" title="Edit" aria-label="Edit" onClick={() => setEditing(r)}>
-                              <i className="bi bi-pencil"></i>
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
         )}
-
-        {!loading && <ServerPager page={page} count={count} onChange={setPage} size={PAGE_SIZE} />}
+        {!loading && shown.length > 0 && <Pagination {...paginationProps} />}
       </section>
 
-      {editing && (
+      {creating && (
         <ExpenseModal
-          row={editing}
-          cats={cats} suppliers={suppliers} bankAccounts={bankAccounts} currencies={currencies}
-          companyParams={companyParams}
-          onClose={() => setEditing(null)}
-          onSaved={() => { setEditing(null); notify('Expense saved.', 'success'); load(); }}
+          preset={creating}
+          categories={categories}
+          onClose={() => setCreating(null)}
+          onDone={(message, problem) => {
+            setCreating(null);
+            if (problem) setError(problem); else notify(message, 'success');
+            load(); loadCategories();
+          }}
         />
       )}
-      {allocating && (
-        <AllocateModal
-          expense={allocating}
-          companyParams={companyParams}
-          onClose={() => setAllocating(null)}
-          onSaved={() => { setAllocating(null); notify('Allocated.', 'success'); load(); }}
-        />
+      {newCategory && (
+        <CategoryModal onClose={() => setNewCategory(false)}
+          onSaved={() => { setNewCategory(false); notify('Category saved. Map its account on the Account mappings page.', 'success'); loadCategories(); }} />
       )}
     </div>
   );
 }
 
-function ExpenseModal({ row, cats, suppliers, bankAccounts, currencies, companyParams, onClose, onSaved }) {
-  const isNew = !row.id;
+/* ------------------------------------------------------------------ create */
+
+function ExpenseModal({ preset, categories, onClose, onDone }) {
+  const { user } = useAuth();
+  const { companyParams } = useApp();
+  const companies = user?.companies || [];
+  const [company, setCompany] = useState(() => String(companyParams()?.company || (companies.length === 1 ? companies[0].id : '')));
+  const [kind, setKind] = useState(preset.kind);
+  const [lists, setLists] = useState({ currencies: [], shipments: [], vehicles: [], loads: [], banks: [], suppliers: [], transporters: [] });
   const [form, setForm] = useState({
-    expense_date: row.expense_date || new Date().toISOString().slice(0, 10),
-    category: row.category || '', description: row.description || '',
-    supplier: row.supplier || '', payee: row.payee || '',
-    amount: row.amount ?? '', tax_amount: row.tax_amount ?? '',
-    currency: row.currency || '', payment_method: row.payment_method || 'CREDIT',
-    bank_account: row.bank_account || '', receipt_no: row.receipt_no || '',
+    category: '', description: '', expense_date: today(), currency: 'USD', amount: '', tax_amount: '',
+    payment_method: 'CREDIT', bank_account: '', supplier: '', transporter: '', payee: '', receipt_no: '',
+    shipment: preset.shipment || '', vehicle: preset.vehicle || '', trip_load: preset.trip_load || '', load: '',
   });
+  const [loadCost, setLoadCost] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
-  const locked = !isNew && !['DRAFT', 'AWAITING_APPROVAL'].includes(row.status);
+
+  // When opened from a link the company may not be chosen yet: take it from the linked record.
+  useEffect(() => {
+    if (company) return;
+    const fetcher = preset.trip_load ? api.goodsReceipts.get(preset.trip_load)
+      : preset.shipment ? api.shipments.get(preset.shipment)
+        : preset.vehicle ? api.vehicles.get(preset.vehicle) : null;
+    fetcher?.then((r) => setCompany(String(r.company))).catch((err) => setError(errorMessage(err)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!company) return;
+    const q = { company };
+    Promise.all([
+      api.currencies.listAll(),
+      api.shipments.listAll({ ...q, ordering: '-id' }).catch(() => []),
+      api.vehicles.listAll(q).catch(() => []),
+      api.goodsReceipts.landedReport(q).then((r) => r.rows).catch(() => []),
+      api.bankAccounts.listAll(q).catch(() => []),
+      api.suppliers.listAll(q).catch(() => []),
+      api.transporters.listAll(q).catch(() => []),
+    ]).then(([currencies, shipments, vehicles, loads, banks, suppliers, transporters]) => setLists({
+      currencies, vehicles, banks, suppliers, transporters,
+      shipments: shipments.filter((s) => !['CLOSED', 'CANCELLED'].includes(s.status)),
+      loads: loads.filter((l) => l.status === 'POSTED'),
+    })).catch((err) => setError(errorMessage(err)));
+  }, [company]);
+
+  const tripLoads = lists.loads.filter((l) => l.truck_type === 'OWNED' && !l.direct);
+  const tripLoad = tripLoads.find((l) => String(l.id) === String(form.trip_load));
+  const shipment = lists.shipments.find((s) => String(s.id) === String(form.shipment));
+  const usableCategories = categories.filter((c) => c.is_active !== false && c.code !== 'OWN_TRUCK_CHARGE'
+    && (['TRIP', 'VEHICLE'].includes(kind) ? RUNNING.includes(c.cost_component) : true)
+    && (kind === 'SHIPMENT' ? c.cost_component !== 'NONE' : true));
+  const banks = lists.banks.filter((b) => b.currency === form.currency);
+  const shipmentChoices = kind === 'CHARGE' ? lists.shipments.filter((s) => s.truck_ownership === 'OWNED' && s.vehicle) : lists.shipments;
+  const isCharge = kind === 'CHARGE';
 
   const submit = async (e) => {
-    e.preventDefault(); setBusy(true); setError(''); setFieldErr({});
+    e.preventDefault(); setError(''); setFieldErr({});
+    if (kind === 'LOAD') {
+      const row = lists.loads.find((l) => String(l.id) === String(form.load));
+      if (row) setLoadCost(row);
+      return;
+    }
+    setBusy(true);
     try {
-      const body = { ...form, company: companyParams().company };
-      ['supplier', 'bank_account', 'currency'].forEach((k) => { if (!body[k]) delete body[k]; });
-      if (body.tax_amount === '') body.tax_amount = 0;
-      isNew ? await api.expenses.create(body) : await api.expenses.update(row.id, body);
-      onSaved();
-    } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
-    finally { setBusy(false); }
+      if (isCharge) {
+        const exp = await api.shipments.ownTruckCharge(form.shipment, {
+          amount: form.amount, currency: form.currency, expense_date: form.expense_date, description: form.description,
+        });
+        onDone(exp.status === 'AWAITING_APPROVAL' ? 'Charge saved. It posts when approved.' : 'Own-truck charge posted.');
+        return;
+      }
+      const body = {
+        company, category: form.category, description: form.description, expense_date: form.expense_date,
+        currency: form.currency, amount: form.amount, tax_amount: form.tax_amount || 0,
+        payment_method: form.payment_method, payee: form.payee, receipt_no: form.receipt_no,
+      };
+      if (form.payment_method !== 'CREDIT') body.bank_account = form.bank_account;
+      if (form.supplier) body.supplier = form.supplier;
+      if (form.transporter) body.transporter = form.transporter;
+      if (kind === 'SHIPMENT') {
+        body.shipment = form.shipment;
+        if (shipment?.truck_ownership === 'OWNED' && shipment.vehicle) {
+          body.vehicle = shipment.vehicle;
+          body.truck_ownership = 'OWNED';
+        }
+      }
+      if (kind === 'TRIP') {
+        if (!tripLoad) { setError('Choose a load that our own truck brought in.'); setBusy(false); return; }
+        body.trip_load = tripLoad.id;
+        body.vehicle = tripLoad.vehicle;
+        body.truck_ownership = 'OWNED';
+      }
+      if (kind === 'VEHICLE') { body.vehicle = form.vehicle; body.truck_ownership = 'OWNED'; }
+
+      const created = await api.expenses.create(body);
+      // Save and post in one step. If anything stops it, the draft is kept and the reason is shown.
+      try {
+        const res = await api.expenses.submit(created.id);
+        if (res.approval_request) { onDone(`${created.reference} sent for approval.`); return; }
+        const fresh = await api.expenses.get(created.id);
+        if (fresh.status === 'APPROVED') await api.expenses.post(created.id);
+        onDone(`${created.reference} posted.`);
+      } catch (err) {
+        onDone('', `${created.reference} was saved but not posted: ${errorMessage(err)}`);
+      }
+    } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); setBusy(false); }
   };
 
+  if (loadCost) {
+    return (
+      <LoadCostModal load={loadCost} onClose={onClose}
+        onDone={(exp) => onDone(exp.status === 'AWAITING_APPROVAL' ? 'Saved. It posts when approved.' : 'Cost added to the load.')} />
+    );
+  }
+
   return (
-    <Modal
-      show
-      onClose={onClose}
-      title={isNew ? 'New expense' : `${locked ? 'View' : 'Edit'} ${row.reference}`}
-      subtitle="Operating or shipment cost"
-      icon="bi-receipt"
-      size="lg"
+    <Modal show onClose={onClose} title="New expense" icon="bi-receipt" size="lg"
       footer={
         <>
-          <button type="button" className="btn btn-secondary" onClick={onClose}>{locked ? 'Close' : 'Cancel'}</button>
-          {!locked && (
-            <button className="btn btn-primary" type="submit" form="expenseForm" disabled={busy}>
-              <i className="bi bi-save"></i>
-              {busy ? 'Saving...' : 'Save'}
-            </button>
-          )}
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="submit" form="expenseForm" className="btn btn-primary" disabled={busy || !company}>
+            <i className="bi bi-check-lg"></i> {busy ? 'Saving...' : kind === 'LOAD' ? 'Continue' : 'Save and post'}
+          </button>
         </>
-      }
-    >
+      }>
       <form id="expenseForm" onSubmit={submit}>
-        <fieldset disabled={locked} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-          <h6 className="modal-section-title"><i className="bi bi-card-text" aria-hidden="true"></i>Expense Details</h6>
-          <div className="form-grid">
-            <Field label="Date" required err={fieldErr.expense_date}>
-              <input type="date" className="form-control" value={form.expense_date} onChange={set('expense_date')} required />
-            </Field>
-            <Field label="Category" required err={fieldErr.category}>
-              <select className="form-select" value={form.category} onChange={set('category')} required>
+        <div className="form-grid">
+          {companies.length > 1 && (
+            <Field label="Company" required span>
+              <select className="form-select" value={company} required
+                onChange={(e) => { setCompany(e.target.value); setForm((f) => ({ ...f, shipment: '', vehicle: '', trip_load: '', load: '', bank_account: '', supplier: '', transporter: '' })); }}>
                 <option value="">—</option>
-                {cats.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
+                {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </Field>
-            <Field label="Description" required err={fieldErr.description} span>
-              <input className="form-control" value={form.description} onChange={set('description')} required />
-            </Field>
-            <Field label="Supplier">
-              <select className="form-select" value={form.supplier} onChange={set('supplier')}>
-                <option value=""> none </option>
-                {suppliers.map((s) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
-              </select>
-            </Field>
-            <Field label="Payee">
-              <input className="form-control" value={form.payee} onChange={set('payee')} />
-            </Field>
-            <Field label="Receipt #">
-              <input className="form-control" value={form.receipt_no} onChange={set('receipt_no')} />
-            </Field>
-          </div>
+          )}
+          <Field label="What is this expense for?" required span>
+            <select className="form-select" value={kind} onChange={(e) => { setKind(e.target.value); setForm((f) => ({ ...f, category: '' })); }}>
+              {KINDS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+            </select>
+          </Field>
 
-          <h6 className="modal-section-title"><i className="bi bi-cash-coin" aria-hidden="true"></i>Amount & Payment</h6>
-          <div className="form-grid">
-            <Field label="Net amount" required err={fieldErr.amount}>
-              <input type="number" step="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
-            </Field>
-            <Field label="Tax amount" err={fieldErr.tax_amount}>
-              <input type="number" step="0.01" className="form-control num" value={form.tax_amount} onChange={set('tax_amount')} />
-            </Field>
-            <Field label="Currency">
-              <select className="form-select" value={form.currency} onChange={set('currency')}>
-                <option value="">Functional</option>
-                {currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
+          {kind === 'LOAD' && (
+            <Field label="Load" required span>
+              <select className="form-select" value={form.load} onChange={set('load')} required>
+                <option value="">—</option>
+                {lists.loads.map((l) => (
+                  <option key={l.id} value={l.id}>{l.reference} · {l.date} · {l.truck || 'no truck'} · {litres(l.litres)} L {l.product_name}</option>
+                ))}
               </select>
             </Field>
-            <Field label="Payment method">
-              <select className="form-select" value={form.payment_method} onChange={set('payment_method')}>
-                {PAY_METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
+          )}
+          {(kind === 'SHIPMENT' || isCharge) && (
+            <Field label="Shipment" required span err={fieldErr.shipment}>
+              <select className="form-select" value={form.shipment} onChange={set('shipment')} required>
+                <option value="">—</option>
+                {shipmentChoices.map((s) => <option key={s.id} value={s.id}>{s.reference} · {s.status.replace(/_/g, ' ')} · {s.customer_label || ''}</option>)}
               </select>
             </Field>
-            {form.payment_method !== 'CREDIT' && (
-              <Field label="Bank / cash account" required err={fieldErr.bank_account} span>
-                <select className="form-select" value={form.bank_account} onChange={set('bank_account')} required>
-                  <option value="">—</option>
-                  {bankAccounts.map((b) => <option key={b.id} value={b.id}>{b.name} · {b.currency}</option>)}
+          )}
+          {kind === 'TRIP' && (
+            <Field label="Load our truck brought in" required span err={fieldErr.trip_load}>
+              <select className="form-select" value={form.trip_load} onChange={set('trip_load')} required>
+                <option value="">{tripLoads.length ? '—' : 'No loads carried by our trucks'}</option>
+                {tripLoads.map((l) => <option key={l.id} value={l.id}>{l.reference} · {l.date} · {l.truck} · {litres(l.litres)} L</option>)}
+              </select>
+            </Field>
+          )}
+          {kind === 'VEHICLE' && (
+            <Field label="Truck" required span err={fieldErr.vehicle}>
+              <select className="form-select" value={form.vehicle} onChange={set('vehicle')} required>
+                <option value="">—</option>
+                {lists.vehicles.map((v) => <option key={v.id} value={v.id}>{v.registration_number}</option>)}
+              </select>
+            </Field>
+          )}
+
+          {kind !== 'LOAD' && (
+            <>
+              {!isCharge && (
+                <Field label="Category" required err={fieldErr.category}>
+                  <select className="form-select" value={form.category} onChange={set('category')} required>
+                    <option value="">—</option>
+                    {usableCategories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="Date" required err={fieldErr.expense_date}>
+                <input type="date" className="form-control" value={form.expense_date} onChange={set('expense_date')} required />
+              </Field>
+              <Field label="Currency" required err={fieldErr.currency}>
+                <select className="form-select" value={form.currency} onChange={(e) => setForm((f) => ({ ...f, currency: e.target.value, bank_account: '' }))}>
+                  {lists.currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
                 </select>
               </Field>
-            )}
-          </div>
-        </fieldset>
-
+              <Field label={isCharge ? 'Transport charge' : 'Amount (without VAT)'} required err={fieldErr.amount}>
+                <input type="number" step="0.01" min="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
+              </Field>
+              {!isCharge && (
+                <>
+                  <Field label="VAT amount" err={fieldErr.tax_amount}>
+                    <input type="number" step="0.01" min="0" className="form-control num" value={form.tax_amount} onChange={set('tax_amount')} />
+                  </Field>
+                  <Field label="How it is paid" required>
+                    <select className="form-select" value={form.payment_method} onChange={set('payment_method')}>
+                      <option value="CREDIT">On credit (pay later)</option>
+                      <option value="BANK">Paid from bank</option>
+                      <option value="CASH">Paid in cash</option>
+                      <option value="MPESA">Paid by M-Pesa</option>
+                    </select>
+                  </Field>
+                  {form.payment_method !== 'CREDIT' && (
+                    <Field label={`Paying account (${form.currency})`} required err={fieldErr.bank_account}>
+                      <select className="form-select" value={form.bank_account} onChange={set('bank_account')} required>
+                        <option value="">{banks.length ? '—' : `No ${form.currency} account`}</option>
+                        {banks.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                      </select>
+                    </Field>
+                  )}
+                  <Field label="Supplier">
+                    <select className="form-select" value={form.supplier} onChange={set('supplier')}>
+                      <option value="">—</option>
+                      {lists.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Transporter">
+                    <select className="form-select" value={form.transporter} onChange={set('transporter')}>
+                      <option value="">—</option>
+                      {lists.transporters.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Payee"><input className="form-control" value={form.payee} onChange={set('payee')} /></Field>
+                  <Field label="Receipt / invoice no."><input className="form-control" value={form.receipt_no} onChange={set('receipt_no')} /></Field>
+                </>
+              )}
+              <Field label="Description" required={!isCharge} span err={fieldErr.description}>
+                <input className="form-control" value={form.description} onChange={set('description')} required={!isCharge} />
+              </Field>
+            </>
+          )}
+        </div>
+        {isCharge && (
+          <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+            No money is paid. The shipment carries this as its transport cost and the truck account shows it as income.
+            The truck&apos;s own mileage, fuel and repairs on this shipment are then deducted in the truck account only.
+          </p>
+        )}
+        {kind === 'TRIP' && (
+          <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+            This is not added to the fuel cost. It is deducted from the truck&apos;s transport charge in the truck account.
+          </p>
+        )}
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
       </form>
     </Modal>
   );
 }
 
-function AllocateModal({ expense, companyParams, onClose, onSaved }) {
-  const [method, setMethod] = useState('DIRECT');
-  const [targets, setTargets] = useState([{ shipment: '', percentage: '', amount: '' }]);
-  const [shipments, setShipments] = useState([]);
-  const [replace, setReplace] = useState(false);
+function CategoryModal({ onClose, onSaved }) {
+  const [form, setForm] = useState({ code: '', name: '', group: 'TRANSPORT', cost_component: 'OTHER', in_cogs: true });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    api.shipments.listAll({ ...companyParams(), ordering: '-id' }).then(setShipments).catch(() => {});
-  }, [companyParams]);
-
-  const setTarget = (i, k, v) => setTargets((ts) => ts.map((t, j) => (j === i ? { ...t, [k]: v } : t)));
-  const addTarget = () => setTargets((ts) => [...ts, { shipment: '', percentage: '', amount: '' }]);
-  const removeTarget = (i) => setTargets((ts) => ts.filter((_, j) => j !== i));
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setError('');
-    try {
-      const clean = targets.filter((t) => t.shipment).map((t) => ({
-        shipment: t.shipment,
-        ...(method === 'PERCENT' ? { percentage: t.percentage } : {}),
-        ...(method === 'AMOUNT' ? { amount: t.amount } : {}),
-      }));
-      await api.expenses.allocate(expense.id, { method, targets: clean, replace });
-      onSaved();
-    } catch (err) { setError(errorMessage(err)); }
-    finally { setBusy(false); }
+    try { await api.expenseCategories.create({ ...form, code: form.code.trim().toUpperCase() }); onSaved(); }
+    catch (err) { setError(errorMessage(err)); setBusy(false); }
   };
 
   return (
-    <Modal
-      show
-      onClose={onClose}
-      title={`Allocate ${expense.reference}`}
-      subtitle="Distribute the net cost across shipments"
-      icon="bi-diagram-3"
-      size="lg"
+    <Modal show onClose={onClose} title="New expense category" icon="bi-tags"
       footer={
         <>
           <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" type="submit" form="allocateForm" disabled={busy}>
-            <i className="bi bi-check2-circle"></i>
-            {busy ? 'Allocating...' : 'Allocate'}
-          </button>
+          <button type="submit" form="categoryForm" className="btn btn-primary" disabled={busy}>Save</button>
         </>
-      }
-    >
-      <form id="allocateForm" onSubmit={submit}>
-        <h6 className="modal-section-title"><i className="bi bi-sliders" aria-hidden="true"></i>Method</h6>
+      }>
+      <form id="categoryForm" onSubmit={submit}>
         <div className="form-grid">
-          <Field label="Method">
-            <select className="form-select" value={method} onChange={(e) => setMethod(e.target.value)}>
-              {['DIRECT', 'PERCENT', 'AMOUNT', 'LITRES', 'EQUAL'].map((m) => <option key={m} value={m}>{m}</option>)}
+          <Field label="Code" required><input className="form-control font-mono" value={form.code} onChange={set('code')} placeholder="MILEAGE" required /></Field>
+          <Field label="Name" required><input className="form-control" value={form.name} onChange={set('name')} placeholder="Driver mileage" required /></Field>
+          <Field label="Group" required>
+            <select className="form-select" value={form.group} onChange={set('group')}>
+              {GROUPS.map((g) => <option key={g} value={g}>{g}</option>)}
             </select>
           </Field>
-          <Field label="Re-allocation">
-            <div className="form-check">
-              <input className="form-check-input" type="checkbox" id="alloc-replace" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
-              <label className="form-check-label" htmlFor="alloc-replace">Replace existing allocation</label>
-            </div>
+          <Field label="Cost type" required>
+            <select className="form-select" value={form.cost_component} onChange={set('cost_component')}>
+              {COMPONENTS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+            </select>
           </Field>
         </div>
-
-        <h6 className="modal-section-title"><i className="bi bi-truck" aria-hidden="true"></i>Shipments</h6>
-        <div>
-          {targets.map((t, i) => (
-            <div key={i} style={{ display: 'flex', alignItems: 'flex-end', gap: 8, marginBottom: 8 }}>
-              <div style={{ flex: 1 }}>
-                <label className="form-label">Shipment</label>
-                <select className="form-select" value={t.shipment} onChange={(e) => setTarget(i, 'shipment', e.target.value)} required>
-                  <option value="">—</option>
-                  {shipments.map((s) => <option key={s.id} value={s.id}>{s.reference} · {s.product_label || ''}</option>)}
-                </select>
-              </div>
-              {method === 'PERCENT' && (
-                <div style={{ width: 140 }}>
-                  <label className="form-label">Percent %</label>
-                  <input type="number" step="0.001" className="form-control num" value={t.percentage} onChange={(e) => setTarget(i, 'percentage', e.target.value)} />
-                </div>
-              )}
-              {method === 'AMOUNT' && (
-                <div style={{ width: 160 }}>
-                  <label className="form-label">Amount</label>
-                  <input type="number" step="0.01" className="form-control num" value={t.amount} onChange={(e) => setTarget(i, 'amount', e.target.value)} />
-                </div>
-              )}
-              {method !== 'DIRECT' && targets.length > 1 && (
-                <button type="button" className="btn btn-icon" aria-label="Remove shipment" onClick={() => removeTarget(i)}>
-                  <i className="bi bi-x-lg"></i>
-                </button>
-              )}
-            </div>
-          ))}
-          {method !== 'DIRECT' && (
-            <button type="button" className="btn btn-sm btn-secondary" onClick={addTarget}>
-              <i className="bi bi-plus-lg"></i> Add shipment
-            </button>
-          )}
-        </div>
-
+        <label className="mt-3" style={{ display: 'flex', gap: '.5rem', alignItems: 'center' }}>
+          <input type="checkbox" checked={form.in_cogs} onChange={(e) => setForm((f) => ({ ...f, in_cogs: e.target.checked }))} />
+          Part of the cost of the fuel on a shipment (cost of goods sold)
+        </label>
+        <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+          For the truck account: use Driver / mileage for mileage, Truck fuel for fuel, a name containing &quot;Repair&quot;
+          or &quot;Maintenance&quot; with cost type Other for repairs, and Other for the rest.
+        </p>
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
       </form>
     </Modal>

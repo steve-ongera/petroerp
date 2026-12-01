@@ -3,12 +3,17 @@
  * - GET  /stock-balances/    readOnly (filter by tank/product)
  * - GET  /stock-movements/   readOnly (date range, filter by tank/product/movement_type)
  * - GET  /stock-reservations/readOnly
+ * - GET  /goods-receipts/landed/ the truckloads received into tanks, litres left and landed cost (USD or KES)
+ *
+ * COST_ADJ movements carry no litres: they add a late cost (transport, customs, price difference) to stock value.
  * - POST /stock/transfer/    { company, from_tank, to_tank, quantity, date, notes }
  * - POST /stock/opening/     { tank, product, quantity, unit_cost, date }
  */
 import { useCallback, useEffect, useState } from 'react';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage } from '../../services/api';
+import { Link } from 'react-router-dom';
+import { CurrencySwitch, litres as fmtLitres, money, perLitre } from '../../components/LandedCosts';
 
 const MOVEMENT_TYPES = ['OPENING', 'RECEIPT', 'TRANSFER_IN', 'RETURN_IN', 'ADJ_IN', 'ISSUE', 'TRANSFER_OUT', 'RETURN_OUT', 'ADJ_OUT'];
 const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -29,6 +34,24 @@ export default function Stock() {
   const [tankFilter, setTankFilter] = useState('');
   const [moving, setMoving] = useState(false);
   const [opening, setOpening] = useState(false);
+  const [loads, setLoads] = useState(null);
+  const [loadsError, setLoadsError] = useState('');
+  const [loadCurrency, setLoadCurrency] = useState('');     // '' = company currency
+  const [allLoads, setAllLoads] = useState(false);
+  const [version, setVersion] = useState(0);
+
+  useEffect(() => {
+    let current = true;
+    setLoadsError('');
+    api.goodsReceipts.landedReport({ ...companyParams(), ...(loadCurrency ? { currency: loadCurrency } : {}) })
+      .then((r) => { if (current) setLoads(r); })
+      .catch((err) => { if (current) { setLoads(null); setLoadsError(errorMessage(err)); } });
+    return () => { current = false; };
+  }, [companyParams, loadCurrency, version]);
+
+  const tankLoads = (loads?.rows || []).filter((r) => r.status === 'POSTED' && !r.direct
+    && (!tankFilter || String(r.tank) === String(tankFilter)));
+  const shownLoads = allLoads ? tankLoads : tankLoads.filter((r) => Number(r.litres_left) > 0);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -48,6 +71,7 @@ export default function Stock() {
         api.products.listAll(),
       ]);
       setBalances(b); setMovements(m); setReservations(r); setTanks(t); setProducts(p);
+      setVersion((v) => v + 1);
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
   }, [companyParams, tankFilter, from, to]);
@@ -77,6 +101,9 @@ export default function Stock() {
         <button className={`tab ${tab === 'balances' ? 'active' : ''}`} onClick={() => setTab('balances')}>
           Balances <span className="tab__count">{balances.length}</span>
         </button>
+        <button className={`tab ${tab === 'loads' ? 'active' : ''}`} onClick={() => setTab('loads')}>
+          Loads <span className="tab__count">{shownLoads.length}</span>
+        </button>
         <button className={`tab ${tab === 'movements' ? 'active' : ''}`} onClick={() => setTab('movements')}>
           Movements <span className="tab__count">{movements.length}</span>
         </button>
@@ -90,6 +117,15 @@ export default function Stock() {
           <option value="">All tanks</option>
           {tanks.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
         </select>
+        {tab === 'loads' && (
+          <>
+            <CurrencySwitch value={loads?.currency || loadCurrency} onChange={setLoadCurrency} extra={activeCompanyObj?.currency} />
+            <label style={{ display: 'flex', alignItems: 'center', gap: '.4rem' }}>
+              <input type="checkbox" checked={allLoads} onChange={(e) => setAllLoads(e.target.checked)} />
+              Include loads fully used
+            </label>
+          </>
+        )}
         {tab === 'movements' && (
           <>
             <input type="date" className="input" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -124,6 +160,44 @@ export default function Stock() {
             </table>
           </div>
         </div>
+      ) : tab === 'loads' ? (
+        <div className="table-card">
+          {loadsError && <div className="card__body"><p className="field-error" role="alert">{loadsError}</p></div>}
+          {loads?.warnings?.map((w) => <div key={w} className="card__body"><p className="field-error" role="alert">{w}</p></div>)}
+          <div className="table-wrap">
+            <table className="table table--compact">
+              <thead><tr>
+                <th>Load</th><th>Date</th><th>Tank</th><th>Product</th><th>Truck</th><th>Supplier</th>
+                <th className="num">Received (L)</th><th className="num">Left (L)</th>
+                <th className="num">Landed cost ({loads?.currency || ''})</th><th className="num">Landed / L</th>
+              </tr></thead>
+              <tbody>
+                {shownLoads.map((r) => (
+                  <tr key={r.id}>
+                    <td className="mono"><Link to={`/procurement/receipts/${r.id}`}>{r.reference}</Link></td>
+                    <td>{r.date}</td>
+                    <td className="mono">{r.tank_code}</td>
+                    <td>{r.product_name}</td>
+                    <td>{r.truck || '—'}</td>
+                    <td>{r.supplier_name}</td>
+                    <td className="num">{fmtLitres(r.litres)}</td>
+                    <td className="num">{fmtLitres(r.litres_left)}</td>
+                    <td className="num">{money(r.landed_cost)}</td>
+                    <td className="num">{perLitre(r.landed_per_litre)}</td>
+                  </tr>
+                ))}
+                {loads && !shownLoads.length && <tr><td colSpan={10}>No loads to show.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+          <div className="card__body">
+            <p className="field-hint">
+              Landed cost is for the whole load (fuel plus posted costs), including litres already used. A cost added after part of
+              a load has left the tank goes partly to cost of sales, so use the Balances tab for the value of stock on hand.
+              {(loads?.rows?.length || 0) >= 500 && ' Only the latest 500 loads are listed.'}
+            </p>
+          </div>
+        </div>
       ) : tab === 'movements' ? (
         <div className="table-card">
           <div className="table-wrap">
@@ -139,7 +213,7 @@ export default function Stock() {
                     <td className="mono">{m.reference}</td>
                     <td>{m.movement_date}</td>
                     <td className="mono">{m.tank_label || m.tank}</td>
-                    <td><span className={`badge ${['ISSUE', 'TRANSFER_OUT', 'RETURN_OUT', 'ADJ_OUT'].includes(m.movement_type) ? 'badge--warning' : 'badge--success'}`}>{m.movement_type}</span></td>
+                    <td><span className={`badge ${['ISSUE', 'TRANSFER_OUT', 'RETURN_OUT', 'ADJ_OUT'].includes(m.movement_type) ? 'badge--warning' : 'badge--success'}`}>{m.movement_type === 'COST_ADJ' ? 'COST ADDED' : m.movement_type}</span></td>
                     <td className="num">{Number(m.quantity).toLocaleString(undefined, { minimumFractionDigits: 3 })}</td>
                     <td className="num">{Number(m.unit_cost).toFixed(6)}</td>
                     <td className="num">{Number(m.total_cost).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>

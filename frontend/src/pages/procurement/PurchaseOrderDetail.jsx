@@ -6,6 +6,10 @@
  *   /purchase-orders/:id/receive/     { line, tank, observed_volume, standardized_volume?, temperature_c?, density?,
  *                                       receipt_date?, delivery_note?, vehicle_reg? }
  *   /purchase-orders/:id/cancel/
+ *   /goods-receipts/landed/?purchase_order=   loads received on this order, with their landed cost
+ *
+ * Two supply routes: "Receive into our tank" (this page), or "Send straight to customer" (a shipment with
+ * supply source DIRECT; the load is recorded automatically when that shipment is dispatched).
  *   /purchase-requisitions/?status=APPROVED   (requisition picker on the create form)
  *   /approvals/?doc_type=PurchaseOrder&status=PENDING   (finds the pending request while AWAITING_APPROVAL)
  *   /approvals/:id/approve/  /approvals/:id/reject/     { comment }
@@ -18,8 +22,8 @@
  * The company is always sent explicitly and cannot be changed once the PO exists.
  *
  * Additional estimated costs (transport, customs, road use, other) are captured as editable rows after the lines.
- * The server returns `landed_cost` (product subtotal + costs, per litre, per line). Estimates only: they are not
- * posted to the ledger and do not change the stock value.
+ * The server returns `landed_cost` (product subtotal + costs, per litre, per line). These are estimates: they are
+ * not posted. Actual costs are added on each received load, and those do change the stock value.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -30,6 +34,7 @@ import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import { SectionHeader, SectionBody, KV, EmptyState } from '../../components/PageSection';
 import { poStatusPill } from './PurchaseOrders';
+import { litres as fmtLitres, perLitre as fmtPerLitre } from '../../components/LandedCosts';
 
 const fmtMoney = (n, c = '') => {
   if (n == null || n === '') return '—';
@@ -480,7 +485,7 @@ function POForm({ po, onSaved, onCancel }) {
               <SummaryBox label="Additional cost per litre" value={fmtRate(litres ? extra / litres : 0, poCurrency)} />
             </div>
             <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
-              Estimates only. They are not posted to the ledger and do not change the stock value. Tax treatment and actual amounts must be verified.
+              Estimates only. They are not posted. Enter actual costs on each load after it is received. Tax treatment and actual amounts must be verified.
               {foreign > 0 && ` ${foreign} cost${foreign !== 1 ? 's are' : ' is'} in another currency and ${foreign !== 1 ? 'are' : 'is'} not in these totals; the server converts ${foreign !== 1 ? 'them' : 'it'} at the order-date rate when you save.`}
             </p>
           </SectionBody>
@@ -522,12 +527,19 @@ function EditPO({ id }) {
   const [error, setError] = useState('');
   const [receiving, setReceiving] = useState(null);
   const [editing, setEditing] = useState(false);
+  const [loads, setLoads] = useState(null);         // loads received on this order, with landed cost
+  const [loadsError, setLoadsError] = useState('');
+  const [newReceipt, setNewReceipt] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
       const p = await api.purchaseOrders.get(id);
       setPo(p);
+      setLoadsError('');
+      api.goodsReceipts.landedReport({ company: p.company, purchase_order: p.id, ...(p.currency ? { currency: p.currency } : {}) })
+        .then(setLoads)
+        .catch((err) => { setLoads(null); setLoadsError(errorMessage(err)); });
       if (p.status === 'AWAITING_APPROVAL') {
         const reqs = await api.approvals
           .listAll({ doc_type: 'PurchaseOrder', status: 'PENDING', company: p.company })
@@ -600,6 +612,8 @@ function EditPO({ id }) {
   const lcCost = (costId) => lc?.costs?.find((x) => x.id === costId);
   const lcCcy = lc?.currency || po.currency || '';
   const canEdit = can('procurement.edit');
+  const canTakeDelivery = ['APPROVED', 'PARTIALLY_RECEIVED'].includes(po.status);
+  const openLine = lines.find((l) => Number(l.received_quantity || 0) < Number(l.quantity));
   // the person who submitted the request cannot approve it (the server enforces this too)
   const canDecide = po.status === 'AWAITING_APPROVAL' && approval && approval.created_by !== user?.id;
 
@@ -647,11 +661,17 @@ function EditPO({ id }) {
               </button>
             </>
           )}
-          {po.status === 'APPROVED' && can('inventory.edit') && (
-            <button className="btn btn-primary" onClick={() => setReceiving(lines[0] || null)}>
+          {canTakeDelivery && can('inventory.edit') && (
+            <button className="btn btn-primary" onClick={() => setReceiving(openLine || lines[0] || null)}>
               <i className="bi bi-box-arrow-in-down"></i>
-              Receive goods
+              Receive into our tank
             </button>
+          )}
+          {canTakeDelivery && can('shipments.edit') && (
+            <Link className="btn btn-secondary" to={`/logistics/shipments?new=1&supply=DIRECT&po=${po.id}`}>
+              <i className="bi bi-truck"></i>
+              Send straight to customer
+            </Link>
           )}
           {['DRAFT', 'AWAITING_APPROVAL', 'APPROVED'].includes(po.status) && canEdit && (
             <button className="btn btn-outline-danger" onClick={cancel}>
@@ -661,6 +681,15 @@ function EditPO({ id }) {
           )}
         </div>
       </div>
+
+      {newReceipt && (
+        <div className="alert alert-success" role="status">
+          <span style={{ flex: 1 }}>
+            {newReceipt.reference} received. Add its transport, customs, cess and other costs so the stock carries the full landed cost.
+          </span>
+          <Link className="btn btn-sm btn-primary" to={`/procurement/receipts/${newReceipt.id}`}>Add landed costs</Link>
+        </div>
+      )}
 
       <section className="page-card">
         <SectionHeader first icon="bi-info-circle" title="Order Details" />
@@ -786,11 +815,78 @@ function EditPO({ id }) {
               <SummaryBox label="Total quantity" value={`${Number(lc.litres).toLocaleString()} L`} />
             </div>
             <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
-              Estimates only. Not posted to the ledger and not yet part of the stock value. Tax treatment and actual amounts must be verified.
+              Estimates only, for planning. The actual landed cost is in Loads on this order, from the costs entered on each load.
             </p>
           </SectionBody>
         </section>
       )}
+
+      <section className="page-card">
+        <SectionHeader first icon="bi-box-seam" title="Loads on this order"
+          subtitle={loads ? `actual posted costs, in ${loads.currency}` : 'actual posted costs'} />
+        {loadsError ? (
+          <SectionBody><div className="alert alert-danger mb-0" role="alert">{loadsError}</div></SectionBody>
+        ) : !loads ? (
+          <TableSkeleton rows={2} columns={8} />
+        ) : !loads.rows.length ? (
+          <EmptyState icon="bi-box-seam" title="Nothing received or sent yet" />
+        ) : (
+          <>
+            {loads.warnings?.length > 0 && (
+              <SectionBody>{loads.warnings.map((w) => <div key={w} className="alert alert-warning py-2">{w}</div>)}</SectionBody>
+            )}
+            <div className="table-wrap">
+              <div className="table-responsive">
+                <table className="table table-hover mb-0">
+                  <thead>
+                    <tr>
+                      <th>Load</th><th>Date</th><th>Truck</th><th>Went to</th><th className="text-right">Litres</th>
+                      <th className="text-right">Supplier cost</th><th className="text-right">Other costs</th>
+                      <th className="text-right">Landed cost</th><th className="text-right">Landed / L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {loads.rows.map((r) => (
+                      <tr key={r.id}>
+                        <td><Link className="cell-mono text-brand fw-600" to={`/procurement/receipts/${r.id}`}>{r.reference}</Link></td>
+                        <td>{r.date}</td>
+                        <td>{r.truck || '—'}{r.truck_type && <div className="text-muted-soft">{r.truck_type === 'OWNED' ? 'own' : 'hired'}</div>}</td>
+                        <td>
+                          {r.direct
+                            ? <>Customer{r.shipment && <> · <Link to={`/logistics/shipments/${r.shipment}`}>{r.shipment_reference}</Link></>}</>
+                            : `Tank ${r.tank_code || ''}`}
+                        </td>
+                        <td className="cell-num">{fmtLitres(r.litres)}</td>
+                        <td className="cell-num">{fmtMoney(r.supplier_cost)}</td>
+                        <td className="cell-num">{fmtMoney(r.extra_cost)}</td>
+                        <td className="cell-num">{fmtMoney(r.landed_cost)}</td>
+                        <td className="cell-num">{fmtPerLitre(r.landed_per_litre)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colSpan={4}><strong>Total · {loads.totals.loads} load(s)</strong></td>
+                      <td className="cell-num"><strong>{fmtLitres(loads.totals.litres)}</strong></td>
+                      <td className="cell-num">{fmtMoney(loads.totals.supplier_cost)}</td>
+                      <td className="cell-num">{fmtMoney(loads.totals.extra_cost)}</td>
+                      <td className="cell-num"><strong>{fmtMoney(loads.totals.landed_cost)}</strong></td>
+                      <td className="cell-num">{fmtPerLitre(loads.totals.landed_per_litre)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+            {loads.rows.some((r) => r.direct) && (
+              <SectionBody>
+                <p className="text-muted-soft mb-0" style={{ fontSize: '0.8125rem' }}>
+                  For fuel sent straight to a customer, transport and other costs are entered on the shipment. Its cost sheet has the full cost.
+                </p>
+              </SectionBody>
+            )}
+          </>
+        )}
+      </section>
 
       {deciding && (
         <DecisionModal
@@ -806,7 +902,7 @@ function EditPO({ id }) {
           po={po}
           line={receiving}
           onClose={() => setReceiving(null)}
-          onDone={() => { setReceiving(null); notify('Goods received.', 'success'); load(); }}
+          onDone={(grn) => { setReceiving(null); setNewReceipt(grn?.id ? grn : null); notify('Goods received.', 'success'); load(); }}
         />
       )}
     </div>
@@ -1013,8 +1109,8 @@ function ReceiveModal({ po, line, onClose, onDone }) {
       body.vehicle_reg = normReg(body.vehicle_reg);
       if (!body.vehicle_reg) delete body.vehicle_reg;
       ['standardized_volume', 'temperature_c', 'density'].forEach((k) => { if (!body[k]) delete body[k]; });
-      await api.purchaseOrders.receive(po.id, body);
-      onDone();
+      const grn = await api.purchaseOrders.receive(po.id, body);
+      onDone(grn);
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
     finally { setBusy(false); }
   };
@@ -1136,7 +1232,8 @@ function ReceiveModal({ po, line, onClose, onDone }) {
           </Field>
         </div>
         <p className="text-muted-soft mt-3" style={{ fontSize: '0.8125rem' }}>
-          Stock will move into the tank at the PO unit price · exchange rate. GRNI is credited until the invoice is posted.
+          Stock moves into the tank at the PO price. Receive one truckload at a time, with its plate. After receiving, add the
+          load&apos;s transport, customs, cess and other costs; they are added to the stock cost. GRNI is credited until the invoice is posted.
         </p>
 
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}

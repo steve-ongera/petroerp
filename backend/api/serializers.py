@@ -178,7 +178,7 @@ class ChangeSourceTankIn(serializers.Serializer):
     sources = TankSourceIn(many=True)
     reason = serializers.CharField(required=False, allow_blank=True)
 TransporterInvoiceSerializer = make_serializer(m.TransporterInvoice, computed=('outstanding',),
-                                               read_only=('tax_total', 'total', 'amount_paid', 'amount_credited'))
+                                               read_only=('total', 'amount_paid', 'amount_credited'))
 _TransportBookingBase = make_serializer(m.TransportBooking, read_only=('total_charge', 'goods_receipt'),
                                         computed=('balance_payable',))
 

@@ -12,12 +12,16 @@
  * A shipment can be linked to its purchase order: the supplier, currency, purchase price and depot are filled in,
  * and the landed cost per litre (product + customs + transport + road use) is shown before saving.
  *
+ * Fuel source: "From our tank", or "Straight from supplier to customer" (supply_source DIRECT). A direct shipment
+ * needs the purchase order and never touches our tanks; the server records the goods receipt when it is dispatched.
+ * The page can be opened prefilled:  ?new=1&supply=DIRECT&po=<purchase order id>
+ *
  * - CRUD /shipments/  (header + lines atomically)
  * - POST /trip-advances/            (trip budget, optional)
  * - POST /shipment-documents/       (supporting documents, optional)
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import { useTankAvailability, eligibleTanks, takenByOthers, tankLabel, litres as tankLitres } from '../../components/TankSource';
@@ -58,6 +62,10 @@ const FINISHED = ['DELIVERED', 'RECONCILIATION_PENDING', 'CLOSED', 'CANCELLED'];
 const ACTIVE = ['LOADING', 'LOADED', 'DISPATCHED', 'IN_TRANSIT', 'AT_BORDER', 'UNDER_CUSTOMS', 'CLEARED', 'ARRIVED'];
 // Purchase orders a shipment can draw stock from.
 const PO_USABLE = ['APPROVED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED'];
+// Direct supply: only an order that still has litres to collect.
+const PO_DIRECT = ['APPROVED', 'PARTIALLY_RECEIVED'];
+// A direct shipment in one of these has reserved litres on its order but has not been dispatched yet.
+const NOT_DISPATCHED = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'];
 
 const STEPS = [
   { key: 'general', label: 'General', icon: 'bi-card-text' },
@@ -73,7 +81,7 @@ const NO_DATA = {
   categories: [], crossings: [], purchaseOrders: [],
 };
 const emptyForm = () => ({
-  shipment_type: 'CUSTOMER_DELIVERY', priority: 'NORMAL', remarks: '',
+  shipment_type: 'CUSTOMER_DELIVERY', supply_source: 'TANK', priority: 'NORMAL', remarks: '',
   sales_order: '', customer: '', supplier: '', purchase_order: '', currency: '',
   product: '', purchase_price: '', selling_price: '',
   depot: '', loading_tank: '', origin: '', destination: '', destination_county: '', delivery_address: '',
@@ -120,6 +128,14 @@ export default function Shipments() {
   const [priority, setPriority] = useState('');
   const [page, setPage] = useState(1);
   const [creating, setCreating] = useState(false);
+  const [preset, setPreset] = useState(null);       // from ?new=1&supply=DIRECT&po=
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    if (params.get('new') !== '1') return;
+    setPreset({ supply: params.get('supply') === 'DIRECT' ? 'DIRECT' : 'TANK', po: params.get('po') || '' });
+    setCreating(true);
+    setParams({}, { replace: true });
+  }, [params, setParams]);
   const [fin, setFin] = useState({ rows: {}, totals: [] });
 
   const filterParams = useCallback(() => ({
@@ -375,6 +391,9 @@ export default function Shipments() {
                         </td>
                         <td>
                           <span className="badge badge-neutral">{typeLabel(s.shipment_type)}</span>
+                          {s.supply_source === 'DIRECT' && (
+                            <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>Straight from supplier</div>
+                          )}
                           {s.priority && s.priority !== 'NORMAL' && (
                             <div><span className={`status-pill ${priorityPill(s.priority)}`}>{label(s.priority)}</span></div>
                           )}
@@ -402,11 +421,12 @@ export default function Shipments() {
         {!loading && rows.length > 0 && <ServerPagination page={page} count={count} onChange={setPage} />}
       </section>
 
-      {creating && (
+      {creating && can('shipments.edit') && (
         <NewShipmentModal
-          onClose={() => setCreating(false)}
+          preset={preset}
+          onClose={() => { setCreating(false); setPreset(null); }}
           onDone={(sh, warnings) => {
-            setCreating(false);
+            setCreating(false); setPreset(null);
             if (warnings.length) notify(`Shipment ${sh.reference} created, but: ${warnings.join(' | ')}`, 'error');
             else notify(`Shipment ${sh.reference} created.`, 'success');
             navigate(`/logistics/shipments/${sh.id}`);
@@ -420,7 +440,7 @@ export default function Shipments() {
 /* ================================================================================================
  * New shipment wizard
  * ============================================================================================== */
-function NewShipmentModal({ onClose, onDone }) {
+function NewShipmentModal({ preset, onClose, onDone }) {
   const { user } = useAuth();
   const { companyParams } = useApp();
   const companies = user?.companies || [];
@@ -429,7 +449,8 @@ function NewShipmentModal({ onClose, onDone }) {
   const [loadingData, setLoadingData] = useState(false);
   const [step, setStep] = useState(0);
   const [reached, setReached] = useState(0);
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState(() => ({ ...emptyForm(), supply_source: preset?.supply || 'TANK' }));
+  const [presetPO, setPresetPO] = useState(preset?.po || '');     // applied once the lists have loaded
   const [lines, setLines] = useState([emptyLine()]);
   const [assignLater, setAssignLater] = useState(false);
   const [advance, setAdvance] = useState(emptyAdvance);
@@ -486,6 +507,15 @@ function NewShipmentModal({ onClose, onDone }) {
     return () => { alive = false; };
   }, [company]);
 
+  // Opened from a purchase order: choose its company first, then fill in from the order.
+  useEffect(() => {
+    if (!preset?.po) return;
+    api.purchaseOrders.get(preset.po)
+      .then((p) => setCompany(String(p.company)))
+      .catch((err) => { setPresetPO(''); setError(errorMessage(err)); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const changeCompany = (e) => {
     setCompany(e.target.value); setForm(emptyForm()); setLines([emptyLine()]); setAdvance(emptyAdvance());
     setAdvLines([emptyAdvLine()]); setError(''); setFieldErr({}); setStep(0); setReached(0);
@@ -495,12 +525,21 @@ function NewShipmentModal({ onClose, onDone }) {
   const companyObj = companies.find((c) => String(c.id) === String(company));
   const ccy = form.currency || companyObj?.currency || '';
   const isExport = form.shipment_type === 'EXPORT';
+  const direct = form.supply_source === 'DIRECT';
   const owned = form.truck_ownership === 'OWNED';
   const openOrders = data.orders.filter((o) => ['APPROVED', 'IN_FULFILMENT'].includes(o.status));
   const order = data.orders.find((o) => String(o.id) === String(form.sales_order));
   const orderLine = order?.lines?.find((l) => String(l.product) === String(form.product));
-  const openPOs = data.purchaseOrders.filter((p) => PO_USABLE.includes(p.status));
+  const openPOs = data.purchaseOrders.filter((p) => (direct ? PO_DIRECT : PO_USABLE).includes(p.status));
   const purchaseOrder = data.purchaseOrders.find((p) => String(p.id) === String(form.purchase_order));
+  const poProductLines = (purchaseOrder?.lines || []).filter((l) => String(l.product) === String(form.product));
+  /** Litres of this product still to collect on the order, less direct shipments not yet dispatched. */
+  const poOpen = !direct || !purchaseOrder || !form.product ? null : Math.max(0,
+    poProductLines.reduce((t, l) => t + Number(l.quantity || 0) - Number(l.received_quantity || 0), 0)
+    - data.shipments
+      .filter((s) => s.supply_source === 'DIRECT' && String(s.purchase_order) === String(purchaseOrder.id)
+        && String(s.product) === String(form.product) && NOT_DISPATCHED.includes(s.status))
+      .reduce((t, s) => t + Number(s.quantity || 0), 0));
   const landed = purchaseOrder?.landed_cost;
   const onDate = form.planned_dispatch_date || todayISO();
 
@@ -524,7 +563,8 @@ function NewShipmentModal({ onClose, onDone }) {
     need,
     taken: (tank) => (index < 0 ? 0 : takenByOthers(lines, index, tank)),
   });
-  const shortLine = lines.findIndex((l, i) => l.tank && !tanksFor(l.quantity, i).some((r) => String(r.tank) === String(l.tank)));
+  const shortLine = direct ? -1
+    : lines.findIndex((l, i) => l.tank && !tanksFor(l.quantity, i).some((r) => String(r.tank) === String(l.tank)));
 
   const busyVehicles = new Set(data.shipments.filter((s) => ACTIVE.includes(s.status) && s.vehicle).map((s) => String(s.vehicle)));
   const busyDrivers = new Set(data.shipments.filter((s) => ACTIVE.includes(s.status) && s.driver).map((s) => String(s.driver)));
@@ -581,6 +621,7 @@ function NewShipmentModal({ onClose, onDone }) {
     if (!po) { setForm((f) => ({ ...f, purchase_order: '' })); return; }
     const line = (po.lines || []).find((l) => !form.product || String(l.product) === String(form.product)) || po.lines?.[0];
     const depot = data.depots.find((d) => String(d.id) === String(po.loading_depot));
+    if (direct) setLines((ls) => ls.map((l) => ({ ...l, tank: '' })));
     setForm((f) => ({
       ...f,
       purchase_order: String(po.id),
@@ -593,6 +634,32 @@ function NewShipmentModal({ onClose, onDone }) {
       destination: f.destination || po.delivery_location || '',
       planned_dispatch_date: f.planned_dispatch_date || po.expected_loading_date || '',
     }));
+  };
+  // Apply the purchase order passed in the link, once its data is here.
+  useEffect(() => {
+    if (!presetPO || loadingData) return;
+    if (data.purchaseOrders.some((p) => String(p.id) === String(presetPO))) { pickPO(presetPO); setPresetPO(''); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetPO, loadingData, data.purchaseOrders]);
+
+  // Direct supply: the purchase price always follows the order line of the chosen product.
+  const poPrice = direct ? poProductLines[0]?.unit_price : undefined;
+  useEffect(() => {
+    if (poPrice !== undefined) setForm((f) => ({ ...f, purchase_price: String(poPrice) }));
+  }, [poPrice]);
+
+  const pickSupply = (value) => {
+    setForm((f) => ({
+      ...f, supply_source: value, loading_tank: '', depot: '', origin: '',
+      purchase_order: '', supplier: '', purchase_price: '',
+    }));
+    setLines((ls) => ls.map((l) => ({ ...l, tank: '' })));
+    setError('');
+  };
+  const pickType = (e) => {
+    const v = e.target.value;
+    if (v === 'DEPOT_TRANSFER' && direct) pickSupply('TANK');
+    setForm((f) => ({ ...f, shipment_type: v }));
   };
   const pickProduct = (id) => {
     const line = order?.lines?.find((l) => String(l.product) === String(id));
@@ -625,9 +692,11 @@ function NewShipmentModal({ onClose, onDone }) {
     if (n >= 0) {
       if (!company) return 'Select the legal entity.';
       if (form.shipment_type === 'CUSTOMER_DELIVERY' && !form.sales_order) return 'Select the approved sales order for this customer delivery.';
+      if (direct && !form.purchase_order) return 'Select the purchase order the supplier is loading against.';
     }
     if (n === 1) {
-      if (!form.depot) return 'Select the origin depot.';
+      if (!direct && !form.depot) return 'Select the origin depot.';
+      if (direct && !form.origin.trim()) return "Enter the dispatch location (where the supplier loads the truck).";
       if (!form.destination.trim()) return 'Enter the destination.';
       if (!form.planned_dispatch_date) return 'Enter the planned dispatch date.';
       if (form.expected_delivery && form.expected_delivery.slice(0, 10) < form.planned_dispatch_date) {
@@ -639,11 +708,16 @@ function NewShipmentModal({ onClose, onDone }) {
       if (!form.product) return 'Select the product.';
       if (lines.some((l) => !(Number(l.quantity) > 0))) return 'Every compartment needs a quantity above zero.';
       if (!(total > 0)) return 'Allocate a quantity above zero.';
-      if (stock.loading) return 'Still checking tank stock. Try again in a moment.';
-      if (stock.error) return `Tank stock could not be checked: ${stock.error}`;
-      if (shortLine >= 0) return `Compartment ${shortLine + 1}: the selected tank does not have enough free stock. Choose another tank or split the quantity.`;
-      const depotFree = tanksFor(0).reduce((t, r) => t + r.left, 0);
-      if (total > depotFree + 0.0005) return `This depot has only ${tankLitres(depotFree)} L free of this product, but ${tankLitres(total)} L is allocated.`;
+      if (direct) {
+        // The server checks the litres left on the order, including its receiving tolerance.
+        if (purchaseOrder && !poProductLines.length) return `${purchaseOrder.reference} does not include this product.`;
+      } else {
+        if (stock.loading) return 'Still checking tank stock. Try again in a moment.';
+        if (stock.error) return `Tank stock could not be checked: ${stock.error}`;
+        if (shortLine >= 0) return `Compartment ${shortLine + 1}: the selected tank does not have enough free stock. Choose another tank or split the quantity.`;
+        const depotFree = tanksFor(0).reduce((t, r) => t + r.left, 0);
+        if (total > depotFree + 0.0005) return `This depot has only ${tankLitres(depotFree)} L free of this product, but ${tankLitres(total)} L is allocated.`;
+      }
       if (left != null && total > left + 0.0005) return `Allocated ${fmtLitres(total)} L is more than the ${fmtLitres(left)} L still to ship on this order.`;
     }
     if (n === 3 && !assignLater) {
@@ -688,6 +762,7 @@ function NewShipmentModal({ onClose, onDone }) {
     const body = {
       company: Number(company),
       shipment_type: form.shipment_type,
+      supply_source: form.supply_source,
       priority: form.priority,
       remarks: form.remarks,
       product: form.product,
@@ -707,11 +782,11 @@ function NewShipmentModal({ onClose, onDone }) {
         compartment: l.compartment,
         purchase_price: purchase,
         selling_price: selling,
-        ...(l.tank ? { tank: l.tank } : {}),
+        ...(!direct && l.tank ? { tank: l.tank } : {}),
       })),
     };
     const firstTank = form.loading_tank || lines.find((l) => l.tank)?.tank;
-    if (firstTank) body.loading_tank = firstTank;
+    if (!direct && firstTank) body.loading_tank = firstTank;
     // The loading date drives the exchange rate date, so it follows the planned dispatch date.
     if (form.planned_dispatch_date) { body.planned_dispatch_date = form.planned_dispatch_date; body.loading_date = form.planned_dispatch_date; }
     const optional = ['sales_order', 'customer', 'supplier', 'purchase_order', 'currency', 'depot', 'border_crossing'];
@@ -835,8 +910,14 @@ function NewShipmentModal({ onClose, onDone }) {
                 </select>
               </Field>
               <Field label="Shipment type" required err={fieldErr.shipment_type}>
-                <select className="form-select" value={form.shipment_type} onChange={set('shipment_type')}>
+                <select className="form-select" value={form.shipment_type} onChange={pickType}>
                   {TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </Field>
+              <Field label="Where the fuel comes from" required err={fieldErr.supply_source}>
+                <select className="form-select" value={form.supply_source} onChange={(e) => pickSupply(e.target.value)}>
+                  <option value="TANK">From our tank</option>
+                  <option value="DIRECT" disabled={form.shipment_type === 'DEPOT_TRANSFER'}>Straight from supplier to customer</option>
                 </select>
               </Field>
               <Field label="Priority" err={fieldErr.priority}>
@@ -860,14 +941,14 @@ function NewShipmentModal({ onClose, onDone }) {
                   {options(data.customers, (c) => `${c.code} \u00b7 ${c.name}`)}
                 </select>
               </Field>
-              <Field label="Purchase order (stock source)" err={fieldErr.purchase_order}>
+              <Field label={direct ? 'Purchase order the supplier loads against' : 'Purchase order (reference)'} required={direct} err={fieldErr.purchase_order}>
                 <select className="form-select" value={form.purchase_order} onChange={(e) => pickPO(e.target.value)} disabled={!company || loadingData}>
                   <option value="">{DASH}</option>
                   {options(openPOs, (p) => `${p.reference} \u00b7 ${p.supplier_label || p.supplier}`)}
                 </select>
               </Field>
               <Field label="Supplier (inbound stock source)" err={fieldErr.supplier}>
-                <select className="form-select" value={form.supplier} onChange={set('supplier')}>
+                <select className="form-select" value={form.supplier} onChange={set('supplier')} disabled={direct}>
                   <option value="">{DASH}</option>
                   {options(data.suppliers, (s) => `${s.code} \u00b7 ${s.name}`)}
                 </select>
@@ -887,9 +968,10 @@ function NewShipmentModal({ onClose, onDone }) {
             )}
             {purchaseOrder && (
               <div className="alert alert-info mt-3 mb-0" role="status">
-                <strong>{purchaseOrder.reference}</strong> &middot; supplier, currency, purchase price and depot were filled in from the
-                purchase order. Its estimated extra costs (customs, transport, road use) are posted as real shipment expenses from the
-                Financial tab after the shipment is saved.
+                <strong>{purchaseOrder.reference}</strong> &middot; details were filled in from the purchase order.{' '}
+                {direct
+                  ? 'No tank is used. The stock cost is the order price. Enter the actual transport, customs and other costs on the shipment; its estimated costs can be imported from the Financial tab.'
+                  : 'Fuel from our tank already carries the landed cost of the loads in stock, so the order\u2019s estimated costs are not added again.'}
               </div>
             )}
           </>
@@ -900,19 +982,21 @@ function NewShipmentModal({ onClose, onDone }) {
           <>
             <h6 className="modal-section-title"><i className="bi bi-geo-alt" aria-hidden="true"></i>Dispatch location</h6>
             <div className="form-grid">
-              <Field label="Origin depot" required err={fieldErr.depot}>
+              <Field label={direct ? 'Loading depot (optional)' : 'Origin depot'} required={!direct} err={fieldErr.depot}>
                 <select className="form-select" value={form.depot} onChange={(e) => pickDepot(e.target.value)}>
                   <option value="">{DASH}</option>
                   {options(data.depots, (d) => `${d.code} \u00b7 ${d.name}`)}
                 </select>
               </Field>
-              <Field label="Origin tank" err={fieldErr.loading_tank}>
-                <select className="form-select" value={form.loading_tank} onChange={(e) => pickOriginTank(e.target.value)} disabled={!form.depot}>
-                  <option value="">{form.depot ? 'Choose per compartment' : 'Select the depot first'}</option>
-                  {tanksFor(total).map((r) => <option key={r.tank} value={r.tank}>{tankLabel(r)}</option>)}
-                </select>
-              </Field>
-              <Field label="Dispatch location" span err={fieldErr.origin}>
+              {!direct && (
+                <Field label="Origin tank" err={fieldErr.loading_tank}>
+                  <select className="form-select" value={form.loading_tank} onChange={(e) => pickOriginTank(e.target.value)} disabled={!form.depot}>
+                    <option value="">{form.depot ? 'Choose per compartment' : 'Select the depot first'}</option>
+                    {tanksFor(total).map((r) => <option key={r.tank} value={r.tank}>{tankLabel(r)}</option>)}
+                  </select>
+                </Field>
+              )}
+              <Field label="Dispatch location" required={direct} span err={fieldErr.origin}>
                 <input className="form-control" value={form.origin} onChange={set('origin')} />
               </Field>
             </div>
@@ -995,14 +1079,26 @@ function NewShipmentModal({ onClose, onDone }) {
                 <input type="number" min="0" step="0.000001" className="form-control num" value={form.selling_price} onChange={set('selling_price')} />
               </Field>
               <Field label="Purchase price per litre" err={fieldErr.purchase_price}>
-                <input type="number" min="0" step="0.000001" className="form-control num" value={form.purchase_price} onChange={set('purchase_price')} />
+                <>
+                  <input type="number" min="0" step="0.000001" className="form-control num" value={form.purchase_price} onChange={set('purchase_price')} readOnly={direct} />
+                  {direct && purchaseOrder && (
+                    <div className="form-text-hint">From the order, in {purchaseOrder.currency || 'company currency'}.</div>
+                  )}
+                </>
               </Field>
               <Field label="Total sales value">
                 <input className="form-control num" value={fmtMoney(salesValue, ccy)} disabled />
               </Field>
             </div>
 
-            {purchaseOrder && landed && (
+            {poOpen != null && (
+              <div className={`alert ${total > poOpen + 0.0005 ? 'alert-warning' : 'alert-info'} mt-3 mb-0`} role="status">
+                {purchaseOrder.reference}: about {fmtLitres(poOpen)} L of this product left to collect.
+                {total > poOpen + 0.0005 && ' The allocation is above this. The server will refuse it if it is beyond the receiving tolerance.'}
+              </div>
+            )}
+
+            {direct && purchaseOrder && landed && (
               <div className="alert alert-info mt-3 mb-0" role="status">
                 <div>
                   <strong>{purchaseOrder.reference}</strong> landed cost ({landed.currency}): product {fmtMoney(landed.product_price_per_litre)}
@@ -1025,7 +1121,7 @@ function NewShipmentModal({ onClose, onDone }) {
                   <thead>
                     <tr>
                       <th>Compartment</th>
-                      <th>Source tank</th>
+                      {!direct && <th>Source tank</th>}
                       <th className="text-right">Quantity allocated (L)</th>
                       <th style={{ width: '3rem' }}></th>
                     </tr>
@@ -1034,7 +1130,7 @@ function NewShipmentModal({ onClose, onDone }) {
                     {lines.map((l, i) => (
                       <tr key={i}>
                         <td><input className="form-control" maxLength={20} placeholder="Optional" value={l.compartment} onChange={(e) => setLine(i, 'compartment', e.target.value)} aria-label="Compartment" /></td>
-                        <td>
+                        {!direct && <td>
                           <select className="form-select" value={l.tank} onChange={(e) => setLine(i, 'tank', e.target.value)} aria-label="Source tank">
                             <option value="">Choose at loading</option>
                             {tanksFor(l.quantity, i).map((r) => <option key={r.tank} value={r.tank}>{tankLabel(r)}</option>)}
@@ -1044,7 +1140,7 @@ function NewShipmentModal({ onClose, onDone }) {
                               </option>
                             )}
                           </select>
-                        </td>
+                        </td>}
                         <td><input type="number" min="0.001" step="0.001" className="form-control num" value={l.quantity} onChange={(e) => setLine(i, 'quantity', e.target.value)} aria-label="Quantity in litres" /></td>
                         <td>
                           {lines.length > 1 && (
@@ -1059,14 +1155,14 @@ function NewShipmentModal({ onClose, onDone }) {
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={2}><strong>Quantity allocated to this shipment</strong></td>
+                      <td colSpan={direct ? 1 : 2}><strong>Quantity allocated to this shipment</strong></td>
                       <td className="cell-num" colSpan={2}><strong>{fmtLitres(total)} L</strong></td>
                     </tr>
                   </tfoot>
                 </table>
               </div>
             </div>
-            {form.product && !stock.loading && (shortLine >= 0 || lines.some((l, i) => Number(l.quantity) > 0 && !tanksFor(l.quantity, i).length)) && (
+            {!direct && form.product && !stock.loading && (shortLine >= 0 || lines.some((l, i) => Number(l.quantity) > 0 && !tanksFor(l.quantity, i).length)) && (
               <div className="alert alert-danger mt-2 mb-0" role="alert">
                 {stock.error || 'A compartment is larger than the free stock of the tanks. Choose a bigger tank, or add a compartment and split the quantity.'}
               </div>
@@ -1075,8 +1171,9 @@ function NewShipmentModal({ onClose, onDone }) {
               <i className="bi bi-plus-lg"></i> Add compartment
             </button>
             <div className="alert alert-info mt-3 mb-0" role="status">
-              Allocating fuel to a shipment is not the same as dispatching it. Stock only leaves the tank when the shipment is
-              dispatched, and that movement is recorded separately in the inventory.
+              {direct
+                ? 'No tank is involved. When the shipment is dispatched, the goods receipt from the supplier is recorded automatically and the fuel is carried as stock in transit until delivery.'
+                : 'Allocating fuel to a shipment is not the same as dispatching it. Stock only leaves the tank when the shipment is dispatched, and that movement is recorded separately in the inventory.'}
             </div>
           </>
         )}

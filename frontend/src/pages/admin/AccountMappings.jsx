@@ -8,6 +8,8 @@
  * The checklist at the top shows every key the system needs, grouped by the feature that uses it,
  * and which ones are still missing for the selected company. Click a missing key to map it.
  *
+ * TRUCK_INTERNAL_INCOME (a revenue account) is needed to record our own truck's transport charge.
+ *
  * Expense categories (GET /expense-categories/) are listed too. Posting an expense looks for EXP_<category code>
  * first, then EXP_<category group>. These keys are case sensitive, so they are saved exactly as shown.
  */
@@ -24,6 +26,7 @@ const REQUIRED = [
   { group: 'Procurement', keys: ['INVENTORY', 'GRNI', 'AP', 'VAT_INPUT', 'PURCHASE_VARIANCE'] },
   { group: 'Sales', keys: ['AR', 'VAT_OUTPUT', 'SALES_REVENUE', 'SALES_RETURNS', 'COGS'] },
   { group: 'Stock and shipments', keys: ['INVENTORY_IN_TRANSIT', 'TRANSIT_LOSS', 'STOCK_VARIANCE', 'OPENING_EQUITY'] },
+  { group: 'Own trucks', keys: ['TRUCK_INTERNAL_INCOME'] },
   { group: 'Payments', keys: ['CUSTOMER_ADVANCES', 'SUPPLIER_ADVANCES', 'FX_GAIN', 'FX_LOSS'] },
   { group: 'Payroll', keys: ['SALARIES_EXP', 'PAYROLL_PAYABLE', 'STATUTORY_PAYABLE'] },
   { group: 'Fixed assets', keys: ['FIXED_ASSETS', 'ACCUM_DEPRECIATION', 'DEPRECIATION_EXP', 'DISPOSAL_GAIN_LOSS'] },
@@ -42,6 +45,7 @@ const HINT = {
   DEPRECIATION_EXP: 'EXPENSE', ACCUM_DEPRECIATION: 'ASSET (contra)', FIXED_ASSETS: 'ASSET',
   DISPOSAL_GAIN_LOSS: 'EXPENSE or REVENUE', FX_UNREALIZED: 'REVENUE or EXPENSE',
   CUSTOMER_ADVANCES: 'LIABILITY', SUPPLIER_ADVANCES: 'ASSET',
+  TRUCK_INTERNAL_INCOME: 'REVENUE (own-truck transport charges)',
 };
 
 const SUGGESTED_KEYS = REQUIRED.flatMap((g) => g.keys);

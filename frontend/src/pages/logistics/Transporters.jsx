@@ -3,8 +3,10 @@
  * - CRUD /transporters/
  * - GET /transporters/:id/performance/   ? bookings, deliveries, on-time, shortage, avg rate
  * - GET /transporters/:id/statement/     ? invoices vs payments running balance
+ * - GET /transporters/:id/account/       per hired truck (opened from the list: /logistics/transporters/:id)
  */
 import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import Modal from '../../components/Modal';
@@ -189,7 +191,7 @@ export default function Transporters() {
                   {pageRows.map((t) => (
                     <tr key={t.id}>
                       <td className="cell-mono text-brand fw-600">{t.code}</td>
-                      <td className="cell-name">{t.name}</td>
+                      <td className="cell-name"><Link className="text-brand" to={`/logistics/transporters/${t.id}`}>{t.name}</Link></td>
                       <td>{t.contact_person || '—'}</td>
                       <td>{t.phone || '—'}</td>
                       <td className="cell-num">{fmtMoney(t.credit_limit)}</td>
@@ -197,6 +199,10 @@ export default function Transporters() {
                       <td><span className={`status-pill ${statusPill(t.status)}`}>{t.status}</span></td>
                       <td>
                         <div className="row-actions">
+                          <Link className="btn btn-icon" title="Account per truck" aria-label={`Account per truck of ${t.name}`}
+                            to={`/logistics/transporters/${t.id}`}>
+                            <i className="bi bi-truck"></i>
+                          </Link>
                           <button className="btn btn-icon" title="Performance" aria-label="Performance" onClick={() => showPerformance(t)}>
                             <i className="bi bi-bar-chart"></i>
                           </button>

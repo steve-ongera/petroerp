@@ -19,6 +19,10 @@
  * Loading rule: LOADING -> LOADED needs a loaded quantity (and a source tank) on at least one line. That is
  * recorded on the Loading tab, so the status dialog checks it first and links to the tab.
  *
+ * Direct supply (supply_source DIRECT): no tank anywhere; the goods receipt is recorded by the server at dispatch.
+ * Own truck: its transport charge is entered once on the Financial Summary tab (/shipments/:id/own-truck-charge/).
+ * Trip advances can be in USD or KES and are paid from an account of the same currency.
+ *
  * Money rule: the Financial Summary tab shows every amount in the shipment currency and in the entity currency.
  * Estimated purchase order costs (customs, transport, road use) only become real shipment costs once they are posted
  * as expenses, approved and posted in Expenses.
@@ -199,6 +203,7 @@ export default function ShipmentDetail() {
   const [showTransition, setShowTransition] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
   const [showTank, setShowTank] = useState(false);
+  const [directLoad, setDirectLoad] = useState(null);   // goods receipt the server made at dispatch
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -230,6 +235,13 @@ export default function ShipmentDetail() {
       setCompliance(co);
       setOrder(so);
       setMaintenance(mt || []);
+      if (detail.supply_source === 'DIRECT' && detail.stock_issued && detail.purchase_order) {
+        api.goodsReceipts.landedReport({ company: detail.company, purchase_order: detail.purchase_order })
+          .then((r) => setDirectLoad(r.rows.find((x) => x.shipment === detail.id) || null))
+          .catch(() => setDirectLoad(null));
+      } else {
+        setDirectLoad(null);
+      }
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
   }, [id]);
@@ -293,7 +305,7 @@ export default function ShipmentDetail() {
               )}
             </h1>
             <p className="page-subtitle">
-              {typeLabel(s.shipment_type)} &middot; {s.customer_label || s.supplier_label || DASH} &middot; {s.product_label || s.product} &middot; {fmtL(s.quantity)}
+              {typeLabel(s.shipment_type)}{s.supply_source === 'DIRECT' ? ' (straight from supplier)' : ''} &middot; {s.customer_label || s.supplier_label || DASH} &middot; {s.product_label || s.product} &middot; {fmtL(s.quantity)}
             </p>
           </div>
         </div>
@@ -314,7 +326,7 @@ export default function ShipmentDetail() {
               Submit
             </button>
           )}
-          {!s.stock_issued && ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'].includes(s.status) && can('shipments.edit') && (
+          {s.supply_source !== 'DIRECT' && !s.stock_issued && ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'].includes(s.status) && can('shipments.edit') && (
             <button className="btn btn-secondary" onClick={() => setShowTank(true)}>
               <i className="bi bi-droplet-half"></i>
               Change source tank
@@ -365,7 +377,7 @@ export default function ShipmentDetail() {
       </div>
 
       {tab === 'overview' && (
-        <Overview s={s} lines={lines} fuel={fuel} order={order} deliveries={deliveries} compliance={compliance} maintenance={maintenance} />
+        <Overview s={s} directLoad={directLoad} lines={lines} fuel={fuel} order={order} deliveries={deliveries} compliance={compliance} maintenance={maintenance} />
       )}
       {tab === 'loading' && <LoadingTab key={lines.map((l) => `${l.id}:${l.tank}:${l.loaded_quantity}`).join('|')} shipment={s} lines={lines} onChanged={load} canEdit={can('shipments.edit')} />}
       {tab === 'tracking' && (
@@ -473,6 +485,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
   const setRow = (i, k, v) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
   const owned = form.truck_ownership === 'OWNED';
   const isExport = form.shipment_type === 'EXPORT';
+  const direct = shipment.supply_source === 'DIRECT';
 
   useEffect(() => {
     const safe = (p) => p.catch(() => []);
@@ -518,6 +531,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
       const body = {
         company,
         shipment_type: form.shipment_type,
+        supply_source: shipment.supply_source || 'TANK',
         priority: form.priority,
         remarks: form.remarks,
         customer: orNull(form.customer),
@@ -527,7 +541,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
         purchase_price: form.purchase_price || 0,
         selling_price: form.selling_price || 0,
         depot: orNull(form.depot),
-        loading_tank: orNull(form.loading_tank),
+        loading_tank: direct ? null : orNull(form.loading_tank),
         // the loading date drives the exchange-rate date, so it follows the planned dispatch date
         planned_dispatch_date: orNull(form.planned_dispatch_date),
         loading_date: orNull(form.planned_dispatch_date),
@@ -554,7 +568,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
           compartment: r.compartment,
           purchase_price: r.purchase_price || 0,
           selling_price: r.selling_price || 0,
-          ...(r.tank ? { tank: r.tank } : {}),
+          ...(!direct && r.tank ? { tank: r.tank } : {}),
         })),
       };
       await api.shipments.update(shipment.id, body);
@@ -590,7 +604,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
         <div className="form-grid">
           <Field label="Shipment type" err={fieldErr.shipment_type}>
             <select className="form-select" value={form.shipment_type} onChange={set('shipment_type')}>
-              {TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              {TYPES.filter(([v]) => !direct || v !== 'DEPOT_TRANSFER').map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select>
           </Field>
           <Field label="Priority" err={fieldErr.priority}>
@@ -611,7 +625,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
             </select>
           </Field>
           <Field label="Supplier" err={fieldErr.supplier}>
-            <select className="form-select" value={form.supplier} onChange={set('supplier')}>
+            <select className="form-select" value={form.supplier} onChange={set('supplier')} disabled={direct}>
               <option value="">{DASH}</option>
               {opts(refs.suppliers, (c) => `${c.code} \u00b7 ${c.name}`)}
             </select>
@@ -648,12 +662,14 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
               {opts(refs.depots, (d) => `${d.code} \u00b7 ${d.name}`)}
             </select>
           </Field>
-          <Field label="Origin tank" err={fieldErr.loading_tank}>
-            <select className="form-select" value={form.loading_tank} onChange={set('loading_tank')}>
-              <option value="">{DASH}</option>
-              {opts(refs.tanks, (t) => t.code)}
-            </select>
-          </Field>
+          {!direct && (
+            <Field label="Origin tank" err={fieldErr.loading_tank}>
+              <select className="form-select" value={form.loading_tank} onChange={set('loading_tank')}>
+                <option value="">{DASH}</option>
+                {opts(refs.tanks, (t) => t.code)}
+              </select>
+            </Field>
+          )}
           <Field label="Planned dispatch date" err={fieldErr.planned_dispatch_date}>
             <input type="date" className="form-control" value={form.planned_dispatch_date} onChange={set('planned_dispatch_date')} />
           </Field>
@@ -755,7 +771,7 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
               <tr>
                 <th>Product</th>
                 <th className="text-right">Qty (L)</th>
-                <th>Tank</th>
+                {!direct && <th>Tank</th>}
                 <th>Compartment</th>
                 <th className="text-right">Purchase / L</th>
                 <th className="text-right">Selling / L</th>
@@ -772,12 +788,14 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
                     </select>
                   </td>
                   <td><input type="number" step="0.001" className="form-control num" value={r.quantity} onChange={(e) => setRow(i, 'quantity', e.target.value)} /></td>
-                  <td>
-                    <select className="form-select" value={r.tank} onChange={(e) => setRow(i, 'tank', e.target.value)}>
-                      <option value="">{DASH}</option>
-                      {opts(refs.tanks, (t) => t.code)}
-                    </select>
-                  </td>
+                  {!direct && (
+                    <td>
+                      <select className="form-select" value={r.tank} onChange={(e) => setRow(i, 'tank', e.target.value)}>
+                        <option value="">{DASH}</option>
+                        {opts(refs.tanks, (t) => t.code)}
+                      </select>
+                    </td>
+                  )}
                   <td><input className="form-control" value={r.compartment} onChange={(e) => setRow(i, 'compartment', e.target.value)} /></td>
                   <td><input type="number" step="0.000001" className="form-control num" value={r.purchase_price} onChange={(e) => setRow(i, 'purchase_price', e.target.value)} /></td>
                   <td><input type="number" step="0.000001" className="form-control num" value={r.selling_price} onChange={(e) => setRow(i, 'selling_price', e.target.value)} /></td>
@@ -831,7 +849,8 @@ function WorkflowStepper({ status }) {
   );
 }
 
-function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }) {
+function Overview({ s, directLoad, lines, fuel, order, deliveries, compliance, maintenance }) {
+  const direct = s.supply_source === 'DIRECT';
   const orderLine = order?.lines?.find((l) => String(l.product) === String(s.product));
   const deliveredTotal = deliveries.filter((d) => d.status === 'APPROVED').reduce((t, d) => t + num(d.delivered_quantity), 0);
   const dispatched = s.stock_issued ? num(s.loading_quantity) : 0;
@@ -856,6 +875,8 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
             ['Priority', <span className={`status-pill ${priorityPill(s.priority)}`} key="p">{label(s.priority)}</span>],
             ['Sales order', s.sales_order_label || DASH],
             ['Purchase order', s.purchase_order_label || DASH],
+            ['Fuel source', direct ? 'Straight from supplier to customer' : 'From our tank'],
+            ...(directLoad ? [['Goods receipt', <Link key="gr" className="text-brand" to={`/procurement/receipts/${directLoad.id}`}>{directLoad.reference}</Link>]] : []),
             ['Customer', s.customer_label || DASH],
             ['Supplier', s.supplier_label || DASH],
             ['Created', fmtDT(s.created_at)],
@@ -869,7 +890,8 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
         <Body>
           <KV items={[
             ['Dispatch location', s.origin || DASH],
-            ['Origin depot / tank', `${s.depot_label || DASH} \u00b7 ${s.loading_tank_label || DASH}`],
+            direct ? ['Loading depot', s.depot_label || DASH]
+              : ['Origin depot / tank', `${s.depot_label || DASH} \u00b7 ${s.loading_tank_label || DASH}`],
             ['Destination', s.destination || DASH],
             ['Destination county', s.destination_county || DASH],
             ['Delivery address', s.delivery_address || DASH],
@@ -901,7 +923,9 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
             ['Total sales value', fmtMoney(s.total_sales_value, s.currency)],
           ]} />
           <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
-            Allocation reserves fuel for this shipment. The stock movement out of the tank is only recorded when the shipment is dispatched.
+            {direct
+              ? 'No tank is used. At dispatch the server records the goods receipt from the supplier and carries the fuel as stock in transit.'
+              : 'Allocation reserves fuel for this shipment. The stock movement out of the tank is only recorded when the shipment is dispatched.'}
           </p>
         </Body>
       </section>
@@ -1007,7 +1031,7 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
                     <tr key={l.id}>
                       <td className="cell-name">{l.product_label || l.product}</td>
                       <td>{l.compartment || DASH}</td>
-                      <td>{l.tank_label || DASH}</td>
+                      <td>{direct ? 'Supplier' : l.tank_label || DASH}</td>
                       <td className="cell-num">{num(l.quantity).toLocaleString()}</td>
                       <td className="cell-num">{num(l.loaded_quantity).toLocaleString()}</td>
                       <td className="cell-num">{num(l.unit_cost).toFixed(6)}</td>
@@ -1044,6 +1068,7 @@ function Overview({ s, lines, fuel, order, deliveries, compliance, maintenance }
  * Loading tab
  * ============================================================================================== */
 function LoadingTab({ shipment, lines, onChanged, canEdit }) {
+  const direct = shipment.supply_source === 'DIRECT';
   const [tanks, setTanks] = useState([]);
   const [rows, setRows] = useState(() => lines.map((l) => ({
     id: l.id, loaded_quantity: l.loaded_quantity || '', tank: l.tank || '', compartment: l.compartment || '',
@@ -1062,7 +1087,7 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
     return {
       ...r,
       loaded_quantity: r.loaded_quantity || (l?.quantity ? String(l.quantity) : ''),
-      tank: r.tank || l?.tank || shipment.loading_tank || '',
+      tank: direct ? '' : r.tank || l?.tank || shipment.loading_tank || '',
     };
   }));
 
@@ -1101,7 +1126,9 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
       <SectionHeader first icon="bi-box-arrow-in-down" title="Record Loading" subtitle={`${rows.length} line${rows.length !== 1 ? 's' : ''}`} />
       <Body>
         <p className="text-muted-soft mb-0" style={{ fontSize: '0.8125rem' }}>
-          Enter the litres actually loaded and the source tank on each line, then press Save loading. After that, use
+          {direct
+            ? 'Enter the litres the supplier actually loaded on each line'
+            : 'Enter the litres actually loaded and the source tank on each line'}, then press Save loading. After that, use
           Update status to mark the shipment as LOADED.
         </p>
       </Body>
@@ -1115,7 +1142,7 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
                   <th>Product</th>
                   <th className="text-right">Allocated</th>
                   <th className="text-right">Loaded</th>
-                  <th>Tank</th>
+                  {!direct && <th>Tank</th>}
                   <th>Compartment</th>
                 </tr>
               </thead>
@@ -1131,12 +1158,14 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
                         <input type="number" step="0.001" className="form-control num" value={r.loaded_quantity}
                                disabled={!canEdit} onChange={(e) => setRow(i, 'loaded_quantity', e.target.value)} />
                       </td>
-                      <td>
-                        <select className="form-select" value={r.tank} disabled={!canEdit} onChange={(e) => setRow(i, 'tank', e.target.value)}>
-                          <option value="">{DASH}</option>
-                          {tanks.map((t) => <option key={t.id} value={t.id}>{t.code}</option>)}
-                        </select>
-                      </td>
+                      {!direct && (
+                        <td>
+                          <select className="form-select" value={r.tank} disabled={!canEdit} onChange={(e) => setRow(i, 'tank', e.target.value)}>
+                            <option value="">{DASH}</option>
+                            {tanks.map((t) => <option key={t.id} value={t.id}>{t.code}</option>)}
+                          </select>
+                        </td>
+                      )}
                       <td>
                         <input className="form-control" value={r.compartment} disabled={!canEdit}
                                onChange={(e) => setRow(i, 'compartment', e.target.value)} />
@@ -1150,7 +1179,7 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
                   <td colSpan={2}><strong>Total</strong></td>
                   <td className="cell-num"><strong>{num(shipment.quantity).toLocaleString()}</strong></td>
                   <td className="cell-num"><strong>{totalLoaded.toLocaleString()}</strong></td>
-                  <td colSpan={2}></td>
+                  <td colSpan={direct ? 1 : 2}></td>
                 </tr>
               </tfoot>
             </table>
@@ -1392,6 +1421,8 @@ function TripExpensesTab({ shipment, advances, expenses, onChanged, canEdit, use
 
 function TripAdvanceCard({ advance: a, shipment, expenses, canEdit, user, onChanged, onEdit }) {
   const { notify } = useApp();
+  const homeCcy = useCompanyCurrency(shipment.company);
+  const advanceCcy = a.currency || homeCcy;
   const [attachments, setAttachments] = useState([]);
   const [modal, setModal] = useState('');   // adjust | pay | reconcile
   const [busy, setBusy] = useState(false);
@@ -1432,6 +1463,7 @@ function TripAdvanceCard({ advance: a, shipment, expenses, canEdit, user, onChan
     <section className="page-card">
       <SectionHeader first icon="bi-cash-coin" title={a.reference}>
         <span className={`status-pill ${advancePill(a.status)}`}>{label(a.status)}</span>
+        {advanceCcy && <span className="badge badge-neutral">{advanceCcy}</span>}
         <span className="row-actions">
           {canEdit && a.status === 'DRAFT' && (
             <>
@@ -1602,7 +1634,16 @@ function TripAdvanceCard({ advance: a, shipment, expenses, canEdit, user, onChan
 
 const emptyAdvLine = () => ({ category: '', description: '', budget_amount: '', requested_amount: '', legal_basis: '', issuing_authority: '' });
 
+/** The shipment company's own currency (what a trip advance is in when none is chosen). */
+function useCompanyCurrency(companyId) {
+  const { user } = useAuth();
+  return (user?.companies || []).find((c) => String(c.id) === String(companyId))?.currency || '';
+}
+
 function AdvanceFormModal({ shipment, advance, onClose, onDone }) {
+  const homeCcy = useCompanyCurrency(shipment.company);
+  const [currencies, setCurrencies] = useState([]);
+  useEffect(() => { api.currencies.listAll().then(setCurrencies).catch(() => {}); }, []);
   const [cats, setCats] = useState([]);
   const [drivers, setDrivers] = useState([]);
   const [form, setForm] = useState(() => ({
@@ -1610,6 +1651,7 @@ function AdvanceFormModal({ shipment, advance, onClose, onDone }) {
     recipient_name: advance?.recipient_name || '',
     recipient_phone: advance?.recipient_phone || '',
     payment_method: advance?.payment_method || 'CASH',
+    currency: advance?.currency || '',
     notes: advance?.notes || '',
   }));
   const [lines, setLines] = useState(() => (advance?.lines?.length ? advance.lines.map((l) => ({
@@ -1661,6 +1703,7 @@ function AdvanceFormModal({ shipment, advance, onClose, onDone }) {
         recipient_name: form.recipient_name,
         recipient_phone: form.recipient_phone,
         payment_method: form.payment_method,
+        ...(form.currency || homeCcy ? { currency: form.currency || homeCcy } : {}),
         notes: form.notes,
         lines: used.map((l) => ({
           category: l.category, description: l.description, budget_amount: l.budget_amount || 0,
@@ -1712,6 +1755,12 @@ function AdvanceFormModal({ shipment, advance, onClose, onDone }) {
               <option value="CASH">Cash</option>
               <option value="MPESA">M-Pesa</option>
               <option value="BANK">Bank transfer</option>
+            </select>
+          </Field>
+          <Field label="Currency of all amounts" required>
+            <select className="form-select" value={form.currency || homeCcy} onChange={set('currency')}>
+              {!homeCcy && <option value="">Company currency</option>}
+              {currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
             </select>
           </Field>
           <Field label="Notes" span>
@@ -1834,7 +1883,10 @@ function AdjustModal({ advance, onClose, onDone }) {
 }
 
 function PayModal({ advance, shipment, onClose, onDone }) {
+  const homeCcy = useCompanyCurrency(shipment.company);
+  const advanceCcy = advance.currency || homeCcy;
   const [banks, setBanks] = useState([]);
+  const payingBanks = banks.filter((b) => !advanceCcy || b.currency === advanceCcy);
   const [form, setForm] = useState({
     payment_method: advance.payment_method || 'CASH', bank_account: '', payment_reference: '',
     recipient_name: advance.recipient_name || '', recipient_phone: advance.recipient_phone || '',
@@ -1860,7 +1912,7 @@ function PayModal({ advance, shipment, onClose, onDone }) {
       show
       onClose={onClose}
       title="Record advance payment"
-      subtitle={`${advance.reference} \u00b7 ${fmtMoney(advance.approved_total)}`}
+      subtitle={`${advance.reference} \u00b7 ${fmtMoney(advance.approved_total, advanceCcy)}`}
       icon="bi-cash"
       footer={
         <>
@@ -1886,10 +1938,10 @@ function PayModal({ advance, shipment, onClose, onDone }) {
               <option value="BANK">Bank transfer</option>
             </select>
           </Field>
-          <Field label="Paid from account">
-            <select className="form-select" value={form.bank_account} onChange={set('bank_account')}>
-              <option value="">{DASH}</option>
-              {banks.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+          <Field label={`Paid from account${advanceCcy ? ` (${advanceCcy})` : ''}`} required>
+            <select className="form-select" value={form.bank_account} onChange={set('bank_account')} required>
+              <option value="">{banks.length && !payingBanks.length ? `No ${advanceCcy} account` : DASH}</option>
+              {payingBanks.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
           </Field>
           <Field label="Payment reference" required={form.payment_method !== 'CASH'} span>
@@ -2313,9 +2365,10 @@ function MoneyStatement({ shipment, expenses, advances, onChanged, canEdit }) {
           expenses, then approve and post them in Expenses to make them real shipment costs.
         </div>
       )}
-      {!f.has_po && shipment.shipment_type === 'EXPORT' && (
-        <div className="alert alert-warning" role="status" style={{ margin: '1rem 1.25rem 0' }}>
-          No purchase order is linked to this export shipment, so customs, transport and road use charges from the purchase are not included.
+      {shipment.supply_source !== 'DIRECT' && (
+        <div className="alert alert-info" role="status" style={{ margin: '1rem 1.25rem 0' }}>
+          The cost of fuel from our tank already includes the landed costs posted on the loads (transport, customs, cess). Do not
+          enter them again on this shipment.
         </div>
       )}
 
@@ -2368,17 +2421,106 @@ function MoneyStatement({ shipment, expenses, advances, onChanged, canEdit }) {
   );
 }
 
+/** Our own truck's transport charge on this shipment (one per shipment; no money is paid). */
+function OwnTruckSection({ shipment, expenses, onChanged, canEdit }) {
+  const { notify } = useApp();
+  const homeCcy = useCompanyCurrency(shipment.company);
+  const charge = expenses.find((e) => e.internal_charge && e.status !== 'REJECTED');
+  const [currencies, setCurrencies] = useState([]);
+  const [form, setForm] = useState({ amount: '', currency: shipment.currency || homeCcy, expense_date: todayISO(), description: '' });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  useEffect(() => { api.currencies.listAll().then(setCurrencies).catch(() => {}); }, []);
+  const open = !['CLOSED', 'CANCELLED'].includes(shipment.status);
+
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setError('');
+    try {
+      const body = { ...form };
+      if (!body.currency) delete body.currency;
+      const exp = await api.shipments.ownTruckCharge(shipment.id, body);
+      notify(exp.status === 'AWAITING_APPROVAL' ? 'Charge saved. It posts when approved.' : 'Own-truck charge posted.', 'success');
+      onChanged();
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <section className="page-card">
+      <SectionHeader first icon="bi-truck" title="Our Truck" subtitle={shipment.vehicle_label || ''}>
+        <span className="row-actions">
+          <Link className="btn btn-sm btn-secondary" to={`/logistics/vehicles/${shipment.vehicle}`}>Truck account</Link>
+          {canEdit && open && (
+            <Link className="btn btn-sm btn-secondary" to={`/finance/expenses?shipment=${shipment.id}`}>Add mileage, fuel or repair</Link>
+          )}
+        </span>
+      </SectionHeader>
+      <Body>
+        {charge ? (
+          <p className="mb-0">
+            Transport charge: <strong>{fmtMoney(charge.amount, charge.currency)}</strong> ({charge.reference},{' '}
+            {label(charge.status).toLowerCase()}). This is the shipment&apos;s transport cost. The truck&apos;s mileage, fuel and
+            repairs on this trip are deducted from it in the truck account, not added to the shipment again.
+          </p>
+        ) : canEdit && open ? (
+          <form onSubmit={submit}>
+            <div className="form-grid">
+              <Field label="Transport charge" required>
+                <input type="number" min="0.01" step="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
+              </Field>
+              <Field label="Currency">
+                <select className="form-select" value={form.currency} onChange={set('currency')}>
+                  {!form.currency && <option value="">Company currency</option>}
+                  {currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
+                </select>
+              </Field>
+              <Field label="Date" required>
+                <input type="date" className="form-control" value={form.expense_date} onChange={set('expense_date')} required />
+              </Field>
+              <Field label="Description"><input className="form-control" value={form.description} onChange={set('description')} /></Field>
+            </div>
+            <button className="btn btn-primary mt-3" disabled={busy}>{busy ? 'Saving...' : 'Add own-truck charge'}</button>
+            <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
+              No money is paid. Once added, this charge replaces the truck&apos;s own running costs on the shipment&apos;s cost sheet.
+            </p>
+            {error && (
+              <div className="alert alert-danger mt-3 mb-0" role="alert">
+                {error}{/accounting code|Account mapping/i.test(error) && <> <Link to="/admin/account-mappings">Open Account mappings</Link></>}
+              </div>
+            )}
+          </form>
+        ) : (
+          <p className="text-muted-soft mb-0">No transport charge recorded.</p>
+        )}
+      </Body>
+    </section>
+  );
+}
+
 function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFinalize, canEdit }) {
   const latest = sheets[0];
+  const homeCcy = useCompanyCurrency(shipment.company);
   const live = advances.filter((a) => a.status !== 'CANCELLED');
-  const sum = (key) => live.reduce((t, a) => t + num(a[key]), 0);
-  const requested = sum('total');
-  const approved = live.filter((a) => !['DRAFT', 'AWAITING_APPROVAL'].includes(a.status)).reduce((t, a) => t + num(a.approved_total), 0);
-  const paid = sum('paid_amount');
-  const actual = live.filter((a) => ['RECONCILIATION_PENDING', 'RECONCILED'].includes(a.status)).reduce((t, a) => t + num(a.actual_total), 0);
+  // one set of totals per currency: USD and KES are never added together
+  const advanceTotals = [...new Set(live.map((a) => a.currency || homeCcy))].map((ccy) => {
+    const mine = live.filter((a) => (a.currency || homeCcy) === ccy);
+    const sum = (list, key) => list.reduce((t, a) => t + num(a[key]), 0);
+    return {
+      ccy,
+      requested: sum(mine, 'total'),
+      approved: sum(mine.filter((a) => !['DRAFT', 'AWAITING_APPROVAL'].includes(a.status)), 'approved_total'),
+      paid: sum(mine, 'paid_amount'),
+      actual: sum(mine.filter((a) => ['RECONCILIATION_PENDING', 'RECONCILED'].includes(a.status)), 'actual_total'),
+    };
+  });
 
   return (
     <>
+      {shipment.truck_ownership === 'OWNED' && shipment.vehicle && (
+        <OwnTruckSection shipment={shipment} expenses={expenses} onChanged={onChanged} canEdit={canEdit} />
+      )}
+
       <MoneyStatement shipment={shipment} expenses={expenses} advances={advances} onChanged={onChanged} canEdit={canEdit} />
 
       <section className="page-card">
@@ -2396,17 +2538,20 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
         </Body>
         <SectionHeader icon="bi-wallet2" title="Trip Budget vs Actual" subtitle={`${live.length} advance${live.length !== 1 ? 's' : ''}`} />
         <Body>
-          <KV items={[
-            ['Trip budget requested', fmtMoney(requested)],
-            ['Approved', fmtMoney(approved)],
-            ['Advance paid', fmtMoney(paid)],
-            ['Actual spend (submitted)', fmtMoney(actual)],
-          ]} />
+          {!advanceTotals.length && <p className="text-muted-soft mb-0">No trip advance.</p>}
+          {advanceTotals.map((t) => (
+            <KV key={t.ccy} items={[
+              ['Trip budget requested', fmtMoney(t.requested, t.ccy)],
+              ['Approved', fmtMoney(t.approved, t.ccy)],
+              ['Advance paid', fmtMoney(t.paid, t.ccy)],
+              ['Actual spend (submitted)', fmtMoney(t.actual, t.ccy)],
+            ]} />
+          ))}
         </Body>
       </section>
 
       <CostingTab shipment={shipment} sheets={sheets} onChanged={onChanged} canFinalize={canFinalize} />
-      <ExpensesTab expenses={expenses} />
+      <ExpensesTab expenses={expenses} shipment={shipment} canEdit={canEdit} />
     </>
   );
 }
@@ -2544,10 +2689,16 @@ function CostingTab({ shipment, sheets, onChanged, canFinalize }) {
   );
 }
 
-function ExpensesTab({ expenses }) {
+function ExpensesTab({ expenses, shipment, canEdit }) {
   return (
     <section className="page-card">
-      <SectionHeader first icon="bi-receipt" title="Expenses on this shipment" subtitle={`${expenses.length} expense${expenses.length !== 1 ? 's' : ''}`} />
+      <SectionHeader first icon="bi-receipt" title="Expenses on this shipment" subtitle={`${expenses.length} expense${expenses.length !== 1 ? 's' : ''}`}>
+        {canEdit && (
+          <Link className="btn btn-sm btn-primary" to={`/finance/expenses?shipment=${shipment.id}`}>
+            <i className="bi bi-plus-lg"></i> Add expense
+          </Link>
+        )}
+      </SectionHeader>
       {!expenses.length ? (
         <EmptyState icon="bi-receipt" title="No expenses yet" text="Approved trip reconciliations and posted purchase order costs create draft expenses here. Allocate other expenses from the Expenses page." />
       ) : (
@@ -2570,7 +2721,7 @@ function ExpensesTab({ expenses }) {
                   <tr key={e.id}>
                     <td className="cell-mono text-brand fw-600">{e.reference}</td>
                     <td>{e.expense_date}</td>
-                    <td>{e.category_label || e.category}</td>
+                    <td>{e.category_label || e.category}{e.internal_charge && <div className="text-muted-soft">own truck, no cash</div>}</td>
                     <td className="text-truncate" style={{ maxWidth: 260 }}>{e.description}</td>
                     <td className="cell-num">{fmtMoney(e.total, e.currency)}</td>
                     <td className="cell-num">{fmtMoney(e.outstanding)}</td>
@@ -2643,7 +2794,7 @@ function TransitionModal({ shipment, lines = [], transitions, onGoToLoading, onC
   const toLoaded = status === 'LOADED';
   const loadedLines = lines.filter((l) => num(l.loaded_quantity) > 0);
   const noLoading = toLoaded && loadedLines.length === 0;
-  const noTank = toLoaded && !noLoading && loadedLines.some((l) => !l.tank);
+  const noTank = shipment.supply_source !== 'DIRECT' && toLoaded && !noLoading && loadedLines.some((l) => !l.tank);
   const blocked = noLoading || noTank;
 
   const submit = async (e) => {

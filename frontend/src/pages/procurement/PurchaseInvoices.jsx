@@ -9,11 +9,16 @@
  * each line shows a live PO / receipt / invoice check before you save. The server repeats the real
  * three-way match when you press Match or Post.
  *
+ * The truckloads received on the picked order are listed so the litres can be compared with the supplier's invoice.
+ * Price difference (invoice in the order's currency): on posting, the share for fuel received into our tanks is added
+ * to the stock cost of those loads (spread over all tank loads of that order line). The share sent straight to
+ * customers, and any exchange difference, goes to purchase price variance.
+ *
  * Who can post comes from the server (user.purchase_posting, from /auth/login/ and /auth/me/).
  * The server enforces it; this page only explains it.
  */
 import { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import { useAccess } from '../../utils/access';
 import api, { errorMessage, fieldErrors } from '../../services/api';
@@ -371,6 +376,7 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
   const [po, setPo] = useState(null);                        // selected purchase order (with lines)
   const [invoicedBefore, setInvoicedBefore] = useState({});  // po_line id -> litres on other posted invoices
   const [loadingPO, setLoadingPO] = useState(false);
+  const [loads, setLoads] = useState([]);                    // truckloads received on the selected order
   const [dueAuto, setDueAuto] = useState(!row.due_date);
   const [form, setForm] = useState({
     supplier: row.supplier ? String(row.supplier) : '',
@@ -392,6 +398,24 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const patchLine = (i, patch) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   const poLines = po?.lines || [];
+
+  const poId = po?.id;
+  const poCompany = po?.company;
+  const poCcy = po?.currency;
+  useEffect(() => {
+    setLoads([]);
+    if (!poId) return undefined;
+    let current = true;
+    api.goodsReceipts.landedReport({ company: poCompany, purchase_order: poId, ...(poCcy ? { currency: poCcy } : {}) })
+      .then((r) => { if (current) setLoads(r.rows.filter((x) => x.status === 'POSTED')); })
+      .catch(() => {});
+    return () => { current = false; };
+  }, [poId, poCompany, poCcy]);
+
+  const priceDiffers = lines.some((l) => {
+    const pl = poLines.find((x) => String(x.id) === String(l.po_line));
+    return pl && l.unit_price !== '' && Number(l.unit_price) !== Number(pl.unit_price);
+  });
 
   useEffect(() => {
     Promise.all([
@@ -567,6 +591,39 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
           </div>
         )}
 
+        {loads.length > 0 && (
+          <>
+            <h6 className="modal-section-title"><i className="bi bi-truck" aria-hidden="true"></i>Loads received on this order</h6>
+            <div className="table-wrap">
+              <div className="table-responsive">
+                <table className="table table-sm mb-0">
+                  <thead>
+                    <tr><th>Load</th><th>Date</th><th>Truck</th><th>Delivery note</th><th>Went to</th><th className="text-right">Litres</th></tr>
+                  </thead>
+                  <tbody>
+                    {loads.map((r) => (
+                      <tr key={r.id}>
+                        <td><Link className="cell-mono" to={`/procurement/receipts/${r.id}`} target="_blank">{r.reference}</Link></td>
+                        <td>{r.date}</td>
+                        <td>{r.truck || '—'}</td>
+                        <td>{r.delivery_note || '—'}</td>
+                        <td>{r.direct ? `Customer ${r.shipment_reference || ''}` : `Tank ${r.tank_code || ''}`}</td>
+                        <td className="cell-num">{fmtQty(r.litres)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colSpan={5}><strong>Total received</strong></td>
+                      <td className="cell-num"><strong>{fmtQty(loads.reduce((a, r) => a + Number(r.litres), 0))}</strong></td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </>
+        )}
+
         <h6 className="modal-section-title"><i className="bi bi-card-text" aria-hidden="true"></i>Invoice Details</h6>
         <div className="form-grid">
           <Field label="Supplier" required err={fieldErr.supplier}>
@@ -662,6 +719,13 @@ function InvoiceModal({ row, companyParams, onClose, onSaved }) {
           The check column is a preview. After saving, press <strong>Match</strong> for the server's three-way match
           (purchase order, invoice and goods receipts), then <strong>Post</strong>.
         </p>
+        {priceDiffers && (
+          <div className="alert alert-warning mt-3 mb-0" role="status">
+            A price differs from the purchase order. If the invoice is in the order&apos;s currency, posting adds the difference for fuel
+            received into your tanks to the stock cost of those loads (spread over all tank loads of that order line; fuel already
+            sold goes to cost of sales). The part sent straight to customers, and any exchange difference, goes to purchase price variance.
+          </div>
+        )}
 
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
       </form>
