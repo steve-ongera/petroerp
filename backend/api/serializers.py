@@ -8,6 +8,7 @@ Nested documents (PO, invoices, orders, shipments) are written atomically with t
 from django.db import transaction
 from rest_framework import serializers
 
+from . import haulier
 from . import models as m
 from . import services as svc
 from . import tank_stock
@@ -177,8 +178,6 @@ class ChangeSourceTankIn(serializers.Serializer):
     line = serializers.IntegerField()
     sources = TankSourceIn(many=True)
     reason = serializers.CharField(required=False, allow_blank=True)
-TransporterInvoiceSerializer = make_serializer(m.TransporterInvoice, computed=('outstanding',),
-                                               read_only=('total', 'amount_paid', 'amount_credited'))
 _TransportBookingBase = make_serializer(m.TransportBooking, read_only=('total_charge', 'goods_receipt'),
                                         computed=('balance_payable',))
 
@@ -200,7 +199,9 @@ class TransportBookingSerializer(_TransportBookingBase):
         return attrs
 
 
-_ExpenseBase = make_serializer(m.Expense, read_only=('goods_receipt',), computed=('total', 'outstanding'))
+_ExpenseBase = make_serializer(m.Expense, read_only=('goods_receipt', 'haulier_booking'),
+                               computed=('total', 'outstanding'),
+                               extra={'from_hire': serializers.BooleanField(write_only=True, required=False)})
 
 
 class ExpenseSerializer(_ExpenseBase):
@@ -211,6 +212,7 @@ class ExpenseSerializer(_ExpenseBase):
 
         def value(name):
             return attrs[name] if name in attrs else getattr(self.instance, name, None)
+        self._check_hired(attrs, value)
         load = value('trip_load')
         if load:
             company, vehicle = value('company'), value('vehicle')
@@ -224,6 +226,45 @@ class ExpenseSerializer(_ExpenseBase):
                 raise serializers.ValidationError({'shipment': 'Link a truck cost to a load or a shipment, not both.'})
         return attrs
 
+    def _check_hired(self, attrs, value):
+        """from_hire = we paid it for the hired truck, so it comes out of the hire charge."""
+        wanted = attrs.pop('from_hire', None)
+        if wanted is None:
+            wanted = bool(getattr(self.instance, 'haulier_booking_id', None))
+        shipment, category = value('shipment'), value('category')
+        hired = bool(shipment and shipment.truck_ownership == 'HIRED')
+        if hired and category and category.cost_component == 'DRIVER':
+            raise serializers.ValidationError({'category': haulier.NO_DRIVER})
+        if not wanted:
+            if getattr(self.instance, 'haulier_booking_id', None):
+                attrs['haulier_booking'] = None
+            return
+        if not hired:
+            raise serializers.ValidationError({'shipment': 'Only a cost of a shipment on a hired truck can be taken '
+                                                           'out of a hire charge.'})
+        if (value('payment_method') or 'CREDIT') == 'CREDIT':
+            raise serializers.ValidationError({'payment_method': 'Select cash, M-Pesa or bank: this is money we paid.'})
+        if value('tax_amount'):
+            raise serializers.ValidationError({'tax_amount': 'Enter it as one amount, without separate VAT.'})
+        booking = haulier.booking_for(shipment)
+        attrs.update(haulier_booking=booking, transporter=booking.transporter, truck_ownership='HIRED')
+
+
+_TransporterInvoiceBase = make_serializer(m.TransporterInvoice, read_only=('total', 'amount_paid', 'amount_credited'),
+                                          computed=('outstanding',))
+
+
+class TransporterInvoiceSerializer(_TransporterInvoiceBase):
+    """Also lists the costs we paid for the truck, which come out of the hire charge."""
+    costs_taken_out = serializers.SerializerMethodField()
+
+    def get_costs_taken_out(self, obj):
+        if not obj.booking_id:
+            return []
+        qs = m.Expense.objects.filter(haulier_booking_id=obj.booking_id, status='PAID').select_related('category')
+        return [{'id': e.id, 'reference': e.reference, 'date': e.expense_date, 'category': e.category.name,
+                 'description': e.description, 'currency': e.currency_id, 'amount': e.amount,
+                 'deducted_amount': e.deducted_amount} for e in qs.order_by('id')]
 
 
 
