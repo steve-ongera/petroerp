@@ -1494,6 +1494,9 @@ class Expense(FXDoc):
     functional_total = Money(editable=False)
     journal = OFK('Journal', editable=False)
     status = Choice('DRAFT AWAITING_APPROVAL APPROVED POSTED PAID REJECTED')
+    # we paid this for a HIRED truck: it is taken out of that booking's hire charge (see haulier.py)
+    haulier_booking = OFK('TransportBooking', related_name='+')
+    deducted_amount = Money(editable=False)            # taken off the haulier's invoice, in the invoice currency
 
     class Meta(FXDoc.Meta):
         constraints = FXDoc.Meta.constraints + [

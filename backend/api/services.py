@@ -1588,7 +1588,7 @@ def update_shipment_status(sh, new_status, user, *, when=None, location='', comm
         if ShipmentDelivery.objects.filter(shipment=sh, status='PENDING_APPROVAL').exists():
             err('A delivery variance is still awaiting approval.')
         if not ShipmentDelivery.objects.filter(shipment=sh, status='APPROVED', is_final=True).exists():
-            err('Record the (final) customer delivery first.')
+            _close_full_delivery(sh, user)
         sh.actual_delivery = when
         TransportBooking.objects.filter(shipment=sh, status__in=('APPROVED', 'IN_TRANSIT')).update(status='DELIVERED')
     elif new_status == 'CLOSED':
@@ -1662,6 +1662,21 @@ def update_trip_data(sh, user, **data):
     return sh
 
 
+def _close_full_delivery(sh, user):
+    """All loaded litres are confirmed but no delivery was ticked as final: mark the last one final.
+    Otherwise refuse and say where to record the delivery."""
+    approved = ShipmentDelivery.objects.filter(shipment=sh, status='APPROVED')
+    delivered = approved.aggregate(s=Sum('delivered_quantity'))['s'] or D0
+    loaded = sum((l.loaded_quantity for l in sh.lines.all()), D0)
+    if loaded <= 0 or delivered < loaded:
+        err(f'Record the (final) customer delivery first: open the Delivery tab, press Record delivery and tick '
+            f'"This is the final delivery". Recorded so far: {delivered} of {loaded} L.')
+    last = approved.order_by('-id').first()
+    last.is_final = True
+    last.save(update_fields=['is_final'])
+    audit(user, 'DELIVERY_MARKED_FINAL', last, {'delivered': delivered, 'loaded': loaded})
+
+
 @transaction.atomic
 def record_delivery(sh, user, *, delivered_quantity, delivery_date=None, is_final=False, received_by='', notes='',
                     temperature_c=None, density=None, pod_file=None):
@@ -1677,6 +1692,8 @@ def record_delivery(sh, user, *, delivered_quantity, delivery_date=None, is_fina
     remaining, qty = loaded - done, q3(delivered_quantity)
     if qty <= 0 or qty > remaining:
         err(f'Delivered quantity must be between 0 and the {remaining} L still in transit.')
+    if qty == remaining:
+        is_final = True             # nothing is left in transit, so this is the last delivery
     shortage = remaining - qty if is_final else D0
     pct = q3(shortage / loaded * 100) if loaded else D0
     needs_approval = shortage > 0 and pct > sh.company.delivery_loss_tolerance_pct
