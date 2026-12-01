@@ -264,22 +264,35 @@ const supplierPrices = crud('supplier-prices');
 const supplierQuotations = withStatus('supplier-quotations', crud('supplier-quotations'));
 const purchaseRequisitions = withStatus('purchase-requisitions', withSubmit('purchase-requisitions', crud('purchase-requisitions')));
 const purchaseOrders = {
-   ...withSubmit('purchase-orders', crud('purchase-orders')),
-   /** body: { line, tank, observed_volume, standardized_volume?, temperature_c?, density?, receipt_date?, delivery_note?, vehicle_reg? } */
-   receive: (id, body) => post(`/purchase-orders/${id}/receive/`, body),
-   cancel: (id) => post(`/purchase-orders/${id}/cancel/`),
-   /** Truck of the linked shipment, if any: { registration_number, ownership, shipment } or {} */
-   vehicleSuggestion: (id) => get(`/purchase-orders/${id}/vehicle-suggestion/`),
+  ...withSubmit('purchase-orders', crud('purchase-orders')),
+  /** body: { line, tank, observed_volume, standardized_volume?, temperature_c?, density?, receipt_date?, delivery_note?, vehicle_reg? } */
+  receive: (id, body) => post(`/purchase-orders/${id}/receive/`, body),
+  cancel: (id) => post(`/purchase-orders/${id}/cancel/`),
+  /** Truck of the linked shipment, if any: { registration_number, ownership, shipment } or {} */
+  vehicleSuggestion: (id) => get(`/purchase-orders/${id}/vehicle-suggestion/`),
 };
 
-const goodsReceipts = readOnly('goods-receipts');
+const goodsReceipts = {
+  ...readOnly('goods-receipts'),
+  /** Loads bought, one row per truck, with landed cost. params: { company, currency, date_from, date_to } -> { rows, totals, currency, warnings } */
+  landedReport: (params) => get('/goods-receipts/landed/', params),
+  /** Landed cost of one load. params: { currency } */
+  landed: (id, params) => get(`/goods-receipts/${id}/landed/`, params),
+  /**
+   * Add a landed cost, or the own-truck charge, to a load.
+   * body: { category: TRANSPORT|CUSTOMS|ROAD_USE|OFFLOADING|OTHER|OWN_TRUCK, amount, tax_amount?, currency?, expense_date,
+   *         supplier?, transporter?, payee?, payment_method?, bank_account?, receipt_no?, description? }
+   * Returns the created expense (status AWAITING_APPROVAL when an approval policy applies).
+   */
+  addCost: (id, body) => post(`/goods-receipts/${id}/costs/`, body),
+};
 /** body: { goods_receipt, quantity, return_date?, reason? } */
 const purchaseReturns = { list: readOnly('purchase-returns').list, get: readOnly('purchase-returns').get, create: (b) => post('/purchase-returns/', b) };
 const purchaseInvoices = {
   ...crud('purchase-invoices'),
   /** Run the three-way match (PO / invoice / receipts) without posting. */
   match: (id) => post(`/purchase-invoices/${id}/match/`),
-  /** override=true needs the procurement.override_match permission. */
+  /** override=true needs a role allowed to override a failed match (see /auth/me purchase_posting). */
   post: (id, override = false) => post(`/purchase-invoices/${id}/post/`, { override }),
 };
 const supplierCreditNotes = { ...crud('supplier-credit-notes'), post: (id) => post(`/supplier-credit-notes/${id}/post/`) };
@@ -350,6 +363,8 @@ const vehicles = {
   logExpense: (id, b) => post(`/vehicles/${id}/log-expense/`, b),
   metrics: (id, params) => get(`/vehicles/${id}/metrics/`, params),
   tracking: (id, params) => get(`/vehicles/${id}/tracking/`, params),
+  /** Truck account: per trip, charge - mileage - fuel - repairs - others. params: { currency, date_from, date_to } */
+  account: (id, params) => get(`/vehicles/${id}/account/`, params),
 };
 
 const trailers = crud('trailers');
@@ -370,6 +385,8 @@ const transporters = {
   ...crud('transporters'),
   performance: (id) => get(`/transporters/${id}/performance/`),
   statement: (id) => get(`/transporters/${id}/statement/`),
+  /** Per hired truck: trips, charges, invoices, payments, advances and balance. params: { currency, date_from, date_to } */
+  account: (id, params) => get(`/transporters/${id}/account/`, params),
 };
 const transporterContracts = withStatus('transporter-contracts', crud('transporter-contracts'));
 const transporterRates = crud('transporter-rates');
@@ -378,6 +395,8 @@ const transportBookings = {
   ...withSubmit('transport-bookings', crud('transport-bookings')),
   /** params: { transporter, origin, destination, date } -> contracted rate, if any. */
   suggestRate: (params) => get('/transport-bookings/suggest-rate/', params),
+  /** Inbound haul: attach the received load (goods receipt) to this booking. */
+  linkLoad: (id, goodsReceipt) => post(`/transport-bookings/${id}/link-load/`, { goods_receipt: goodsReceipt }),
 };
 const transporterInvoices = { ...crud('transporter-invoices'), post: (id) => post(`/transporter-invoices/${id}/post/`) };
 
@@ -414,6 +433,8 @@ const shipments = {
   exportFinancials: (id, fmt = 'xlsx') => download(`/shipments/${id}/financials/`, { export: fmt }),
   /** Creates DRAFT expenses from the linked purchase order's estimated costs (once each). */
   importPoCosts: (id) => post(`/shipments/${id}/import-po-costs/`),
+  /** Own-truck transport charge on a shipment. body: { amount, currency?, expense_date, description? } */
+  ownTruckCharge: (id, b) => post(`/shipments/${id}/own-truck-charge/`, b),
   financialSummary: (params) => get('/shipments/financial-summary/', params),
   exportFinancialSummary: (params, fmt = 'xlsx') => download('/shipments/financial-summary/', { ...params, export: fmt }),
 };
@@ -449,8 +470,6 @@ const tripAdvances = {
   approveReconciliation: (id) => post(`/trip-advances/${id}/approve-reconciliation/`),
   rejectReconciliation: (id, comment = '') => post(`/trip-advances/${id}/reject-reconciliation/`, { comment }),
 };
-
-
 
 // ------------------------------------------------------------------ expenses & payments
 const expenseCategories = crud('expense-categories');
@@ -509,26 +528,25 @@ const fixedAssets = {
 };
 
 const employees = {
-   ...crud('employees'),
-   profile: (id) => get(`/employees/${id}/profile/`),
-   availableUsers: (id) => get(`/employees/${id}/available-users/`),
-   linkUser: (id, user) => post(`/employees/${id}/link-user/`, { user }),
- };
-
+  ...crud('employees'),
+  profile: (id) => get(`/employees/${id}/profile/`),
+  availableUsers: (id) => get(`/employees/${id}/available-users/`),
+  linkUser: (id, user) => post(`/employees/${id}/link-user/`, { user }),
+};
 
 const leaveRequests = withStatus('leave-requests', crud('leave-requests'));
 const payrollConfigs = crud('payroll-configs');
- const payrollRuns = {
-   ...crud('payroll-runs'),
-   /** Live calculation for every eligible employee. Nothing is saved. overtime: { [employeeId]: amount } */
+const payrollRuns = {
+  ...crud('payroll-runs'),
+  /** Live calculation for every eligible employee. Nothing is saved. overtime: { [employeeId]: amount } */
   preview: (id, overtime = {}) => post(`/payroll-runs/${id}/preview/`, { overtime }),
-   /** Download the preview as an Excel file. */
-   exportPreview: async (id, overtime = {}, fmt = 'xlsx') =>
-     saveBlob(await request('POST', `/payroll-runs/${id}/preview/`, { body: { overtime }, params: { export: fmt }, blob: true })),
-   process: (id, overtime = {}) => post(`/payroll-runs/${id}/process/`, { overtime }),
-   payslips: (id) => get(`/payroll-runs/${id}/payslips/`),
-   exportPayslips: (id, fmt = 'xlsx') => download(`/payroll-runs/${id}/payslips/`, { export: fmt }),
- };
+  /** Download the preview as an Excel file. */
+  exportPreview: async (id, overtime = {}, fmt = 'xlsx') =>
+    saveBlob(await request('POST', `/payroll-runs/${id}/preview/`, { body: { overtime }, params: { export: fmt }, blob: true })),
+  process: (id, overtime = {}) => post(`/payroll-runs/${id}/process/`, { overtime }),
+  payslips: (id) => get(`/payroll-runs/${id}/payslips/`),
+  exportPayslips: (id, fmt = 'xlsx') => download(`/payroll-runs/${id}/payslips/`, { export: fmt }),
+};
 
 // ------------------------------------------------------------------ group accounting
 const intercompany = {

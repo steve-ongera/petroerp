@@ -7,6 +7,9 @@
  *
  * "New supplier" here, detail & sub-features on SupplierDetail.jsx.
  * Exports SupplierModal and supplierStatusPill for SupplierDetail.
+ *
+ * The company is NOT a form field: the server fills it from the signed-in user's
+ * assigned company (or the company chosen in the top switcher via ?company=).
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -61,7 +64,7 @@ export default function Suppliers() {
     <div>
       <div className="page-header">
         <div className="page-header__lead">
-          
+
           <div className="page-header__text">
             <h1 className="page-title">Suppliers</h1>
             <p className="page-subtitle">{activeCompanyObj ? activeCompanyObj.name : 'All entities'}</p>
@@ -207,7 +210,6 @@ export default function Suppliers() {
 }
 
 export function SupplierModal({ row = {}, onClose, onSaved }) {
-  const { companyParams } = useApp();
   const isNew = !row.id;
   const [currencies, setCurrencies] = useState([]);
   const [form, setForm] = useState({
@@ -231,7 +233,14 @@ export function SupplierModal({ row = {}, onClose, onSaved }) {
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setError(''); setFieldErr({});
     try {
-      const body = { ...form, company: companyParams().company };
+      // No company here: the server takes it from the signed-in user.
+      const body = {
+        ...form,
+        credit_limit: form.credit_limit === '' ? 0 : form.credit_limit,
+        payment_terms_days: form.payment_terms_days === '' ? 30 : form.payment_terms_days,
+      };
+      if (!body.currency) delete body.currency;      // server uses the company's currency
+      if (isNew && !body.code) delete body.code;     // server generates the code
       isNew ? await api.suppliers.create(body) : await api.suppliers.update(row.id, body);
       onSaved();
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
@@ -266,42 +275,55 @@ export function SupplierModal({ row = {}, onClose, onSaved }) {
           <Field label="Name" required err={fieldErr.name}>
             <input className="form-control" value={form.name} onChange={set('name')} required />
           </Field>
-          <Field label="Country"><input className="form-control" value={form.country} onChange={set('country')} /></Field>
-          <Field label="Tax PIN"><input className="form-control font-mono" value={form.tax_pin} onChange={set('tax_pin')} /></Field>
-          <Field label="Registration">
+          <Field label="Country" err={fieldErr.country}>
+            <input className="form-control" value={form.country} onChange={set('country')} />
+          </Field>
+          <Field label="Tax PIN" err={fieldErr.tax_pin}>
+            <input className="form-control font-mono" value={form.tax_pin} onChange={set('tax_pin')} />
+          </Field>
+          <Field label="Registration" err={fieldErr.registration_number}>
             <input className="form-control font-mono" value={form.registration_number} onChange={set('registration_number')} />
           </Field>
-          <Field label="Status">
+          <Field label="Status" err={fieldErr.status}>
             <select className="form-select" value={form.status} onChange={set('status')}>
               {STATUS.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
           </Field>
-          <Field label="Contact person">
+          <Field label="Contact person" err={fieldErr.contact_person}>
             <input className="form-control" value={form.contact_person} onChange={set('contact_person')} />
           </Field>
-          <Field label="Phone"><input className="form-control" value={form.phone} onChange={set('phone')} /></Field>
-          <Field label="Email"><input type="email" className="form-control" value={form.email} onChange={set('email')} /></Field>
-          <Field label="Address" span>
+          <Field label="Phone" err={fieldErr.phone}>
+            <input className="form-control" value={form.phone} onChange={set('phone')} />
+          </Field>
+          <Field label="Email" err={fieldErr.email}>
+            <input type="email" className="form-control" value={form.email} onChange={set('email')} />
+          </Field>
+          <Field label="Address" span err={fieldErr.address}>
             <textarea className="form-control" rows={2} value={form.address} onChange={set('address')} />
           </Field>
         </div>
 
         <h6 className="modal-section-title"><i className="bi bi-bank" aria-hidden="true"></i>Banking & Terms</h6>
         <div className="form-grid">
-          <Field label="Bank"><input className="form-control" value={form.bank_name} onChange={set('bank_name')} /></Field>
-          <Field label="Bank account">
+          <Field label="Bank" err={fieldErr.bank_name}>
+            <input className="form-control" value={form.bank_name} onChange={set('bank_name')} />
+          </Field>
+          <Field label="Bank account" err={fieldErr.bank_account}>
             <input className="form-control font-mono" value={form.bank_account} onChange={set('bank_account')} />
           </Field>
-          <Field label="SWIFT"><input className="form-control font-mono" value={form.bank_swift} onChange={set('bank_swift')} /></Field>
-          <Field label="Payment terms (days)">
+          <Field label="SWIFT" err={fieldErr.bank_swift}>
+            <input className="form-control font-mono" value={form.bank_swift} onChange={set('bank_swift')} />
+          </Field>
+          <Field label="Payment terms (days)" err={fieldErr.payment_terms_days}>
             <input type="number" min={0} className="form-control num" value={form.payment_terms_days} onChange={set('payment_terms_days')} />
           </Field>
-          <Field label="Credit limit">
-            <input type="number" step="0.01" className="form-control num" value={form.credit_limit} onChange={set('credit_limit')} />
+          <Field label="Credit limit" err={fieldErr.credit_limit}>
+            <input type="number" step="0.01" min={0} className="form-control num" value={form.credit_limit} onChange={set('credit_limit')}
+                   placeholder="0.00" />
           </Field>
-          <Field label="Currency">
+          <Field label="Currency" err={fieldErr.currency}>
             <select className="form-select" value={form.currency} onChange={set('currency')}>
-              <option value="">—</option>
+              <option value="">Company default</option>
               {currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
             </select>
           </Field>

@@ -15,6 +15,9 @@
  *   CHARGE    our own truck's transport charge on a shipment (no money paid)
  *   GENERAL   any other business expense
  *
+ * A SHIPMENT cost we paid for a HIRED truck can be taken out of its hire charge (from_hire). It is then paid by us,
+ * is not added to the shipment cost again, and reduces what we owe the haulier.
+ *
  * Can be opened prefilled:  ?shipment=<id>   ?trip_load=<goods receipt id>   ?vehicle=<id>
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -51,6 +54,7 @@ const statusPill = (s) => ({
 }[s] || 'status-pill--neutral');
 
 const kindOf = (e) => {
+  if (e.haulier_booking) return ['Out of hire charge', e.shipment_label || e.haulier_booking_label];
   if (e.internal_charge) return ['Own-truck charge', e.shipment_label || e.goods_receipt_label];
   if (e.goods_receipt) return ['Load cost', e.goods_receipt_label];
   if (e.trip_load) return ['Truck trip', e.trip_load_label];
@@ -300,6 +304,7 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
     payment_method: 'CREDIT', bank_account: '', supplier: '', transporter: '', payee: '', receipt_no: '',
     shipment: preset.shipment || '', vehicle: preset.vehicle || '', trip_load: preset.trip_load || '', load: '',
   });
+  const [fromHire, setFromHire] = useState(false);
   const [loadCost, setLoadCost] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -339,10 +344,13 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
   const shipment = lists.shipments.find((s) => String(s.id) === String(form.shipment));
   const usableCategories = categories.filter((c) => c.is_active !== false && c.code !== 'OWN_TRUCK_CHARGE'
     && (['TRIP', 'VEHICLE'].includes(kind) ? RUNNING.includes(c.cost_component) : true)
-    && (kind === 'SHIPMENT' ? c.cost_component !== 'NONE' : true));
+    && (kind === 'SHIPMENT' && !fromHire ? c.cost_component !== 'NONE' : true)
+    && (kind === 'SHIPMENT' && shipment?.truck_ownership === 'HIRED' ? c.cost_component !== 'DRIVER' : true));
   const banks = lists.banks.filter((b) => b.currency === form.currency);
   const shipmentChoices = kind === 'CHARGE' ? lists.shipments.filter((s) => s.truck_ownership === 'OWNED' && s.vehicle) : lists.shipments;
   const isCharge = kind === 'CHARGE';
+  const hiredShipment = kind === 'SHIPMENT' && shipment?.truck_ownership === 'HIRED';
+  const deducting = hiredShipment && fromHire;
 
   const submit = async (e) => {
     e.preventDefault(); setError(''); setFieldErr({});
@@ -373,6 +381,12 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
         if (shipment?.truck_ownership === 'OWNED' && shipment.vehicle) {
           body.vehicle = shipment.vehicle;
           body.truck_ownership = 'OWNED';
+        }
+        if (deducting) {                          // the server fills in the haulier from the transport booking
+          body.from_hire = true;
+          body.tax_amount = 0;
+          delete body.supplier;
+          delete body.transporter;
         }
       }
       if (kind === 'TRIP') {
@@ -426,7 +440,7 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
             </Field>
           )}
           <Field label="What is this expense for?" required span>
-            <select className="form-select" value={kind} onChange={(e) => { setKind(e.target.value); setForm((f) => ({ ...f, category: '' })); }}>
+            <select className="form-select" value={kind} onChange={(e) => { setKind(e.target.value); setFromHire(false); setForm((f) => ({ ...f, category: '' })); }}>
               {KINDS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
             </select>
           </Field>
@@ -443,10 +457,31 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
           )}
           {(kind === 'SHIPMENT' || isCharge) && (
             <Field label="Shipment" required span err={fieldErr.shipment}>
-              <select className="form-select" value={form.shipment} onChange={set('shipment')} required>
+              <select className="form-select" value={form.shipment} required
+                onChange={(e) => { setFromHire(false); setForm((f) => ({ ...f, shipment: e.target.value, category: '' })); }}>
                 <option value="">—</option>
                 {shipmentChoices.map((s) => <option key={s.id} value={s.id}>{s.reference} · {s.status.replace(/_/g, ' ')} · {s.customer_label || ''}</option>)}
               </select>
+            </Field>
+          )}
+          {hiredShipment && (
+            <Field label="Hired truck" span err={fieldErr.from_hire}>
+              <label style={{ display: 'flex', gap: '.5rem', alignItems: 'flex-start' }}>
+                <input type="checkbox" checked={fromHire}
+                  onChange={(e) => {
+                    const on = e.target.checked;
+                    setFromHire(on);
+                    setForm((f) => ({
+                      ...f, category: '', tax_amount: on ? '' : f.tax_amount,
+                      payment_method: on && f.payment_method === 'CREDIT' ? 'BANK' : f.payment_method,
+                    }));
+                  }} />
+                <span>
+                  <strong>Take it out of the hire charge.</strong> We paid this for the haulier (fuel, mileage, county or
+                  border fee ...). It is not added to the shipment cost again; we pay the haulier that much less.
+                  Leave it unticked if it is our own cost on top of the hire.
+                </span>
+              </label>
             </Field>
           )}
           {kind === 'TRIP' && (
@@ -489,12 +524,14 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
               </Field>
               {!isCharge && (
                 <>
-                  <Field label="VAT amount" err={fieldErr.tax_amount}>
-                    <input type="number" step="0.01" min="0" className="form-control num" value={form.tax_amount} onChange={set('tax_amount')} />
-                  </Field>
-                  <Field label="How it is paid" required>
+                  {!deducting && (
+                    <Field label="VAT amount" err={fieldErr.tax_amount}>
+                      <input type="number" step="0.01" min="0" className="form-control num" value={form.tax_amount} onChange={set('tax_amount')} />
+                    </Field>
+                  )}
+                  <Field label="How it is paid" required err={fieldErr.payment_method}>
                     <select className="form-select" value={form.payment_method} onChange={set('payment_method')}>
-                      <option value="CREDIT">On credit (pay later)</option>
+                      {!deducting && <option value="CREDIT">On credit (pay later)</option>}
                       <option value="BANK">Paid from bank</option>
                       <option value="CASH">Paid in cash</option>
                       <option value="MPESA">Paid by M-Pesa</option>
@@ -508,18 +545,22 @@ function ExpenseModal({ preset, categories, onClose, onDone }) {
                       </select>
                     </Field>
                   )}
+                  {!deducting && (
                   <Field label="Supplier">
                     <select className="form-select" value={form.supplier} onChange={set('supplier')}>
                       <option value="">—</option>
                       {lists.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                     </select>
                   </Field>
+                  )}
+                  {!deducting && (
                   <Field label="Transporter">
                     <select className="form-select" value={form.transporter} onChange={set('transporter')}>
                       <option value="">—</option>
                       {lists.transporters.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                     </select>
                   </Field>
+                  )}
                   <Field label="Payee"><input className="form-control" value={form.payee} onChange={set('payee')} /></Field>
                   <Field label="Receipt / invoice no."><input className="form-control" value={form.receipt_no} onChange={set('receipt_no')} /></Field>
                 </>
