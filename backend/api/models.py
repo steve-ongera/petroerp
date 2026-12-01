@@ -584,7 +584,7 @@ class StockLayer(models.Model):
 
 class StockMovement(models.Model):
     objects = ImmutableQuerySet.as_manager()
-    TYPES = 'OPENING RECEIPT TRANSFER_IN RETURN_IN ADJ_IN ISSUE TRANSFER_OUT RETURN_OUT ADJ_OUT'
+    TYPES = 'OPENING RECEIPT TRANSFER_IN RETURN_IN ADJ_IN ISSUE TRANSFER_OUT RETURN_OUT ADJ_OUT COST_ADJ'
     company = FK('Company')
     reference = Char(40, db_index=True)
     movement_type = Choice(TYPES)
@@ -735,8 +735,13 @@ class GoodsReceipt(Doc):
     DOC_TYPE = 'GRN'
     purchase_order = FK('PurchaseOrder')
     line = FK('PurchaseOrderLine')
-    depot = FK('Depot')
-    tank = FK('StorageTank')
+    depot = OFK('Depot')                                   # empty for direct supply (supplier -> customer)
+    tank = OFK('StorageTank')                              # empty for direct supply
+    shipment = OFK('Shipment')                             # direct supply: the shipment that took this load
+    vehicle = OFK('Vehicle')                               # our own truck, matched from the number plate
+    hired_truck = OFK('TransporterVehicle')                # or a hired truck
+    layer = OFK('StockLayer', on_delete=models.SET_NULL, editable=False)
+    price_adjustment = Money(editable=False)               # supplier invoice price difference added to this load
     receipt_date = Date()
     delivery_note = Char(60)
     vehicle_reg = Char(30)
@@ -1079,6 +1084,8 @@ class TransportBooking(FXDoc):
     DOC_TYPE = 'TB'
     FX_DATE = 'booking_date'
     shipment = OFK('Shipment')
+    purchase_order = OFK('PurchaseOrder')                  # inbound haul: supplier -> our tank
+    goods_receipt = OFK('GoodsReceipt')                    # inbound haul: the load, once received
     transporter = FK('Transporter')
     truck = FK('TransporterVehicle')
     trailer = OFK('TransporterVehicle')
@@ -1136,6 +1143,7 @@ class Shipment(FXDoc):
     supplier = OFK('Supplier')
     purchase_order = OFK('PurchaseOrder')
     sales_order = OFK('SalesOrder')
+    supply_source = Choice('TANK DIRECT')                  # TANK = from our tank; DIRECT = supplier -> customer
     # ---- general information
     shipment_type = Choice('CUSTOMER_DELIVERY DEPOT_TRANSFER EXPORT')
     priority = Choice('NORMAL HIGH URGENT')
@@ -1341,6 +1349,7 @@ class TripAdvance(Doc):
     """
     DOC_TYPE = 'TAD'
     shipment = FK('Shipment')
+    currency = OFK('Currency')                             # blank = the entity currency
     recipient = OFK('Driver')                              # person receiving the advance (if a driver)
     recipient_name = Char(150)
     recipient_phone = Char(40)
@@ -1465,6 +1474,9 @@ class Expense(FXDoc):
     category = FK('ExpenseCategory')
     description = Char(255)
     shipment = OFK('Shipment')
+    goods_receipt = OFK('GoodsReceipt')                    # landed cost of this load (added to stock cost)
+    trip_load = OFK('GoodsReceipt')                        # own-truck running cost of this load's trip
+    internal_charge = models.BooleanField(default=False, editable=False)   # own-truck transport charge (no cash)
     vehicle = OFK('Vehicle')
     supplier = OFK('Supplier')
     transporter = OFK('Transporter')
