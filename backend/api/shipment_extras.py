@@ -23,6 +23,7 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from . import haulier
 from . import landed
 from . import services as svc
 from .models import (D0, AccountMapping, Expense, GoodsReceipt, JournalLine, SalesInvoiceLine, Shipment, ShipmentCostAllocation,
@@ -145,9 +146,17 @@ def pay_trip_advance(adv, user, *, payment_method, bank_account=None, payment_re
     _check_paying_account(adv.company, bank_account, currency)
     svc.get_rate(currency, adv.company.functional_currency_id, svc.today())      # fail now, not at reconciliation
     adv.currency_id = currency
+    hired = adv.shipment.truck_ownership == 'HIRED'     # we pay for the haulier; it comes out of the hire charge
+    if hired:
+        haulier.booking_for(adv.shipment)
+        if payment_method not in ('CASH', 'MPESA', 'BANK'):
+            err('Select how the money is paid: cash, M-Pesa or bank.')
     for line in adv.lines.select_related('category'):
         if line.approved_amount > 0:
-            _check_category(adv.company, line.category)
+            if not hired:
+                _check_category(adv.company, line.category)
+            elif line.category.cost_component == 'DRIVER':
+                err(haulier.NO_DRIVER)
     adv.payment_method = payment_method
     adv.bank_account = bank_account
     adv.payment_reference = payment_reference
@@ -211,12 +220,17 @@ def approve_reconciliation(adv, user):
     _check_paying_account(adv.company, adv.bank_account, _advance_currency(adv))
     lines = list(adv.lines.select_related('category'))
     _check_balances(adv, lines, adv.returned_amount)
+    hired = adv.shipment.truck_ownership == 'HIRED'
     for line in lines:
         if line.actual_amount > 0:
-            _check_category(adv.company, line.category)
+            if not hired:
+                _check_category(adv.company, line.category)
+            elif line.category.cost_component == 'DRIVER':
+                err(haulier.NO_DRIVER)
     paid_on = timezone.localtime(adv.paid_at).date() if adv.paid_at else svc.today()   # the day the money left
     sh = adv.shipment
     owned = sh.truck_ownership == 'OWNED'
+    booking = haulier.booking_for(sh) if hired and any(l.actual_amount > 0 for l in lines) else None
     for line in lines:
         if line.actual_amount <= 0 or line.expense_id:
             continue
@@ -225,6 +239,7 @@ def approve_reconciliation(adv, user):
             currency_id=_advance_currency(adv),
             description=f'{adv.reference} - {line.description or line.category.name}'[:255],
             shipment=sh, vehicle=sh.vehicle if owned else None, payee=(adv.recipient_name or '')[:150],
+            haulier_booking=booking,
             truck_ownership='OWNED' if owned else 'HIRED', amount=line.actual_amount,
             payment_method=adv.payment_method, bank_account=adv.bank_account, receipt_no=line.receipt_no,
             status='DRAFT', created_by=user)
@@ -275,7 +290,7 @@ def _approve_and_post(exp, user, reason):
 
 def _post_when_approved(exp, user):
     """Runs when an expense is approved (on submit, or on the Approvals page)."""
-    if exp.shipment_id or exp.goods_receipt_id or exp.trip_load_id or exp.internal_charge:
+    if exp.shipment_id or exp.goods_receipt_id or exp.trip_load_id or exp.internal_charge or exp.haulier_booking_id:
         _post_now(exp, user)
 
 
@@ -322,7 +337,7 @@ def _invoice_lines(sh):
 def _guard_post_expense(original):
     @transaction.atomic
     def post_expense(exp, user, source_doc=None):
-        if exp.shipment_id and exp.category.cost_component == 'NONE':
+        if exp.shipment_id and not exp.haulier_booking_id and exp.category.cost_component == 'NONE':
             err(f'Category "{exp.category.name}" has cost component NONE: this shipment cost would be missing from '
                 'the cost sheet. Set the cost component, then post.')
         line = TripAdvanceLine.objects.filter(expense=exp).select_related('advance').first()
@@ -352,7 +367,8 @@ def _before_finalise(sh):
             .select_related('advance', 'expense'):
         if l.expense is None or l.expense.status == 'REJECTED':
             err(f'{l.advance.reference}: actual spend of {l.actual_amount} has no valid expense.')
-    for e in Expense.objects.filter(shipment=sh, status__in=POSTED_EXPENSE).select_related('category', 'company'):
+    for e in Expense.objects.filter(shipment=sh, status__in=POSTED_EXPENSE, haulier_booking__isnull=True) \
+            .select_related('category', 'company'):
         allocations = list(ShipmentCostAllocation.objects.filter(expense=e))
         if not allocations:
             err(f'{e.reference} is posted but not allocated to any shipment cost (category "{e.category.name}").')
@@ -368,6 +384,7 @@ def _before_finalise(sh):
 def _guard_cost_sheet(original):
     @transaction.atomic
     def compute_cost_sheet(sh, user, *, finalize=False, reopen=False, notes=''):
+        haulier.drop_replaced_po_estimates(sh, user)        # rolled back if the sheet cannot be changed
         waiting = auto_post_shipment_expenses(sh, user)
         if finalize:
             if waiting:
@@ -398,6 +415,12 @@ def _correct_money_statement(original):
         d = original(sh)
         rate = d['exchange_rate']
         expenses = {f'EXPENSE {e.reference}': e for e in Expense.objects.filter(shipment=sh)}
+        taken_out = {k for k, e in expenses.items() if e.haulier_booking_id}      # inside the hire charge already
+        d['rows'] = d['rows'][:2] + [r for r in d['rows'][2:] if r['source'] not in taken_out
+                                     and not (sh.truck_ownership == 'HIRED' and r['section'] == 'Trip expenses')]
+        if taken_out:
+            d['warnings'].append(f'{len(taken_out)} cost(s) paid for the hired truck are taken out of the hire charge, '
+                                 'so they are not added again here.')
         for row in d['rows']:
             e = expenses.get(row['source'])
             if e:
@@ -484,7 +507,7 @@ def figures_check(sh):
         add(f'{adv.reference}: expenses = actual spend', _sum(l.actual_amount for l in items),
             _sum(l.expense.amount for l in items if l.expense and l.expense.status != 'REJECTED'))
 
-    for e in Expense.objects.filter(shipment=sh, status__in=POSTED_EXPENSE):
+    for e in Expense.objects.filter(shipment=sh, status__in=POSTED_EXPENSE, haulier_booking__isnull=True):
         add(f'{e.reference}: allocated to shipment costs', _net(e),
             _sum(a.amount for a in ShipmentCostAllocation.objects.filter(expense=e)))
         add(f'{e.reference}: ledger expense entry', _net(e),
