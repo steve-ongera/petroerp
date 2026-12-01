@@ -136,18 +136,34 @@ _ShipmentBase = make_nested(m.Shipment, m.ShipmentLine, 'shipment',
                             computed=('total_sales_value',))
 
 
+def _apply_supply_source(sh):
+    """A direct shipment never touches our tanks, and its supplier is the purchase order's supplier."""
+    if sh.supply_source != 'DIRECT':
+        return
+    sh.lines.update(tank=None)
+    sh.loading_tank = None
+    if sh.purchase_order_id:
+        sh.supplier = sh.purchase_order.supplier
+    sh.save()
+
+
 class ShipmentSerializer(_ShipmentBase):
-    """A shipment is only saved when its source tanks have enough free stock."""
+    """
+    From our tank: saved only when the source tanks have enough free stock.
+    Direct supply: saved only when the purchase order still has enough litres to supply.
+    """
 
     @transaction.atomic
     def create(self, vd):
         sh = super().create(vd)
+        _apply_supply_source(sh)
         tank_stock.check_shipment_stock(sh)
         return sh
 
     @transaction.atomic
     def update(self, instance, vd):
         sh = super().update(instance, vd)
+        _apply_supply_source(sh)
         tank_stock.check_shipment_stock(sh)
         return sh
 
@@ -163,8 +179,50 @@ class ChangeSourceTankIn(serializers.Serializer):
     reason = serializers.CharField(required=False, allow_blank=True)
 TransporterInvoiceSerializer = make_serializer(m.TransporterInvoice, computed=('outstanding',),
                                                read_only=('tax_total', 'total', 'amount_paid', 'amount_credited'))
-TransportBookingSerializer = make_serializer(m.TransportBooking, read_only=('total_charge',), computed=('balance_payable',))
-ExpenseSerializer = make_serializer(m.Expense, computed=('total', 'outstanding'))
+_TransportBookingBase = make_serializer(m.TransportBooking, read_only=('total_charge', 'goods_receipt'),
+                                        computed=('balance_payable',))
+
+
+class TransportBookingSerializer(_TransportBookingBase):
+    """A booking is either for a shipment (outbound / direct) or for an inbound haul into our tank."""
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        def value(name):
+            return attrs[name] if name in attrs else getattr(self.instance, name, None)
+        shipment, po, company = value('shipment'), value('purchase_order'), value('company')
+        if shipment and po:
+            raise serializers.ValidationError({'purchase_order': 'Choose a shipment, or a purchase order for an '
+                                                                 'inbound haul into our tank - not both.'})
+        if po and company and po.company_id != company.id:
+            raise serializers.ValidationError({'purchase_order': 'This order belongs to another legal entity.'})
+        return attrs
+
+
+_ExpenseBase = make_serializer(m.Expense, read_only=('goods_receipt',), computed=('total', 'outstanding'))
+
+
+class ExpenseSerializer(_ExpenseBase):
+    """Costs that go INTO a load's cost are added through /goods-receipts/:id/costs/, never through this form."""
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        def value(name):
+            return attrs[name] if name in attrs else getattr(self.instance, name, None)
+        load = value('trip_load')
+        if load:
+            company, vehicle = value('company'), value('vehicle')
+            if company and load.company_id != company.id:
+                raise serializers.ValidationError({'trip_load': 'This load belongs to another legal entity.'})
+            if not load.vehicle_id or load.shipment_id:
+                raise serializers.ValidationError({'trip_load': 'Choose a load that our own truck brought into a tank.'})
+            if not vehicle or vehicle.id != load.vehicle_id:
+                raise serializers.ValidationError({'vehicle': 'Choose the truck that carried this load.'})
+            if value('shipment'):
+                raise serializers.ValidationError({'shipment': 'Link a truck cost to a load or a shipment, not both.'})
+        return attrs
 
 
 
@@ -321,6 +379,8 @@ class TripAdvanceSerializer(BaseSerializer):
     def create(self, vd):
         lines = vd.pop('lines', [])
         vd['company'] = vd['shipment'].company
+        if not vd.get('currency'):
+            vd['currency'] = vd['company'].functional_currency
         adv = m.TripAdvance.objects.create(**vd)
         self._write_lines(adv, lines)
         return adv
@@ -381,6 +441,35 @@ class ReceiveGoodsIn(serializers.Serializer):
     receipt_date = serializers.DateField(required=False)
     delivery_note = serializers.CharField(required=False, allow_blank=True)
     vehicle_reg = serializers.CharField(required=False, allow_blank=True)
+
+
+class LoadCostIn(serializers.Serializer):
+    category = serializers.ChoiceField(choices=['TRANSPORT', 'CUSTOMS', 'ROAD_USE', 'OFFLOADING', 'OTHER', 'OWN_TRUCK'])
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    tax_amount = serializers.DecimalField(max_digits=18, decimal_places=2, required=False, default=0)
+    currency = serializers.PrimaryKeyRelatedField(queryset=m.Currency.objects.all(), required=False, allow_null=True)
+    expense_date = serializers.DateField()
+    supplier = serializers.PrimaryKeyRelatedField(queryset=m.Supplier.objects.all(), required=False, allow_null=True)
+    transporter = serializers.PrimaryKeyRelatedField(queryset=m.Transporter.objects.all(), required=False,
+                                                     allow_null=True)
+    payee = serializers.CharField(required=False, allow_blank=True)
+    payment_method = serializers.ChoiceField(choices=['CREDIT', 'CASH', 'BANK', 'MPESA'], required=False,
+                                             default='CREDIT')
+    bank_account = serializers.PrimaryKeyRelatedField(queryset=m.BankAccount.objects.all(), required=False,
+                                                      allow_null=True)
+    receipt_no = serializers.CharField(required=False, allow_blank=True)
+    description = serializers.CharField(required=False, allow_blank=True)
+
+
+class OwnTruckChargeIn(serializers.Serializer):
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    currency = serializers.PrimaryKeyRelatedField(queryset=m.Currency.objects.all(), required=False, allow_null=True)
+    expense_date = serializers.DateField()
+    description = serializers.CharField(required=False, allow_blank=True)
+
+
+class LinkLoadIn(serializers.Serializer):
+    goods_receipt = serializers.PrimaryKeyRelatedField(queryset=m.GoodsReceipt.objects.all())
 
 
 class PurchaseReturnIn(serializers.Serializer):

@@ -16,15 +16,16 @@ Accounting note
   actual spend + cash returned = advance paid. This module now enforces that. Approving the reconciliation (by a
   second user) approves and posts the trip expenses in the same step.
   Do not also enter the advance as a separate Payment: that would take the money out of the books twice.
-  Trip advance amounts are in the legal entity's own currency.
+  A trip advance is in one currency (blank = the entity currency) and is paid from an account in that currency.
 """
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from . import landed
 from . import services as svc
-from .models import (D0, AccountMapping, Expense, JournalLine, SalesInvoiceLine, Shipment, ShipmentCostAllocation,
+from .models import (D0, AccountMapping, Expense, GoodsReceipt, JournalLine, SalesInvoiceLine, Shipment, ShipmentCostAllocation,
                      ShipmentCostSheet, ShipmentDelivery, StockMovement, TransportBooking, TripAdvance,
                      TripAdvanceLine, q2, q3, q6)
 
@@ -49,13 +50,18 @@ def _check_category(company, category):
         err(f'No accounting code for category "{category.name}". Map {keys[0]} or {keys[1]}.')
 
 
-def _check_paying_account(company, bank_account):
+def _advance_currency(adv):
+    return adv.currency_id or adv.company.functional_currency_id
+
+
+def _check_paying_account(company, bank_account, currency):
     if bank_account is None:
         err('Select the cash, M-Pesa or bank account the advance is paid from.')
     if bank_account.company_id != company.id:
         err('The paying account belongs to another legal entity.')
-    if bank_account.currency_id != company.functional_currency_id:
-        err(f'Pay trip advances from a {company.functional_currency_id} account.')
+    if bank_account.currency_id != currency:
+        err(f'This trip advance is in {currency}: pay it from a {currency} account '
+            f'(the selected account is {bank_account.currency_id}).')
 
 
 def _check_balances(adv, lines, returned):
@@ -135,7 +141,10 @@ def pay_trip_advance(adv, user, *, payment_method, bank_account=None, payment_re
         err('The approved total is zero; there is nothing to pay.')
     if payment_method in ('MPESA', 'BANK') and not payment_reference:
         err('Enter the M-Pesa / bank payment reference.')
-    _check_paying_account(adv.company, bank_account)
+    currency = _advance_currency(adv)
+    _check_paying_account(adv.company, bank_account, currency)
+    svc.get_rate(currency, adv.company.functional_currency_id, svc.today())      # fail now, not at reconciliation
+    adv.currency_id = currency
     for line in adv.lines.select_related('category'):
         if line.approved_amount > 0:
             _check_category(adv.company, line.category)
@@ -199,7 +208,7 @@ def approve_reconciliation(adv, user):
         err('Segregation of duties: someone other than the person who submitted the reconciliation must approve it.')
     if adv.company_id not in user.allowed_company_ids():
         err('You are not authorised for this legal entity.')
-    _check_paying_account(adv.company, adv.bank_account)
+    _check_paying_account(adv.company, adv.bank_account, _advance_currency(adv))
     lines = list(adv.lines.select_related('category'))
     _check_balances(adv, lines, adv.returned_amount)
     for line in lines:
@@ -213,7 +222,7 @@ def approve_reconciliation(adv, user):
             continue
         exp = Expense.objects.create(
             company=adv.company, expense_date=paid_on, category=line.category,
-            currency_id=adv.company.functional_currency_id,
+            currency_id=_advance_currency(adv),
             description=f'{adv.reference} - {line.description or line.category.name}'[:255],
             shipment=sh, vehicle=sh.vehicle if owned else None, payee=(adv.recipient_name or '')[:150],
             truck_ownership='OWNED' if owned else 'HIRED', amount=line.actual_amount,
@@ -266,7 +275,7 @@ def _approve_and_post(exp, user, reason):
 
 def _post_when_approved(exp, user):
     """Runs when an expense is approved (on submit, or on the Approvals page)."""
-    if exp.shipment_id:
+    if exp.shipment_id or exp.goods_receipt_id or exp.trip_load_id or exp.internal_charge:
         _post_now(exp, user)
 
 
@@ -334,6 +343,11 @@ def _before_finalise(sh):
     pending = TripAdvance.objects.filter(shipment=sh).exclude(status__in=('RECONCILED', 'CANCELLED'))
     if pending.exists():
         err('Reconcile or cancel these trip advances first: ' + ', '.join(a.reference for a in pending))
+    if sh.truck_ownership == 'HIRED':               # a haulier bill not yet posted would be missing from the profit
+        unbilled = TransportBooking.objects.filter(shipment=sh, status__in=('APPROVED', 'IN_TRANSIT', 'DELIVERED'))
+        if unbilled.exists():
+            err('Post the transporter invoice first: ' + ', '.join(b.reference for b in unbilled)
+                + ' has no posted invoice, so the transport cost would be missing from the final profit.')
     for l in TripAdvanceLine.objects.filter(advance__shipment=sh, advance__status='RECONCILED', actual_amount__gt=0) \
             .select_related('advance', 'expense'):
         if l.expense is None or l.expense.status == 'REJECTED':
@@ -363,7 +377,8 @@ def _guard_cost_sheet(original):
         sheet = original(sh, user, finalize=finalize, reopen=reopen, notes=notes)
         if finalize:                                                    # any mismatch rolls the new version back
             allocated = _sum(a.amount for a in ShipmentCostAllocation.objects.filter(
-                shipment=sh, expense__status__in=POSTED_EXPENSE))
+                shipment=sh, expense__status__in=POSTED_EXPENSE)
+                .exclude(expense_id__in=landed.excluded_expense_ids(sh)))
             if (sheet.total_shipment_cost != sheet.purchase_cost + allocated
                     or sheet.cogs_pool + sheet.additional_expenses != sheet.total_shipment_cost
                     or sheet.gross_profit != sheet.revenue - sheet.cogs
@@ -391,7 +406,8 @@ def _correct_money_statement(original):
         if sh.stock_issued:
             loaded = _sum(l.loaded_quantity for l in sh.lines.all())
             if loaded:
-                d['rows'][1]['item'] = f'{loaded} L x {q6(d["fuel_cost"] / loaded)} (actual stock cost)'
+                basis = 'supplier cost' if sh.supply_source == 'DIRECT' else 'actual stock cost'
+                d['rows'][1]['item'] = f'{loaded} L x {q6(d["fuel_cost"] / loaded)} ({basis})'
         extra = _sum(r['amount'] for r in d['rows'][2:])
         extra_f = _sum(r['amount_functional'] for r in d['rows'][2:])
         d['extra_costs'], d['extra_costs_functional'] = extra, extra_f
@@ -441,9 +457,14 @@ def figures_check(sh):
     if sh.stock_issued:
         add('Allocated litres on lines = shipment quantity', sh.quantity, _sum(l.quantity for l in lines))
         add('Loaded litres on lines = shipment loaded', loaded, sh.loading_quantity)
-        issues = list(StockMovement.objects.filter(shipment=sh, movement_type='ISSUE'))
-        add('Litres issued from stock = loaded', loaded, _sum(i.quantity for i in issues))
-        add('Stock issue value = fuel cost on lines', fuel, _sum(i.total_cost for i in issues))
+        if sh.supply_source == 'DIRECT':
+            receipts = list(GoodsReceipt.objects.filter(shipment=sh, status='POSTED'))
+            add('Litres received from supplier = loaded', loaded, _sum(g.quantity for g in receipts))
+            add('Supplier cost on receipt = fuel cost on lines', fuel, _sum(g.total_cost for g in receipts))
+        else:
+            issues = list(StockMovement.objects.filter(shipment=sh, movement_type='ISSUE'))
+            add('Litres issued from stock = loaded', loaded, _sum(i.quantity for i in issues))
+            add('Stock issue value = fuel cost on lines', fuel, _sum(i.total_cost for i in issues))
 
     deliveries = list(ShipmentDelivery.objects.filter(shipment=sh, status='APPROVED'))
     delivered = _sum(d.delivered_quantity for d in deliveries)
@@ -479,7 +500,8 @@ def figures_check(sh):
     sheet = ShipmentCostSheet.objects.filter(shipment=sh).order_by('-version').first()
     if sheet:
         allocated = _sum(a.amount for a in ShipmentCostAllocation.objects.filter(
-            shipment=sh, expense__status__in=POSTED_EXPENSE))
+            shipment=sh, expense__status__in=POSTED_EXPENSE)
+            .exclude(expense_id__in=landed.excluded_expense_ids(sh)))
         if sh.stock_issued:
             add('Cost sheet: purchase cost', fuel, sheet.purchase_cost)
             add('Cost sheet: total cost', fuel + allocated, sheet.total_shipment_cost)

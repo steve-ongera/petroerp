@@ -9,6 +9,8 @@ Security model (server-side):
   * workflow documents: status can only change through action endpoints (services), edits only while DRAFT
   * posted / immutable records (journals, stock movements, audit logs, shipment history) expose no write verbs
 """
+from datetime import date
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError
 from django.db.models import Q, Sum
@@ -30,6 +32,7 @@ from . import models as m
 from . import serializers as sz
 from . import services as svc
 
+from . import landed
 from . import shipment_extras as sx
 from . import tank_stock
 
@@ -244,6 +247,27 @@ def route(prefix):
         ROUTES.append((prefix, cls))
         return cls
     return deco
+
+
+def display_currency(request, default):
+    """?currency=USD on a report; blank = `default`."""
+    code = (request.query_params.get('currency') or default or '').upper()
+    if not m.Currency.objects.filter(pk=code).exists():
+        raise DRFValidationError({'currency': f'Unknown currency "{code}".'})
+    return code
+
+
+def checked_dates(request):
+    out = []
+    for key in ('date_from', 'date_to'):
+        value = request.query_params.get(key) or None
+        if value:
+            try:
+                value = date.fromisoformat(value)
+            except ValueError:
+                raise DRFValidationError({key: 'Use the format YYYY-MM-DD.'})
+        out.append(value)
+    return out
 
 
 # ====================================================================== auth
@@ -509,6 +533,10 @@ class PurchaseOrderViewSet(make_viewset(m.PurchaseOrder, filters_=('supplier', '
         po = self.get_object()
         if po.status not in ('DRAFT', 'AWAITING_APPROVAL', 'APPROVED') or m.GoodsReceipt.objects.filter(purchase_order=po).exists():
             raise DRFValidationError({'detail': 'Only orders without receipts can be cancelled.'})
+        live = m.Shipment.objects.filter(purchase_order=po, supply_source='DIRECT').exclude(status='CANCELLED')
+        if live.exists():
+            raise DRFValidationError({'detail': 'Direct shipments use this order: '
+                                      + ', '.join(live.values_list('reference', flat=True)) + '. Cancel them first.'})
         po.status = 'CANCELLED'
         po.save(update_fields=['status'])
         svc.audit(request.user, 'CANCEL', po)
@@ -516,7 +544,39 @@ class PurchaseOrderViewSet(make_viewset(m.PurchaseOrder, filters_=('supplier', '
 
 
 
-reg('goods-receipts', m.GoodsReceipt, readonly=True, date_field='receipt_date')
+@route('goods-receipts')
+class GoodsReceiptViewSet(make_viewset(m.GoodsReceipt, filters_=('purchase_order', 'shipment', 'vehicle', 'tank'),
+                                       search=('delivery_note', 'vehicle_reg'), date_field='receipt_date')):
+    """Read only, except for adding costs to a load."""
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def create(self, request, *a, **kw):
+        raise DRFValidationError({'detail': 'Receive goods from the purchase order.'})
+
+    @action(detail=False, methods=['get'])
+    def landed(self, request):
+        """Stock bought: date, truck, product, litres, cost, landed cost and per litre, in USD or KES."""
+        qs = self.filter_queryset(self.get_queryset()).order_by('-receipt_date', '-id')
+        company = None
+        if request.query_params.get('company', '').isdigit():
+            company = m.Company.objects.filter(pk=request.query_params['company'], id__in=allowed(request.user)).first()
+        currency = display_currency(request, company.functional_currency_id if company else svc._rep_ccy())
+        return Response(landed.loads_report(qs, currency))
+
+    @action(detail=True, methods=['get'], url_path='landed')
+    def landed_one(self, request, pk=None):
+        gr = self.get_object()
+        currency = display_currency(request, gr.company.functional_currency_id)
+        return Response(landed.load_row(gr, currency))
+
+    @action(detail=True, methods=['post'])
+    def costs(self, request, pk=None):
+        """Add a landed cost (or the own-truck charge) to this load. It posts at once unless approval applies."""
+        gr = self.get_object()
+        d = sz.LoadCostIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        exp = landed.add_load_cost(gr, request.user, **d.validated_data)
+        return Response(sz.ExpenseSerializer(exp, context={'request': request}).data, status=201)
 
 
 @route('purchase-returns')
@@ -712,6 +772,13 @@ class PricingView(APIView):
 # ====================================================================== fleet & transport
 @route('vehicles')
 class VehicleViewSet(make_viewset(m.Vehicle, search=('make', 'model'), filters_=('ownership',))):
+    @action(detail=True, methods=['get'])
+    def account(self, request, pk=None):
+        """Truck account: per trip, charge - mileage - fuel - repairs - others."""
+        v = self.get_object()
+        currency = display_currency(request, v.company.functional_currency_id)
+        return Response(landed.vehicle_account(v, currency, *checked_dates(request)))
+
     @action(detail=True, methods=['post'], url_path='log-expense')
     def log_expense(self, request, pk=None):
         v = self.get_object()
@@ -882,6 +949,13 @@ class DriverViewSet(make_viewset(m.Driver, search=('licence_number', 'id_number'
 @route('transporters')
 class TransporterViewSet(make_viewset(m.Transporter, search=('tax_pin',))):
     @action(detail=True, methods=['get'])
+    def account(self, request, pk=None):
+        """Per hired truck: trips, charges, invoices, payments, advances and balance."""
+        t = self.get_object()
+        currency = display_currency(request, t.company.functional_currency_id)
+        return Response(landed.transporter_account(t, currency, *checked_dates(request)))
+
+    @action(detail=True, methods=['get'])
     def performance(self, request, pk=None):
         t = self.get_object()
         bk = m.TransportBooking.objects.filter(transporter=t).exclude(status__in=('DRAFT', 'CANCELLED'))
@@ -907,7 +981,14 @@ reg('transporter-vehicles', m.TransporterVehicle, filters_=('transporter', 'kind
 
 
 @route('transport-bookings')
-class TransportBookingViewSet(make_viewset(m.TransportBooking, filters_=('transporter', 'shipment'), date_field='booking_date')):
+class TransportBookingViewSet(make_viewset(m.TransportBooking, filters_=('transporter', 'shipment', 'purchase_order', 'goods_receipt'), date_field='booking_date')):
+    @action(detail=True, methods=['post'], url_path='link-load')
+    def link_load(self, request, pk=None):
+        d = sz.LinkLoadIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        b = landed.link_booking_to_load(self.get_object(), d.validated_data['goods_receipt'], request.user)
+        return Response(sz.serializer_for(m.TransportBooking)(b).data)
+
     def after_save(self, obj):
         svc.prepare_booking(obj)
         m.TransportBooking.objects.filter(pk=obj.pk).update(total_charge=obj.total_charge)
@@ -935,7 +1016,8 @@ class TransporterInvoiceViewSet(make_viewset(m.TransporterInvoice, filters_=('tr
 @route('shipments')
 class ShipmentViewSet(make_viewset(m.Shipment,
                                    filters_=('customer', 'supplier', 'product', 'truck_ownership', 'transporter', 'vehicle',
-                                             'shipment_type', 'priority', 'sales_order'),
+                                             'shipment_type', 'priority', 'sales_order', 'supply_source',
+                                             'purchase_order'),
                                    search=('origin', 'destination', 'destination_county', 'customer__name'),
                                    date_field='loading_date')):
     parser_classes = [JSONParser, MultiPartParser, FormParser]
@@ -949,6 +1031,13 @@ class ShipmentViewSet(make_viewset(m.Shipment,
                                            comments=v.get('comments', ''), confirmation_type=v['confirmation_type'],
                                            confirmed_by=v.get('confirmed_by', ''), attachment=v.get('attachment'))
         return Response({'status': sh.status, 'history_id': h.id})
+
+    @action(detail=True, methods=['post'], url_path='own-truck-charge')
+    def own_truck_charge(self, request, pk=None):
+        d = sz.OwnTruckChargeIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        exp = landed.add_own_truck_charge(request.user, shipment=self.get_object(), **d.validated_data)
+        return Response(sz.ExpenseSerializer(exp, context={'request': request}).data, status=201)
 
     @action(detail=False, methods=['get'], url_path='tank-availability')
     def tank_availability(self, request):
@@ -1157,7 +1246,9 @@ reg('expense-categories', m.ExpenseCategory, scope=None)
 
 
 @route('expenses')
-class ExpenseViewSet(make_viewset(m.Expense, filters_=('category', 'shipment', 'vehicle', 'supplier', 'transporter'), date_field='expense_date')):
+class ExpenseViewSet(make_viewset(m.Expense, filters_=('category', 'shipment', 'vehicle', 'supplier', 'transporter',
+                                                      'goods_receipt', 'trip_load', 'currency', 'payment_method'),
+                                  date_field='expense_date', search=('payee', 'receipt_no'))):
     @action(detail=True, methods=['post'])
     def post(self, request, pk=None):
         return Response(sz.ExpenseSerializer(svc.post_expense(self.get_object(), request.user), context={'request': request}).data)

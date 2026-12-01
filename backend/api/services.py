@@ -421,6 +421,7 @@ def move_stock(*, company, tank, product, movement_type, quantity, on_date, unit
     if tank.product_id and tank.product_id != product.id:
         err(f'Tank {tank.code} is assigned to a different product.')
     bal, _ = StockBalance.objects.select_for_update().get_or_create(company=company, tank=tank, product=product)
+    new_layer = None
     if movement_type in IN_TYPES:
         if unit_cost is None:
             err('Unit cost is required for stock receipts.')
@@ -429,8 +430,9 @@ def move_stock(*, company, tank, product, movement_type, quantity, on_date, unit
         cost = q2(qty * dec(unit_cost))
         bal.quantity += qty
         bal.value += cost
-        StockLayer.objects.create(company=company, tank=tank, product=product, received_date=as_date(on_date),
-                                  remaining_qty=qty, unit_cost=q6(dec(unit_cost)))
+        new_layer = StockLayer.objects.create(company=company, tank=tank, product=product,
+                                              received_date=as_date(on_date), remaining_qty=qty,
+                                              unit_cost=q6(dec(unit_cost)))
         if not tank.product_id:
             tank.product = product
             tank.save(update_fields=['product'])
@@ -460,7 +462,7 @@ def move_stock(*, company, tank, product, movement_type, quantity, on_date, unit
         if bal.quantity == 0:
             bal.value = D0
     bal.save()
-    return StockMovement.objects.create(
+    movement = StockMovement.objects.create(
         company=company, reference=next_reference(company, 'MV', on_date), movement_type=movement_type,
         movement_date=as_date(on_date), tank=tank, product=product, quantity=qty,
         unit_cost=q6(cost / qty), total_cost=cost, balance_after=bal.quantity, shipment=shipment,
@@ -468,6 +470,8 @@ def move_stock(*, company, tank, product, movement_type, quantity, on_date, unit
         source_id=str(source.pk) if source is not None else '', narration=narration[:255],
         observed_volume=observed_volume, temperature_c=temperature_c, density=density,
         standardized_volume=standardized_volume, created_by=user if getattr(user, 'pk', None) else None)
+    movement.new_layer = new_layer                      # not saved; used by goods receipt (landed cost)
+    return movement
 
 
 def standardize_volume(product, observed, temperature_c):
@@ -624,6 +628,13 @@ def _tolerance(company):
     return company.match_tolerance_pct / 100
 
 
+def update_po_receipt_status(po):
+    tol = _tolerance(po.company)
+    done = all(l.received_quantity >= l.quantity * (1 - tol) for l in po.lines.all())
+    po.status = 'RECEIVED' if done else 'PARTIALLY_RECEIVED'
+    po.save(update_fields=['status'])
+
+
 @transaction.atomic
 def receive_goods(po, line, tank, user, *, observed_volume, receipt_date=None, temperature_c=None, density=None,
                   standardized_volume=None, delivery_note='', vehicle_reg=''):
@@ -642,8 +653,11 @@ def receive_goods(po, line, tank, user, *, observed_volume, receipt_date=None, t
     mv = move_stock(company=po.company, tank=tank, product=line.product, movement_type='RECEIPT', quantity=qty,
                     on_date=receipt_date, unit_cost=unit_cost, source=po, user=user, narration=f'GRN {po.reference}',
                     observed_volume=observed, temperature_c=temperature_c, density=density, standardized_volume=std)
+    from . import landed
+    our_truck, hired_truck = landed.find_truck(po.company, vehicle_reg)
     grn = GoodsReceipt.objects.create(
         company=po.company, purchase_order=po, line=line, depot=tank.depot, tank=tank, receipt_date=receipt_date,
+        layer=mv.new_layer, vehicle=our_truck, hired_truck=hired_truck,
         delivery_note=delivery_note, vehicle_reg=vehicle_reg, observed_volume=observed, temperature_c=temperature_c,
         density=density, standardized_volume=std, volume_basis=basis, quantity=qty, unit_cost=unit_cost,
         total_cost=mv.total_cost, status='POSTED', created_by=user)
@@ -652,10 +666,7 @@ def receive_goods(po, line, tank, user, *, observed_volume, receipt_date=None, t
                   {'account': acct(po.company, 'GRNI'), 'credit': mv.total_cost}], source=grn, user=user)
     line.received_quantity += qty
     line.save(update_fields=['received_quantity'])
-    tol = _tolerance(po.company)
-    done = all(l.received_quantity >= l.quantity * (1 - tol) for l in po.lines.all())
-    po.status = 'RECEIVED' if done else 'PARTIALLY_RECEIVED'
-    po.save(update_fields=['status'])
+    update_po_receipt_status(po)
     audit(user, 'RECEIVE_GOODS', grn, {'qty': qty, 'basis': basis})
     return grn
 
@@ -698,8 +709,9 @@ def post_purchase_invoice(inv, user, override=False):
     status = match_purchase_invoice(inv)
     if status != 'MATCHED' and not override:
         err(f'Three-way match failed ({status}). {inv.match_notes} A user with override permission may post it.')
+    from . import landed
     rate = inv.exchange_rate
-    grni_total = ppv = D0
+    grni_total = ppv = stock_adj = used_adj = D0
     for ln in inv.lines.select_related('po_line__order'):
         pl = ln.po_line
         if not pl:
@@ -707,13 +719,26 @@ def post_purchase_invoice(inv, user, override=False):
         relief = q2(ln.quantity * pl.unit_price * pl.order.exchange_rate)
         net_f = q2(ln.line_total * rate)
         grni_total += relief
-        ppv += net_f - relief
+        variance = net_f - relief
+        if inv.currency_id == pl.order.currency_id:       # price difference becomes part of the cost of tank loads
+            difference = q2(ln.quantity * (ln.unit_price - pl.unit_price) * pl.order.exchange_rate)
+            to_stock, to_used = landed.capitalise_price_difference(inv, pl, difference, user)
+            stock_adj += to_stock
+            used_adj += to_used
+            variance -= to_stock + to_used                # what is left: exchange rate and direct-supply loads
+        ppv += variance
         SupplierPrice.objects.create(company=co, supplier=inv.supplier, product=ln.product, price=ln.unit_price,
                                      currency=inv.currency, effective_date=inv.invoice_date, source='INVOICE',
                                      created_by=user)
     vat = q2(inv.tax_total * rate)
-    ap = grni_total + ppv + vat
-    lines = [{'account': acct(co, 'GRNI'), 'debit': grni_total, 'narration': 'GRNI relief'},
+    ap = grni_total + ppv + stock_adj + used_adj + vat
+    def signed(key, amount, narration):
+        return {'account': acct(co, key), 'debit': amount if amount > 0 else 0,
+                'credit': -amount if amount < 0 else 0, 'narration': narration}
+    adjustments = [signed(key, amount, text) for key, amount, text in (
+        ('INVENTORY', stock_adj, 'Price difference on stock'),
+        ('COGS', used_adj, 'Price difference on litres already sold')) if amount]
+    lines = [{'account': acct(co, 'GRNI'), 'debit': grni_total, 'narration': 'GRNI relief'}, *adjustments,
              {'account': acct(co, 'PURCHASE_VARIANCE'), 'debit': ppv if ppv > 0 else 0, 'credit': -ppv if ppv < 0 else 0},
              {'account': acct(co, 'VAT_INPUT'), 'debit': vat},
              {'account': acct(co, 'AP'), 'credit': ap, 'party_type': 'SUPPLIER', 'party_id': inv.supplier_id,
@@ -735,14 +760,22 @@ def post_purchase_return(grn, qty, on_date, reason, user):
     qty = q3(qty)
     if qty <= 0 or qty > grn.quantity:
         err('Invalid return quantity.')
+    if not grn.tank_id:
+        err('This load went straight to the customer, so there is no tank stock to return.')
     co = grn.company
     mv = move_stock(company=co, tank=grn.tank, product=grn.line.product, movement_type='RETURN_OUT', quantity=qty,
                     on_date=on_date, source=grn, user=user, narration=reason)
     ret = PurchaseReturn.objects.create(company=co, goods_receipt=grn, quantity=qty, return_date=as_date(on_date),
                                         reason=reason, value=mv.total_cost, status='POSTED', created_by=user)
-    post_journal(co, on_date, f'Purchase return {ret.reference}',
-                 [{'account': acct(co, 'GRNI'), 'debit': mv.total_cost},
-                  {'account': acct(co, 'INVENTORY'), 'credit': mv.total_cost}], source=ret, user=user)
+    # The supplier is only owed back his price. Landed costs inside the stock value are a purchase variance.
+    supplier_value = q2(qty * grn.unit_cost)
+    extra = mv.total_cost - supplier_value
+    lines = [{'account': acct(co, 'GRNI'), 'debit': supplier_value},
+             {'account': acct(co, 'INVENTORY'), 'credit': mv.total_cost}]
+    if extra:
+        lines.append({'account': acct(co, 'PURCHASE_VARIANCE'), 'debit': extra if extra > 0 else 0,
+                      'credit': -extra if extra < 0 else 0})
+    post_journal(co, on_date, f'Purchase return {ret.reference}', lines, source=ret, user=user)
     grn.line.received_quantity -= qty
     grn.line.save(update_fields=['received_quantity'])
     return ret
@@ -1274,10 +1307,26 @@ def post_expense(exp, user, source_doc=None):
     if exp.transporter_id and exp.truck_ownership == 'NA':
         exp.truck_ownership = 'HIRED'
     party = exp.supplier_id or exp.transporter_id
-    lines = [{'account': expense_account(exp), 'debit': net, 'shipment': exp.shipment, 'narration': exp.description,
-              'currency': exp.currency_id, 'foreign_amount': exp.amount, 'exchange_rate': r},
-             {'account': acct(co, 'VAT_INPUT'), 'debit': vat}]
-    if exp.payment_method == 'CREDIT':
+    load = exp.goods_receipt if exp.goods_receipt_id else None
+    into_stock = bool(load and load.tank_id)              # landed cost of a load that went into our tank
+    if exp.internal_charge and vat:
+        err('An own-truck charge is internal and cannot carry VAT.')
+    if into_stock:
+        if exp.shipment_id:
+            err('A cost of a tank load cannot also be a shipment cost (it would be counted twice).')
+        from . import landed
+        to_stock, to_used = landed.capitalise(load, net, exp.expense_date, user, source=exp,
+                                              narration=exp.description)
+        cost_lines = [{'account': acct(co, key), 'debit': amount, 'narration': exp.description}
+                      for key, amount in (('INVENTORY', to_stock), ('COGS', to_used)) if amount]
+    else:
+        cost_lines = [{'account': expense_account(exp), 'debit': net, 'shipment': exp.shipment,
+                       'narration': exp.description, 'currency': exp.currency_id, 'foreign_amount': exp.amount,
+                       'exchange_rate': r}]
+    lines = [*cost_lines, {'account': acct(co, 'VAT_INPUT'), 'debit': vat}]
+    if exp.internal_charge:                               # no money moves: our truck earns it
+        lines.append({'account': acct(co, 'TRUCK_INTERNAL_INCOME'), 'credit': net, 'narration': exp.description})
+    elif exp.payment_method == 'CREDIT':
         lines.append({'account': acct(co, 'AP'), 'credit': net + vat, 'party_type': 'TRANSPORTER' if exp.transporter_id else 'SUPPLIER',
                       'party_id': party})
     else:
@@ -1288,8 +1337,9 @@ def post_expense(exp, user, source_doc=None):
         lines.append({'account': exp.bank_account.gl_account, 'credit': net + vat})
     j = post_journal(co, exp.expense_date, f'Expense {exp.reference}: {exp.description}', lines, source=source_doc or exp, user=user)
     exp.journal, exp.functional_total = j, net + vat
-    exp.status = 'POSTED' if exp.payment_method == 'CREDIT' else 'PAID'
-    if exp.payment_method != 'CREDIT':
+    settled = exp.internal_charge or exp.payment_method != 'CREDIT'     # nothing left to pay
+    exp.status = 'PAID' if settled else 'POSTED'
+    if settled:
         exp.amount_paid = exp.total
     exp.save()
     if exp.shipment_id and exp.category.cost_component != 'NONE':
@@ -1305,6 +1355,8 @@ def allocate_expense(exp, targets, method, user, replace=False):
         err('Only posted expenses can be allocated to shipments.')
     if exp.category.cost_component == 'NONE':
         err(f'Category {exp.category.name} is not a shipment cost category.')
+    if exp.goods_receipt_id and exp.goods_receipt.tank_id:
+        err('This cost is already inside the stock value of a load; allocating it would count it twice.')
     base = q2(exp.amount * exp.exchange_rate)
     existing = ShipmentCostAllocation.objects.filter(expense=exp)
     if existing.exists():
@@ -1401,11 +1453,16 @@ def post_transporter_invoice(inv, user):
     inv.recalc()
     if inv.subtotal > b.total_charge * (1 + _tolerance(co)):
         err(f'Invoice {inv.subtotal} exceeds the contracted charge {b.total_charge}.')
+    load = b.goods_receipt if b.goods_receipt_id else None
+    if b.purchase_order_id and not b.shipment_id and not load:
+        err(f'Booking {b.reference} is an inbound haul. Receive the fuel, then link the load to the booking, so the '
+            'transport cost is added to the stock.')
     cat, _ = ExpenseCategory.objects.get_or_create(
         code='TRUCK_HIRE', defaults={'name': 'Truck hire', 'group': 'TRANSPORT', 'cost_component': 'TRANSPORT_HIRED'})
     exp = Expense.objects.create(
         company=co, expense_date=inv.invoice_date, category=cat, description=f'Truck hire {b.reference} / {inv.invoice_no}',
-        shipment=b.shipment, transporter=inv.transporter, payee=inv.transporter.name, truck_ownership='HIRED',
+        shipment=b.shipment, goods_receipt=load, transporter=inv.transporter, payee=inv.transporter.name,
+        truck_ownership='HIRED',
         amount=inv.subtotal, tax_amount=inv.tax_total, currency=inv.currency, exchange_rate=inv.exchange_rate,
         rate_date=inv.rate_date, rate_source=inv.rate_source, payment_method='CREDIT', receipt_no=inv.invoice_no,
         status='APPROVED', created_by=user)
@@ -1467,6 +1524,9 @@ def check_dispatch_resources(sh, on_date):
 @transaction.atomic
 def dispatch_stock(sh, user, on_date):
     """Stock leaves the tank into stock-in-transit at actual issue cost (FIFO / weighted average)."""
+    if sh.supply_source == 'DIRECT':
+        from . import landed
+        return landed.dispatch_direct(sh, user, on_date)
     if sh.stock_issued:
         err('Stock already issued for this shipment.')
     co, total = sh.company, D0
@@ -1513,7 +1573,7 @@ def update_shipment_status(sh, new_status, user, *, when=None, location='', comm
         if not lines or not any(l.loaded_quantity > 0 for l in lines):
             err('Record the loaded quantity on at least one shipment line.')
         for l in lines:
-            if l.loaded_quantity > 0 and not l.tank_id:
+            if sh.supply_source == 'TANK' and l.loaded_quantity > 0 and not l.tank_id:
                 err('Each loaded line needs a source tank.')
         from . import tank_stock
         tank_stock.check_shipment_stock(sh, litres_of=lambda l: l.loaded_quantity)
@@ -1570,6 +1630,8 @@ def record_loading(sh, lines, user, loading_date=None):
             err(f'Shipment line {l["id"]} not found.')
         ln.loaded_quantity = q3(l['loaded_quantity'])
         if l.get('tank'):
+            if sh.supply_source == 'DIRECT':
+                err('A direct shipment does not load from our tanks.')
             ln.tank = l['tank']
             if ln.tank.company_id != sh.company_id:
                 err('Tank belongs to another legal entity.')
@@ -1710,7 +1772,10 @@ def compute_cost_sheet(sh, user, *, finalize=False, reopen=False, notes=''):
             purchase = q2(sh.quantity * sh.purchase_price * sh.exchange_rate)
     comp = {c: D0 for c in COMPONENTS}
     cogs_pool, additional = purchase, D0
-    for a in ShipmentCostAllocation.objects.filter(shipment=sh, expense__status__in=('POSTED', 'PAID')).select_related('expense__category'):
+    from . import landed
+    truck_account_only = landed.excluded_expense_ids(sh)    # own-truck running costs of a charged trip
+    for a in ShipmentCostAllocation.objects.filter(shipment=sh, expense__status__in=('POSTED', 'PAID')) \
+            .exclude(expense_id__in=truck_account_only).select_related('expense__category'):
         cat = a.expense.category
         comp[cat.cost_component] += a.amount
         if cat.in_cogs:
@@ -2196,7 +2261,7 @@ def report_fuel_purchases(f):
     if f['date_from']: qs = qs.filter(receipt_date__gte=f['date_from'])
     if f['product']: qs = qs.filter(line__product_id=f['product'])
     return {'title': 'Fuel Purchases', 'columns': ['Date', 'GRN', 'Supplier', 'Product', 'Tank', 'Basis', 'Litres', 'Cost/L', 'Total cost'],
-            'rows': [[g.receipt_date, g.reference, g.purchase_order.supplier.name, g.line.product.name, g.tank.code, g.volume_basis, g.quantity, g.unit_cost, g.total_cost] for g in qs],
+            'rows': [[g.receipt_date, g.reference, g.purchase_order.supplier.name, g.line.product.name, g.tank.code if g.tank_id else 'Direct to customer', g.volume_basis, g.quantity, g.unit_cost, g.total_cost] for g in qs],
             'summary': {'litres': qs.aggregate(s=Sum('quantity'))['s'] or D0, 'cost': qs.aggregate(s=Sum('total_cost'))['s'] or D0}}
 
 
@@ -2333,7 +2398,7 @@ def report_daily_operations(f):
 def _vehicle_rows(f):
     rows = []
     for v in Vehicle.objects.filter(company_id__in=f['company_ids']):
-        ex = Expense.objects.filter(vehicle=v, status__in=('POSTED', 'PAID'))
+        ex = Expense.objects.filter(vehicle=v, status__in=('POSTED', 'PAID'), internal_charge=False)
         sh = Shipment.objects.filter(vehicle=v).exclude(status='CANCELLED')
         if f['date_from']: ex, sh = ex.filter(expense_date__gte=f['date_from']), sh.filter(loading_date__gte=f['date_from'])
         cost = sum((e.functional_total for e in ex), D0)
@@ -2373,7 +2438,7 @@ def _expense_by(f, title, **flt):
             'rows': [[e.expense_date, e.reference, e.category.name, str(e.vehicle or ''), e.description, e.functional_total] for e in qs], 'summary': {}}
 
 
-def report_vehicle_expenses(f): return _expense_by(f, 'Vehicle Expenses', vehicle__isnull=False)
+def report_vehicle_expenses(f): return _expense_by(f, 'Vehicle Expenses', vehicle__isnull=False, internal_charge=False)
 def report_driver_expenses(f): return _expense_by(f, 'Driver Expenses', category__cost_component='DRIVER')
 
 
@@ -2950,9 +3015,12 @@ PO_COST_CATEGORY = {   # PO cost category -> (expense category code, name, group
 
 
 def _po_share(sh):
-    """The shipment's share of its purchase order (by litres)."""
+    """
+    The shipment's share of its purchase order (by litres). Only a DIRECT shipment carries purchase costs: for a
+    tank shipment they are already inside the stock value of the loads.
+    """
     po = sh.purchase_order
-    if not po:
+    if not po or sh.supply_source != 'DIRECT':
         return None, D0
     litres = sum((l.quantity for l in po.lines.all()), D0)
     return po, (min(sh.quantity / litres, Decimal(1)) if litres else D0)
@@ -2962,6 +3030,13 @@ def _po_marker(cost, sh):
     return f'POC{cost.id}-S{sh.id}'
 
 
+def _po_estimate_replaced(cost, expenses):
+    """True when an actual cost of the same kind is already recorded on the shipment."""
+    component = PO_COST_CATEGORY.get(cost.category, PO_COST_CATEGORY['OTHER'])[3]
+    kinds = ('TRANSPORT_HIRED', 'TRANSPORT_OWNED') if cost.category == 'TRANSPORT' else (component,)
+    return any(e.category.cost_component in kinds and not (e.receipt_no or '').startswith('POC') for e in expenses)
+
+
 @transaction.atomic
 def import_po_costs(sh, user):
     """Turn the purchase order's estimated extra costs into DRAFT expenses on this shipment (once each)."""
@@ -2969,9 +3044,13 @@ def import_po_costs(sh, user):
         err(f'Shipment is {sh.status}.')
     po, share = _po_share(sh)
     if not po:
-        err('Link a purchase order to this shipment first.')
+        err('Purchase-order cost estimates apply only to a direct supply shipment with a purchase order. '
+            'For fuel that goes through our tank, add the costs to the load (Goods receipts).')
     made = []
+    actual = list(Expense.objects.filter(shipment=sh).exclude(status='REJECTED').select_related('category'))
     for c in po.costs.all():
+        if _po_estimate_replaced(c, actual):
+            continue
         marker = _po_marker(c, sh)
         if Expense.objects.filter(company=sh.company, receipt_no=marker).exclude(status='REJECTED').exists():
             continue
@@ -3019,14 +3098,22 @@ def shipment_financials(sh):
     extras = []
     exps = list(Expense.objects.filter(shipment=sh).exclude(status='REJECTED').select_related('category'))
     markers = {e.receipt_no for e in exps}
+    from . import landed
+    truck_account_only = landed.excluded_expense_ids(sh, posted_only=False)
+    charged_trip = landed.has_own_charge(sh)
+    if truck_account_only:
+        warnings.append(f'{len(truck_account_only)} own-truck running cost(s) are not counted here: this trip is charged '
+                        'a transport fee, so they are deducted in the truck account.')
     for e in exps:
+        if e.id in truck_account_only:
+            continue
         f = q2(e.total * (e.exchange_rate or 1))
         extras.append(('Additional costs', f'{e.category.name}: {e.description}'[:120], f'EXPENSE {e.reference}', e.status, f))
     pending = 0
     po, share = _po_share(sh)
     if po:
         for c in po.costs.all():
-            if _po_marker(c, sh) in markers:
+            if _po_marker(c, sh) in markers or _po_estimate_replaced(c, exps):
                 continue
             cc = c.currency_id or po.currency_id or fc
             try:
@@ -3046,7 +3133,15 @@ def shipment_financials(sh):
                 v, src = l.approved_amount, 'TRIP APPROVED'
             else:
                 v, src = l.requested_amount, 'TRIP BUDGET'
+            if v and charged_trip and landed.is_running_cost(l.category):
+                continue                                        # truck running cost: truck account only
             if v:
+                try:
+                    paid_on = a.paid_at.date() if a.paid_at else today()
+                    v = convert(v, a.currency_id or fc, fc, paid_on)
+                except ValidationError as ex:
+                    warnings.append(' '.join(ex.messages))
+                    continue
                 extras.append(('Trip expenses', f'{l.category.name} {l.description}'.strip(), f'{src} {a.reference}', a.status, v))
 
     rows.append({'section': 'Revenue', 'item': f'{qty} L x {sh.selling_price}', 'source': 'SHIPMENT PRICE', 'status': '',

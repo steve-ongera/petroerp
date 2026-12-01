@@ -78,6 +78,10 @@ def check_shipment_stock(sh, litres_of=None, only_tanks=None):
     litres_of  : line -> litres to check (default: loaded litres when recorded, else allocated)
     only_tanks : check just these tank ids (used when one wrong tank is being replaced)
     """
+    if sh.supply_source == 'DIRECT':                        # supplier -> customer: no tank is involved
+        from . import landed
+        landed.check_direct_shipment(sh, litres_of=litres_of)
+        return
     litres_of = litres_of or (lambda l: l.loaded_quantity if l.loaded_quantity > 0 else l.quantity)
     lines = list(sh.lines.select_related('tank__depot', 'product'))
 
@@ -150,6 +154,8 @@ def change_source_tank(shipment, line_id, sources, user, reason=''):
     (loaded litres if recorded, otherwise allocated). The shipment status and total quantity do not change.
     """
     sh = m.Shipment.objects.select_for_update().get(pk=shipment.pk)
+    if sh.supply_source == 'DIRECT':
+        svc.err('A direct shipment does not use a source tank.')
     if sh.stock_issued or sh.status not in CHANGEABLE:
         svc.err(f'The source tank can only be changed before dispatch (status is {sh.status}).')
     line = sh.lines.select_related('tank', 'product').filter(pk=line_id).first()
