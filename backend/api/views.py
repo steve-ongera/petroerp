@@ -111,45 +111,26 @@ class BaseViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         return sz.serializer_for(self.model)
 
-    def _fill_company(self, data, instance=None):
-        """
-        Company is never typed on a form. Order of choice:
-        the record's own company (edit) -> ?company= -> linked requisition ->
-        the user's assigned company -> the first company the user may access.
-        Also defaults a required currency to the company's functional currency.
-        """
-        names = {f.name for f in self.model._meta.get_fields()}
-        if 'company' not in names or data.get('company'):
+    def _fill_company(self, data):
+        """If the form sent no company, fill it from ?company=, the linked requisition, or the user's only entity."""
+        if not any(f.name == 'company' for f in self.model._meta.get_fields()) or data.get('company'):
             return data
-        user = self.request.user
-        ids = [str(i) for i in allowed(user)]
-        cid = getattr(instance, 'company_id', None) if instance is not None else None
-        cid = cid or self.request.query_params.get('company')
+        ids = [str(i) for i in allowed(self.request.user)]
+        cid = self.request.query_params.get('company')
         if not cid and data.get('requisition'):
             r = m.PurchaseRequisition.objects.filter(pk=data.get('requisition')).first()
             cid = r.company_id if r else None
-        if not cid:
-            cid = user.companies.order_by('id').values_list('id', flat=True).first() or (ids[0] if ids else None)
-        if not cid or str(cid) not in ids:
-            return data
-        data = data.copy()
-        data['company'] = cid
-        if 'currency' in names:
-            field = self.model._meta.get_field('currency')
-            if not getattr(field, 'null', True) and not data.get('currency'):
-                co = m.Company.objects.filter(pk=cid).first()
-                if co:
-                    data['currency'] = co.functional_currency_id
+        if not cid and len(ids) == 1:
+            cid = ids[0]
+        if cid and str(cid) in ids:
+            data = data.copy()
+            data['company'] = cid
         return data
 
     def get_serializer(self, *args, **kwargs):
-        data = kwargs.get('data')
-        if data is not None and getattr(self, 'action', None) in ('create', 'update'):
-            instance = kwargs.get('instance') or (args[0] if args else None)
-            kwargs['data'] = self._fill_company(data, instance)
+        if kwargs.get('data') is not None and getattr(self, 'action', None) == 'create':
+            kwargs['data'] = self._fill_company(kwargs['data'])
         return super().get_serializer(*args, **kwargs)
-
-
 
     def get_queryset(self):
         fks = [f.name for f in self.model._meta.get_fields() if f.many_to_one and f.concrete and f.name != 'created_by']
@@ -991,6 +972,11 @@ class TransporterViewSet(make_viewset(m.Transporter, search=('tax_pin',))):
         t = self.get_object()
         rows = [(i.invoice_date, 'Invoice', i.invoice_no, i.currency_id, D0, i.total) for i in m.TransporterInvoice.objects.filter(transporter=t).exclude(status__in=('DRAFT', 'CANCELLED'))]
         rows += [(p.payment_date, 'Payment', p.reference, p.currency_id, p.amount, D0) for p in m.Payment.objects.filter(transporter=t, status='POSTED')]
+        # costs we paid for their truck come out of the hire charge (in the invoice currency once taken off)
+        rows += [(e.expense_date, 'Paid for their truck', e.reference,
+                  e.haulier_booking.currency_id if e.deducted_amount else e.currency_id, e.deducted_amount or e.amount, D0)
+                 for e in m.Expense.objects.filter(haulier_booking__transporter=t, status='PAID')
+                 .select_related('haulier_booking')]
         return Response(_statement(rows))
 
 
