@@ -5,11 +5,15 @@ Design notes
 ------------
 * Immutable records (Journal, JournalLine, StockMovement, ShipmentStatusHistory, AuditLog,
   PaymentAllocation, Payslip, IntercompanyBalance, EliminationJournal, ShipmentCostSheet)
-  do not allow add/change/delete — even superusers. That mirrors the model guards and
+  do not allow add/change/delete - even superusers. That mirrors the model guards and
   services rules. If you need to correct something, use the API (reversing entry).
-* Status for STATUS_MANAGED workflow documents is not editable here either — status is
-  driven only by services (submit → approve → post). Admin is for master data, config,
+* Status for STATUS_MANAGED workflow documents (every `Doc` subclass) is not editable here
+  either - status is driven only by services (submit -> approve -> post). `DocAdmin` makes
+  `reference` and `status` read-only automatically, and for FX documents also the stored
+  `exchange_rate`, `rate_date` and `rate_source`. Admin is for master data, config,
   inspection and support, not for bypassing the workflow.
+* Non-editable foreign keys written by services (journal, expense, layer, paid_by ...) are
+  shown read-only instead of being offered as dropdowns.
 * Every list page shows the useful identifying columns, and everything FK-heavy is
   searchable in a small dropdown (`autocomplete_fields` where the target has a search field,
   otherwise `raw_id_fields`).
@@ -48,6 +52,27 @@ class ImmutableInline(admin.TabularInline):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+class DocAdmin(admin.ModelAdmin):
+    """
+    Base for every workflow document (`Doc` subclass).
+    Locks the generated reference, the service-managed status and (for FX documents)
+    the stored exchange-rate snapshot, so the admin cannot bypass the workflow.
+    """
+    always_readonly = ('reference', 'status')
+    fx_readonly = ('exchange_rate', 'rate_date', 'rate_source')
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = list(super().get_readonly_fields(request, obj))
+        names = {f.name for f in self.model._meta.get_fields()}
+        extra = list(self.always_readonly) if getattr(self.model, 'STATUS_MANAGED', False) else []
+        if issubclass(self.model, m.FXDoc):
+            extra += self.fx_readonly
+        for f in extra:
+            if f in names and f not in ro:
+                ro.append(f)
+        return ro
 
 
 # =============================================================================
@@ -100,7 +125,8 @@ class CurrencyAdmin(admin.ModelAdmin):
 
 @admin.register(m.Company)
 class CompanyAdmin(admin.ModelAdmin):
-    list_display = ('code', 'name', 'country', 'functional_currency', 'inventory_valuation', 'is_active')
+    list_display = ('code', 'name', 'country', 'functional_currency', 'inventory_valuation',
+                    'min_margin_pct', 'match_tolerance_pct', 'delivery_loss_tolerance_pct', 'is_active')
     list_filter = ('country', 'inventory_valuation', 'is_active')
     search_fields = ('code', 'name', 'tax_pin', 'registration_number')
     autocomplete_fields = ('functional_currency',)
@@ -145,16 +171,18 @@ class AccountingPeriodAdmin(admin.ModelAdmin):
     list_display = ('company', 'name', 'fiscal_year', 'start_date', 'end_date', 'status')
     list_filter = ('company', 'status', 'fiscal_year')
     search_fields = ('name',)
-    autocomplete_fields = ('company', 'fiscal_year', 'closed_by')
+    autocomplete_fields = ('company', 'fiscal_year')
+    readonly_fields = ('closed_by', 'closed_at')
     date_hierarchy = 'start_date'
 
 
 @admin.register(m.TaxConfig)
 class TaxConfigAdmin(admin.ModelAdmin):
-    list_display = ('company', 'code', 'name', 'tax_type', 'rate_percent', 'effective_from', 'is_active', 'verified_at')
+    list_display = ('company', 'code', 'name', 'tax_type', 'rate_percent', 'effective_from',
+                    'effective_to', 'is_active', 'verified_at')
     list_filter = ('company', 'tax_type', 'is_active')
     search_fields = ('code', 'name')
-    autocomplete_fields = ('company', 'verified_by')
+    autocomplete_fields = ('company',)
     readonly_fields = ('verified_by', 'verified_at')
 
 
@@ -176,7 +204,8 @@ class ApprovalPolicyAdmin(admin.ModelAdmin):
 
 @admin.register(m.Account)
 class AccountAdmin(admin.ModelAdmin):
-    list_display = ('code', 'name', 'company', 'account_type', 'subtype', 'is_postable', 'is_active')
+    list_display = ('code', 'name', 'company', 'account_type', 'subtype', 'group_code',
+                    'is_postable', 'is_active')
     list_filter = ('company', 'account_type', 'is_postable', 'is_active', 'is_intercompany')
     search_fields = ('code', 'name', 'group_code', 'subtype')
     autocomplete_fields = ('company', 'parent')
@@ -206,8 +235,9 @@ class ApprovalRequestAdmin(admin.ModelAdmin):
     list_display = ('id', 'company', 'doc_type', 'object_id', 'summary', 'amount', 'status', 'created_at')
     list_filter = ('company', 'doc_type', 'status')
     search_fields = ('summary', 'doc_type')
-    autocomplete_fields = ('company', 'decided_by')
-    readonly_fields = ('content_type', 'object_id', 'target', 'created_at', 'updated_at', 'decided_at', 'decided_by')
+    autocomplete_fields = ('company',)
+    readonly_fields = ('content_type', 'object_id', 'target', 'created_at', 'updated_at',
+                       'decided_at', 'decided_by')
     inlines = (ApprovalActionInline,)
     date_hierarchy = 'created_at'
 
@@ -272,12 +302,11 @@ class SupplierContactAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.SupplierContract)
-class SupplierContractAdmin(admin.ModelAdmin):
+class SupplierContractAdmin(DocAdmin):
     list_display = ('reference', 'supplier', 'product', 'start_date', 'end_date', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'supplier__name')
     autocomplete_fields = ('company', 'supplier', 'product')
-    readonly_fields = ('reference',)
 
 
 @admin.register(m.SupplierPrice)
@@ -290,12 +319,11 @@ class SupplierPriceAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.SupplierQuotation)
-class SupplierQuotationAdmin(admin.ModelAdmin):
+class SupplierQuotationAdmin(DocAdmin):
     list_display = ('reference', 'supplier', 'product', 'quantity', 'unit_price', 'currency', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'supplier__name')
     autocomplete_fields = ('company', 'supplier', 'product', 'currency')
-    readonly_fields = ('reference',)
 
 
 # =============================================================================
@@ -353,7 +381,8 @@ class StockLayerAdmin(admin.ModelAdmin):
 
 @admin.register(m.StockMovement)
 class StockMovementAdmin(ReadOnlyAdmin):
-    list_display = ('reference', 'movement_date', 'movement_type', 'tank', 'product', 'quantity', 'unit_cost', 'balance_after')
+    list_display = ('reference', 'movement_date', 'movement_type', 'tank', 'product', 'quantity',
+                    'unit_cost', 'balance_after')
     list_filter = ('movement_type', 'company', 'product')
     search_fields = ('reference', 'narration')
     autocomplete_fields = ('company', 'tank', 'product', 'shipment', 'created_by')
@@ -361,12 +390,11 @@ class StockMovementAdmin(ReadOnlyAdmin):
 
 
 @admin.register(m.StockReservation)
-class StockReservationAdmin(admin.ModelAdmin):
+class StockReservationAdmin(DocAdmin):
     list_display = ('reference', 'company', 'depot', 'product', 'quantity', 'status', 'sales_order')
     list_filter = ('status', 'company')
     search_fields = ('reference',)
     autocomplete_fields = ('company', 'depot', 'product', 'sales_order', 'shipment')
-    readonly_fields = ('reference',)
 
 
 @admin.register(m.TankReading)
@@ -379,32 +407,30 @@ class TankReadingAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.TankReconciliation)
-class TankReconciliationAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'recon_date', 'tank', 'product', 'closing_book', 'physical_qty', 'variance', 'status')
+class TankReconciliationAdmin(DocAdmin):
+    list_display = ('reference', 'recon_date', 'tank', 'product', 'closing_book', 'physical_qty',
+                    'variance', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'tank__code')
     autocomplete_fields = ('company', 'tank', 'product', 'officer', 'adjustment')
-    readonly_fields = ('reference',)
     date_hierarchy = 'recon_date'
 
 
 @admin.register(m.StockAdjustment)
-class StockAdjustmentAdmin(admin.ModelAdmin):
+class StockAdjustmentAdmin(DocAdmin):
     list_display = ('reference', 'adjustment_date', 'tank', 'product', 'quantity', 'value', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'reason')
     autocomplete_fields = ('company', 'tank', 'product')
-    readonly_fields = ('reference',)
     date_hierarchy = 'adjustment_date'
 
 
 @admin.register(m.StockTransfer)
-class StockTransferAdmin(admin.ModelAdmin):
+class StockTransferAdmin(DocAdmin):
     list_display = ('reference', 'transfer_date', 'from_tank', 'to_tank', 'quantity', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference',)
     autocomplete_fields = ('company', 'from_tank', 'to_tank')
-    readonly_fields = ('reference',)
     date_hierarchy = 'transfer_date'
 
 
@@ -412,30 +438,38 @@ class StockTransferAdmin(admin.ModelAdmin):
 # PROCUREMENT
 # =============================================================================
 @admin.register(m.PurchaseRequisition)
-class PurchaseRequisitionAdmin(admin.ModelAdmin):
+class PurchaseRequisitionAdmin(DocAdmin):
     list_display = ('reference', 'product', 'quantity', 'required_date', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'reason')
     autocomplete_fields = ('company', 'department', 'product')
-    readonly_fields = ('reference',)
 
 
 class PurchaseOrderLineInline(admin.TabularInline):
     model = m.PurchaseOrderLine
     extra = 0
-    fields = ('product', 'quantity', 'unit_price', 'tax_code', 'tax_rate', 'tax_amount', 'line_total', 'received_quantity')
+    fields = ('product', 'quantity', 'unit_price', 'tax_code', 'tax_rate', 'tax_amount', 'line_total',
+              'received_quantity')
     readonly_fields = ('tax_amount', 'line_total')
     autocomplete_fields = ('product',)
 
 
+class PurchaseOrderCostInline(admin.TabularInline):
+    """Estimated landing / delivery costs (transport, customs, road use, other)."""
+    model = m.PurchaseOrderCost
+    extra = 0
+    fields = ('category', 'description', 'payee', 'amount', 'currency', 'tax_code', 'allocation_method')
+    autocomplete_fields = ('currency',)
+
+
 @admin.register(m.PurchaseOrder)
-class PurchaseOrderAdmin(admin.ModelAdmin):
+class PurchaseOrderAdmin(DocAdmin):
     list_display = ('reference', 'supplier', 'order_date', 'expected_loading_date', 'total', 'status')
     list_filter = ('status', 'company', 'supplier')
     search_fields = ('reference', 'supplier__name')
     autocomplete_fields = ('company', 'supplier', 'requisition', 'loading_depot', 'currency')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source', 'subtotal', 'tax_total', 'total')
-    inlines = (PurchaseOrderLineInline,)
+    readonly_fields = ('subtotal', 'tax_total', 'total')
+    inlines = (PurchaseOrderLineInline, PurchaseOrderCostInline)
     date_hierarchy = 'order_date'
 
 
@@ -450,13 +484,15 @@ class PurchaseOrderLineAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.GoodsReceipt)
-class GoodsReceiptAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'receipt_date', 'purchase_order', 'tank', 'quantity',
-                    'volume_basis', 'unit_cost', 'total_cost', 'status')
+class GoodsReceiptAdmin(DocAdmin):
+    list_display = ('reference', 'receipt_date', 'purchase_order', 'depot', 'tank', 'shipment',
+                    'vehicle_reg', 'quantity', 'volume_basis', 'unit_cost', 'total_cost', 'status')
     list_filter = ('status', 'volume_basis', 'company')
-    search_fields = ('reference', 'delivery_note', 'vehicle_reg')
-    autocomplete_fields = ('company', 'purchase_order', 'line', 'depot', 'tank')
-    readonly_fields = ('reference',)
+    search_fields = ('reference', 'delivery_note', 'vehicle_reg', 'purchase_order__reference')
+    autocomplete_fields = ('company', 'purchase_order', 'line', 'depot', 'tank', 'shipment',
+                           'vehicle', 'hired_truck')
+    readonly_fields = ('layer', 'price_adjustment')
+    date_hierarchy = 'receipt_date'
 
 
 class PurchaseInvoiceLineInline(admin.TabularInline):
@@ -468,33 +504,33 @@ class PurchaseInvoiceLineInline(admin.TabularInline):
 
 
 @admin.register(m.PurchaseInvoice)
-class PurchaseInvoiceAdmin(admin.ModelAdmin):
+class PurchaseInvoiceAdmin(DocAdmin):
     list_display = ('reference', 'supplier', 'supplier_invoice_no', 'invoice_date', 'total', 'match_status', 'status')
     list_filter = ('status', 'match_status', 'company', 'supplier')
     search_fields = ('reference', 'supplier_invoice_no', 'supplier__name')
-    autocomplete_fields = ('company', 'supplier', 'purchase_order', 'currency', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source', 'subtotal', 'tax_total', 'total',
-                       'functional_total', 'amount_paid', 'amount_credited', 'match_status', 'match_notes')
+    autocomplete_fields = ('company', 'supplier', 'purchase_order', 'currency')
+    readonly_fields = ('subtotal', 'tax_total', 'total', 'functional_total', 'amount_paid',
+                       'amount_credited', 'match_status', 'match_notes', 'journal')
     inlines = (PurchaseInvoiceLineInline,)
     date_hierarchy = 'invoice_date'
 
 
 @admin.register(m.PurchaseReturn)
-class PurchaseReturnAdmin(admin.ModelAdmin):
+class PurchaseReturnAdmin(DocAdmin):
     list_display = ('reference', 'goods_receipt', 'quantity', 'return_date', 'value', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'reason')
     autocomplete_fields = ('company', 'goods_receipt')
-    readonly_fields = ('reference', 'value')
+    readonly_fields = ('value',)
 
 
 @admin.register(m.SupplierCreditNote)
-class SupplierCreditNoteAdmin(admin.ModelAdmin):
+class SupplierCreditNoteAdmin(DocAdmin):
     list_display = ('reference', 'supplier', 'invoice', 'note_date', 'amount', 'tax_amount', 'status')
     list_filter = ('status', 'company', 'supplier')
     search_fields = ('reference', 'supplier__name')
-    autocomplete_fields = ('company', 'supplier', 'invoice', 'currency', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source')
+    autocomplete_fields = ('company', 'supplier', 'invoice', 'currency')
+    readonly_fields = ('journal',)
 
 
 # =============================================================================
@@ -530,12 +566,12 @@ class CustomerCreditLimitAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.CustomerContract)
-class CustomerContractAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'customer', 'product', 'pricing_method', 'price_per_litre', 'valid_from', 'valid_to', 'status')
+class CustomerContractAdmin(DocAdmin):
+    list_display = ('reference', 'customer', 'product', 'pricing_method', 'price_per_litre',
+                    'valid_from', 'valid_to', 'status')
     list_filter = ('status', 'pricing_method', 'company')
     search_fields = ('reference', 'customer__name')
     autocomplete_fields = ('company', 'customer', 'product', 'currency')
-    readonly_fields = ('reference',)
 
 
 @admin.register(m.MarketPrice)
@@ -548,31 +584,30 @@ class MarketPriceAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.SalesQuotation)
-class SalesQuotationAdmin(admin.ModelAdmin):
+class SalesQuotationAdmin(DocAdmin):
     list_display = ('reference', 'customer', 'product', 'quantity', 'quote_date', 'selling_price', 'status')
     list_filter = ('status', 'pricing_method', 'company')
     search_fields = ('reference', 'customer__name')
     autocomplete_fields = ('company', 'customer', 'product', 'currency')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source')
     date_hierarchy = 'quote_date'
 
 
 class SalesOrderLineInline(admin.TabularInline):
     model = m.SalesOrderLine
     extra = 0
-    fields = ('product', 'quantity', 'pricing_method', 'unit_price', 'cost_per_litre',
-              'margin_pct', 'delivered_quantity', 'invoiced_quantity', 'tax_amount', 'line_total')
+    fields = ('product', 'quantity', 'pricing_method', 'unit_price', 'cost_per_litre', 'base_price',
+              'premium', 'margin_pct', 'delivered_quantity', 'invoiced_quantity', 'tax_amount', 'line_total')
     readonly_fields = ('margin_pct', 'tax_amount', 'line_total', 'delivered_quantity', 'invoiced_quantity')
     autocomplete_fields = ('product',)
 
 
 @admin.register(m.SalesOrder)
-class SalesOrderAdmin(admin.ModelAdmin):
+class SalesOrderAdmin(DocAdmin):
     list_display = ('reference', 'customer', 'order_date', 'required_date', 'total', 'status')
     list_filter = ('status', 'company', 'customer')
     search_fields = ('reference', 'customer__name')
     autocomplete_fields = ('company', 'customer', 'contract', 'quotation', 'currency')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source', 'subtotal', 'tax_total', 'total')
+    readonly_fields = ('subtotal', 'tax_total', 'total')
     inlines = (SalesOrderLineInline,)
     date_hierarchy = 'order_date'
 
@@ -597,25 +632,24 @@ class SalesInvoiceLineInline(admin.TabularInline):
 
 
 @admin.register(m.SalesInvoice)
-class SalesInvoiceAdmin(admin.ModelAdmin):
+class SalesInvoiceAdmin(DocAdmin):
     list_display = ('reference', 'customer', 'invoice_date', 'total', 'amount_paid', 'amount_credited', 'status')
     list_filter = ('status', 'company', 'customer')
     search_fields = ('reference', 'customer__name')
-    autocomplete_fields = ('company', 'customer', 'sales_order', 'currency', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source', 'subtotal', 'tax_total', 'total',
-                       'functional_total', 'amount_paid', 'amount_credited')
+    autocomplete_fields = ('company', 'customer', 'sales_order', 'currency')
+    readonly_fields = ('subtotal', 'tax_total', 'total', 'functional_total', 'amount_paid',
+                       'amount_credited', 'journal')
     inlines = (SalesInvoiceLineInline,)
     date_hierarchy = 'invoice_date'
 
 
 @admin.register(m.SalesCreditNote)
-class SalesCreditNoteAdmin(admin.ModelAdmin):
+class SalesCreditNoteAdmin(DocAdmin):
     list_display = ('reference', 'invoice', 'product', 'note_date', 'quantity', 'unit_price', 'total', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'reason')
-    autocomplete_fields = ('company', 'invoice', 'shipment', 'product', 'restock_tank', 'currency', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source',
-                       'subtotal', 'tax_total', 'total')
+    autocomplete_fields = ('company', 'invoice', 'shipment', 'product', 'restock_tank', 'currency')
+    readonly_fields = ('subtotal', 'tax_total', 'total', 'journal')
 
 
 # =============================================================================
@@ -693,12 +727,11 @@ class TransporterAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.TransporterContract)
-class TransporterContractAdmin(admin.ModelAdmin):
+class TransporterContractAdmin(DocAdmin):
     list_display = ('reference', 'transporter', 'start_date', 'end_date', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'transporter__name')
     autocomplete_fields = ('company', 'transporter')
-    readonly_fields = ('reference',)
 
 
 @admin.register(m.TransporterRate)
@@ -719,25 +752,26 @@ class TransporterVehicleAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.TransportBooking)
-class TransportBookingAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'transporter', 'booking_date', 'quantity', 'rate_basis', 'total_charge', 'status')
+class TransportBookingAdmin(DocAdmin):
+    list_display = ('reference', 'transporter', 'booking_date', 'shipment', 'purchase_order', 'quantity',
+                    'rate_basis', 'total_charge', 'advance_paid', 'status')
     list_filter = ('status', 'rate_basis', 'company', 'transporter')
-    search_fields = ('reference', 'origin', 'destination', 'driver_name')
-    autocomplete_fields = ('company', 'shipment', 'transporter', 'truck', 'trailer', 'product', 'currency')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source',
-                       'total_charge', 'advance_paid', 'balance_payable')
+    search_fields = ('reference', 'origin', 'destination', 'driver_name',
+                     'shipment__reference', 'purchase_order__reference')
+    autocomplete_fields = ('company', 'shipment', 'purchase_order', 'goods_receipt', 'transporter',
+                           'truck', 'trailer', 'product', 'currency')
+    readonly_fields = ('total_charge', 'advance_paid', 'balance_payable')
     date_hierarchy = 'booking_date'
 
 
 @admin.register(m.TransporterInvoice)
-class TransporterInvoiceAdmin(admin.ModelAdmin):
+class TransporterInvoiceAdmin(DocAdmin):
     list_display = ('reference', 'transporter', 'invoice_no', 'invoice_date', 'total', 'amount_paid', 'status')
     list_filter = ('status', 'company', 'transporter')
     search_fields = ('reference', 'invoice_no', 'transporter__name')
-    autocomplete_fields = ('company', 'transporter', 'booking', 'currency', 'expense')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source',
-                       'subtotal', 'tax_total', 'total', 'functional_total',
-                       'amount_paid', 'amount_credited')
+    autocomplete_fields = ('company', 'transporter', 'booking', 'currency')
+    readonly_fields = ('subtotal', 'tax_total', 'total', 'functional_total',
+                       'amount_paid', 'amount_credited', 'expense')
     date_hierarchy = 'invoice_date'
 
 
@@ -759,17 +793,25 @@ class ShipmentStageInline(admin.TabularInline):
     autocomplete_fields = ('company',)
 
 
+class ShipmentPositionInline(admin.TabularInline):
+    model = m.ShipmentPosition
+    extra = 0
+    fields = ('recorded_at', 'location', 'latitude', 'longitude', 'source', 'notes')
+    autocomplete_fields = ()
+
+
 @admin.register(m.Shipment)
-class ShipmentAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'product', 'customer', 'supplier', 'loading_date', 'loading_quantity',
-                    'truck_ownership', 'status')
-    list_filter = ('status', 'truck_ownership', 'company', 'product')
-    search_fields = ('reference', 'origin', 'destination', 'customer__name', 'supplier__name')
+class ShipmentAdmin(DocAdmin):
+    list_display = ('reference', 'shipment_type', 'supply_source', 'product', 'customer', 'supplier',
+                    'loading_date', 'loading_quantity', 'truck_ownership', 'priority', 'status')
+    list_filter = ('status', 'shipment_type', 'supply_source', 'truck_ownership', 'priority',
+                   'company', 'product')
+    search_fields = ('reference', 'origin', 'destination', 'consignee', 'customer__name', 'supplier__name')
     autocomplete_fields = ('company', 'customer', 'supplier', 'purchase_order', 'sales_order', 'product',
                            'depot', 'loading_tank', 'vehicle', 'trailer', 'driver', 'transporter',
                            'hired_truck', 'border_crossing', 'currency', 'intercompany_transaction')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source', 'stock_issued')
-    inlines = (ShipmentLineInline, ShipmentStageInline)
+    readonly_fields = ('stock_issued',)
+    inlines = (ShipmentLineInline, ShipmentStageInline, ShipmentPositionInline)
     date_hierarchy = 'loading_date'
 
 
@@ -779,6 +821,15 @@ class ShipmentStageAdmin(admin.ModelAdmin):
     list_filter = ('stage', 'company')
     search_fields = ('shipment__reference', 'location')
     autocomplete_fields = ('company', 'shipment')
+
+
+@admin.register(m.ShipmentPosition)
+class ShipmentPositionAdmin(admin.ModelAdmin):
+    list_display = ('shipment', 'recorded_at', 'location', 'latitude', 'longitude', 'source')
+    list_filter = ('source', 'company')
+    search_fields = ('shipment__reference', 'location', 'notes')
+    autocomplete_fields = ('company', 'shipment')
+    date_hierarchy = 'recorded_at'
 
 
 @admin.register(m.ShipmentStatusHistory)
@@ -799,14 +850,14 @@ class ShipmentDocumentAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.ShipmentDelivery)
-class ShipmentDeliveryAdmin(admin.ModelAdmin):
+class ShipmentDeliveryAdmin(DocAdmin):
     list_display = ('reference', 'shipment', 'delivery_date', 'delivered_quantity',
-                    'is_final', 'shortage_litres', 'status')
+                    'is_final', 'shortage_litres', 'shortage_pct', 'status')
     list_filter = ('status', 'is_final', 'company')
-    search_fields = ('reference', 'received_by', 'notes')
-    autocomplete_fields = ('company', 'shipment', 'journal')
-    readonly_fields = ('reference', 'remaining_before', 'shortage_litres', 'shortage_pct',
-                       'cogs_value', 'loss_value')
+    search_fields = ('reference', 'received_by', 'delivery_note_no', 'notes', 'shipment__reference')
+    autocomplete_fields = ('company', 'shipment')
+    readonly_fields = ('remaining_before', 'shortage_litres', 'shortage_pct',
+                       'cogs_value', 'loss_value', 'journal')
     date_hierarchy = 'delivery_date'
 
 
@@ -825,6 +876,32 @@ class ShipmentCostSheetAdmin(ReadOnlyAdmin):
     list_filter = ('is_final', 'is_provisional', 'company')
     search_fields = ('shipment__reference', 'notes')
     autocomplete_fields = ('company', 'shipment', 'created_by')
+    date_hierarchy = 'created_at'
+
+
+# ----------------------------------------------------------------------------- trip advances
+class TripAdvanceLineInline(admin.TabularInline):
+    model = m.TripAdvanceLine
+    extra = 0
+    fields = ('category', 'description', 'budget_amount', 'requested_amount', 'approved_amount',
+              'actual_amount', 'legal_basis', 'issuing_authority', 'receipt_no', 'expense')
+    readonly_fields = ('expense',)
+    autocomplete_fields = ('category',)
+
+
+@admin.register(m.TripAdvance)
+class TripAdvanceAdmin(DocAdmin):
+    list_display = ('reference', 'shipment', 'recipient', 'recipient_name', 'payment_method',
+                    'paid_amount', 'paid_at', 'returned_amount', 'status')
+    list_filter = ('status', 'payment_method', 'company')
+    search_fields = ('reference', 'shipment__reference', 'recipient_name', 'recipient_phone',
+                     'recipient__full_name', 'payment_reference')
+    autocomplete_fields = ('company', 'shipment', 'currency', 'recipient', 'bank_account')
+    readonly_fields = ('paid_amount', 'paid_at', 'paid_by',
+                       'reconciled_by', 'reconciled_at',
+                       'reconciliation_approved_by', 'reconciliation_approved_at',
+                       'total', 'approved_total', 'actual_total', 'balance_to_return')
+    inlines = (TripAdvanceLineInline,)
     date_hierarchy = 'created_at'
 
 
@@ -847,12 +924,11 @@ class ComplianceRequirementAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.ExportDeclaration)
-class ExportDeclarationAdmin(admin.ModelAdmin):
+class ExportDeclarationAdmin(DocAdmin):
     list_display = ('reference', 'shipment', 'declaration_number', 'export_date', 'clearance_date', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference', 'declaration_number', 'customs_reference', 'customs_broker')
     autocomplete_fields = ('company', 'shipment', 'border_crossing')
-    readonly_fields = ('reference',)
     date_hierarchy = 'export_date'
 
 
@@ -875,15 +951,16 @@ class ExpenseCategoryAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.Expense)
-class ExpenseAdmin(admin.ModelAdmin):
-    list_display = ('reference', 'expense_date', 'category', 'description', 'amount', 'tax_amount',
-                    'payment_method', 'status')
-    list_filter = ('status', 'payment_method', 'truck_ownership', 'company', 'category')
-    search_fields = ('reference', 'description', 'payee', 'receipt_no')
-    autocomplete_fields = ('company', 'category', 'shipment', 'vehicle', 'supplier', 'transporter',
-                           'bank_account', 'account', 'currency', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source',
-                       'duplicate_key', 'amount_paid', 'functional_total')
+class ExpenseAdmin(DocAdmin):
+    list_display = ('reference', 'expense_date', 'category', 'description', 'shipment', 'amount',
+                    'tax_amount', 'payment_method', 'truck_ownership', 'internal_charge', 'status')
+    list_filter = ('status', 'payment_method', 'truck_ownership', 'internal_charge', 'company', 'category')
+    search_fields = ('reference', 'description', 'payee', 'receipt_no', 'shipment__reference')
+    autocomplete_fields = ('company', 'category', 'shipment', 'goods_receipt', 'trip_load', 'vehicle',
+                           'supplier', 'transporter', 'haulier_booking', 'bank_account', 'account',
+                           'currency')
+    readonly_fields = ('duplicate_key', 'amount_paid', 'functional_total', 'internal_charge',
+                       'deducted_amount', 'journal')
     date_hierarchy = 'expense_date'
 
 
@@ -933,13 +1010,13 @@ class BankTransactionAdmin(admin.ModelAdmin):
 
 
 @admin.register(m.BankReconciliation)
-class BankReconciliationAdmin(admin.ModelAdmin):
+class BankReconciliationAdmin(DocAdmin):
     list_display = ('reference', 'bank_account', 'statement_date', 'statement_balance',
                     'book_balance', 'difference', 'unmatched_count', 'status')
     list_filter = ('status', 'company', 'bank_account')
     search_fields = ('reference', 'notes')
     autocomplete_fields = ('company', 'bank_account')
-    readonly_fields = ('reference', 'book_balance', 'difference')
+    readonly_fields = ('book_balance', 'difference')
     date_hierarchy = 'statement_date'
 
 
@@ -951,16 +1028,14 @@ class PaymentAllocationInline(ImmutableInline):
 
 
 @admin.register(m.Payment)
-class PaymentAdmin(admin.ModelAdmin):
+class PaymentAdmin(DocAdmin):
     list_display = ('reference', 'payment_date', 'direction', 'party_type', 'amount',
                     'allocated_amount', 'method', 'status')
-    list_filter = ('status', 'direction', 'party_type', 'method', 'company')
+    list_filter = ('status', 'direction', 'party_type', 'method', 'purpose', 'company')
     search_fields = ('reference', 'narration', 'mpesa_reference', 'bank_reference', 'payer_phone', 'payee')
     autocomplete_fields = ('company', 'customer', 'supplier', 'transporter', 'bank_account',
-                           'booking', 'counter_account', 'currency', 'approved_by',
-                           'executed_by', 'journal')
-    readonly_fields = ('reference', 'exchange_rate', 'rate_date', 'rate_source',
-                       'allocated_amount', 'approved_by', 'approved_at', 'executed_by', 'journal')
+                           'booking', 'counter_account', 'currency')
+    readonly_fields = ('allocated_amount', 'approved_by', 'approved_at', 'executed_by', 'journal')
     inlines = (PaymentAllocationInline,)
     date_hierarchy = 'payment_date'
 
@@ -973,14 +1048,13 @@ class PaymentAllocationAdmin(ReadOnlyAdmin):
 
 
 @admin.register(m.FixedAsset)
-class FixedAssetAdmin(admin.ModelAdmin):
+class FixedAssetAdmin(DocAdmin):
     list_display = ('reference', 'name', 'category', 'acquisition_date', 'cost',
                     'accumulated_depreciation', 'net_book_value', 'status')
     list_filter = ('category', 'status', 'company')
     search_fields = ('reference', 'name', 'location')
     autocomplete_fields = ('company', 'vehicle', 'tank')
-    readonly_fields = ('reference', 'accumulated_depreciation',
-                       'disposal_proceeds', 'disposal_gain_loss', 'net_book_value')
+    readonly_fields = ('accumulated_depreciation', 'disposal_proceeds', 'disposal_gain_loss', 'net_book_value')
     date_hierarchy = 'acquisition_date'
 
 
@@ -998,19 +1072,19 @@ class AssetDepreciationAdmin(admin.ModelAdmin):
 @admin.register(m.Employee)
 class EmployeeAdmin(admin.ModelAdmin):
     list_display = ('code', 'full_name', 'job_title', 'department', 'hire_date',
-                    'basic_salary', 'currency', 'is_driver', 'status')
+                    'basic_salary', 'currency', 'is_driver', 'user', 'status')
     list_filter = ('status', 'is_driver', 'company')
-    search_fields = ('code', 'full_name', 'national_id', 'tax_number', 'bank_account')
-    autocomplete_fields = ('company', 'department', 'currency')
+    search_fields = ('code', 'full_name', 'national_id', 'tax_number', 'bank_account',
+                     'user__username')
+    autocomplete_fields = ('company', 'department', 'currency', 'user')
 
 
 @admin.register(m.LeaveRequest)
-class LeaveRequestAdmin(admin.ModelAdmin):
+class LeaveRequestAdmin(DocAdmin):
     list_display = ('reference', 'employee', 'leave_type', 'start_date', 'end_date', 'days', 'status')
     list_filter = ('leave_type', 'status', 'company')
     search_fields = ('reference', 'employee__full_name')
     autocomplete_fields = ('company', 'employee')
-    readonly_fields = ('reference',)
     date_hierarchy = 'start_date'
 
 
@@ -1032,14 +1106,13 @@ class PayslipInline(ImmutableInline):
 
 
 @admin.register(m.PayrollRun)
-class PayrollRunAdmin(admin.ModelAdmin):
+class PayrollRunAdmin(DocAdmin):
     list_display = ('reference', 'period_start', 'period_end', 'total_gross',
                     'total_deductions', 'total_net', 'total_employer_cost', 'status')
     list_filter = ('status', 'company')
     search_fields = ('reference',)
-    autocomplete_fields = ('company', 'journal')
-    readonly_fields = ('reference', 'total_gross', 'total_deductions',
-                       'total_net', 'total_employer_cost', 'journal')
+    autocomplete_fields = ('company',)
+    readonly_fields = ('total_gross', 'total_deductions', 'total_net', 'total_employer_cost', 'journal')
     inlines = (PayslipInline,)
     date_hierarchy = 'period_end'
 
