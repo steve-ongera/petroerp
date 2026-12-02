@@ -274,8 +274,28 @@ class PaymentAllocationSerializer(BaseSerializer):
         fields = '__all__'
 
 
-PaymentSerializer = make_serializer(m.Payment, computed=('unallocated_amount',),
-                                    extra={'allocations': PaymentAllocationSerializer(many=True, read_only=True)})
+_PaymentBase = make_serializer(m.Payment, computed=('unallocated_amount',),
+                               extra={'allocations': PaymentAllocationSerializer(many=True, read_only=True)})
+
+
+class PaymentSerializer(_PaymentBase):
+    """A payment, its bank account and its party must all belong to the same legal entity."""
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        get = lambda k: attrs[k] if k in attrs else getattr(self.instance, k, None)
+        co = get('company')
+        if co:
+            for field in ('bank_account', 'customer', 'supplier', 'transporter', 'booking'):
+                obj = get(field)
+                if obj and obj.company_id != co.id:
+                    raise serializers.ValidationError({
+                        field: f'{obj} belongs to {obj.company.code}, but this payment is for {co.code}. '
+                               'Switch to the correct company and try again.'})
+        return attrs
+
+
+
 SalesCreditNoteSerializer = make_serializer(m.SalesCreditNote)
 SupplierCreditNoteSerializer = make_serializer(m.SupplierCreditNote)
 FixedAssetSerializer = make_serializer(m.FixedAsset, computed=('net_book_value',))
