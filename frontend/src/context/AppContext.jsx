@@ -3,7 +3,13 @@
  *
  *   const { user, can, canAny, login, logout } = useAuth();
  *   const { activeCompany, setActiveCompany, companies, notify } = useApp();
- *   api.suppliers.list({ ...companyParams() })      // adds ?company=<active> when one is selected
+ *   api.suppliers.list({ ...companyParams() })      // adds ?company=<active>
+ *
+ * Active company (CHANGED):
+ *   - After sign-in a company is ALWAYS selected: the saved one if still allowed, else the user's first company.
+ *     A user with a single company never has to choose.
+ *   - The choice is pushed to services/api.js, which adds ?company=<id> to every create (POST) that has none.
+ *   - The Navbar shows it beside the role (e.g. "Group Administrator / DPK") and lets multi-company users switch.
  *
  * Access is ROLE based (the backend returns user.role = Role.code, or 'SUPERUSER' for a superuser without a role):
  *
@@ -11,13 +17,12 @@
  *   can([])                    -> Group Administrator only
  *   can(null | undefined)      -> any signed-in user
  *   can('procurement.edit')    -> legacy permission string: allowed for any signed-in user
- *                                 (action buttons are not restricted; page access is controlled by navigation.js)
  *
  * The Group Administrator / super user always passes.
  * `can()` only shapes the UI. The server enforces entity scoping and workflow rules.
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import api, { auth, errorMessage, setUnauthorizedHandler } from '../services/api';
+import api, { auth, errorMessage, setActiveCompanyId, setUnauthorizedHandler } from '../services/api';
 
 const Ctx = createContext(null);
 const COMPANY_KEY = 'petroerp.company';
@@ -43,8 +48,11 @@ export function AppProvider({ children }) {
   }, [dismissToast]);
 
   // ---------- session
-  const endSession = useCallback(() => { auth.logout(); setUser(null); setUnread(0); setStatus('anon'); }, []);
-  useEffect(() => { setUnauthorizedHandler(() => { setUser(null); setStatus('anon'); }); }, []);
+  const endSession = useCallback(() => {
+    auth.logout(); setUser(null); setUnread(0); setStatus('anon');
+    setActiveCompanyId(null);
+  }, []);
+  useEffect(() => { setUnauthorizedHandler(() => { setUser(null); setStatus('anon'); setActiveCompanyId(null); }); }, []);
 
   useEffect(() => {                                              // restore after a page reload
     if (status !== 'loading') return;
@@ -74,17 +82,24 @@ export function AppProvider({ children }) {
   // true when `can` passes for at least one entry (each entry is a role array, a legacy code, or null)
   const canAny = useCallback((list = []) => list.length === 0 || list.some((r) => can(r)), [can]);
 
-  // ---------- legal entity filter
-  const companies = user?.companies || [];
-  useEffect(() => {                                              // drop a stale selection (e.g. after switching user)
-    if (user && activeCompany && !companies.some((c) => String(c.id) === String(activeCompany))) {
-      setActive(''); sessionStorage.removeItem(COMPANY_KEY);
-    }
-  }, [user, companies, activeCompany]);
+  // ---------- legal entity (auto-picked)
+  const companies = useMemo(() => user?.companies || [], [user]);
+
   const setActiveCompany = useCallback((id) => {
-    setActive(id ? String(id) : '');
-    id ? sessionStorage.setItem(COMPANY_KEY, String(id)) : sessionStorage.removeItem(COMPANY_KEY);
+    const v = id ? String(id) : '';
+    setActive(v);
+    setActiveCompanyId(v);                                       // api.js is updated at once, not after the next render
+    v ? sessionStorage.setItem(COMPANY_KEY, v) : sessionStorage.removeItem(COMPANY_KEY);
   }, []);
+
+  // Always hold a valid company: keep the saved one if still allowed, otherwise take the user's first one.
+  useEffect(() => {
+    if (!user || !companies.length) return;
+    const valid = activeCompany && companies.some((c) => String(c.id) === String(activeCompany));
+    if (valid) { setActiveCompanyId(activeCompany); return; }
+    setActiveCompany(companies[0].id);
+  }, [user, companies, activeCompany, setActiveCompany]);
+
   const companyParams = useCallback(() => (activeCompany ? { company: activeCompany } : {}), [activeCompany]);
   const activeCompanyObj = companies.find((c) => String(c.id) === String(activeCompany)) || null;
 

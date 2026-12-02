@@ -35,7 +35,7 @@ from . import services as svc
 from . import landed
 from . import shipment_extras as sx
 from . import tank_stock
-
+from . import settlement as stl
 
 ROUTES = []          # (prefix, viewset) pairs consumed by api/urls.py
 D0 = m.D0
@@ -1137,6 +1137,17 @@ class ShipmentViewSet(make_viewset(m.Shipment,
             title, cols, rows = svc.financials_table(d)
             return table_response(request, {'title': title, 'columns': cols, 'rows': rows})
         return Response(d)
+
+    @action(detail=True, methods=['get'])
+    def settlement(self, request, pk=None):
+        """Invoices, cash, journals and accounts behind this shipment. ?export=xlsx for the Excel workbook."""
+        sh = self.get_object()
+        data = stl.shipment_settlement(sh)
+        if request.query_params.get('export') == 'xlsx':
+            return file_response(stl.settlement_xlsx(data),
+                                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                                 f'Settlement_{sh.reference}.xlsx')
+        return Response(data)
 
     @action(detail=True, methods=['post'], url_path='import-po-costs')
     def import_po_costs(self, request, pk=None):

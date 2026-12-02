@@ -1,12 +1,13 @@
 /**
  * Shipment detail - the operations cockpit.
  *
- * Tabs: Overview | Loading | Tracking | Documents | Trip Expenses | Delivery | Financial Summary | Activity Log
+ * Tabs: Overview | Loading | Tracking | Documents | Trip Expenses | Delivery | Financial Summary | Invoices & Ledger | Activity Log
  *
  * Endpoints used:
  *   /shipments/:id/ (detail + lines)         PUT = edit header + replace lines (DRAFT only) | DELETE = delete a DRAFT
  *   /shipments/:id/submit/  update-status/  record-loading/  record-delivery/  cost/  cost-sheets/  fuel/
  *   /shipments/:id/financials/               money statement (revenue, fuel, extra costs, trip, profit); ?export=xlsx
+ *   /shipments/:id/settlement/               invoices, cash, journals and accounts behind the shipment; ?export=xlsx
  *   /shipments/:id/import-po-costs/          turns the purchase order's estimated costs into DRAFT expenses
  *   /shipments/:id/compliance/               vehicle / driver / truck readiness checklist
  *   /shipments/:id/timeline/  history/       status history and audit trail
@@ -26,6 +27,9 @@
  * Money rule: the Financial Summary tab shows every amount in the shipment currency and in the entity currency.
  * Estimated purchase order costs (customs, transport, road use) only become real shipment costs once they are posted
  * as expenses, approved and posted in Expenses.
+ *
+ * Invoices & Ledger tab (read only): the sales / supplier / haulier invoices, cash, journals (debit and credit) and
+ * account totals behind the shipment, with PDF (QR code) and Excel downloads. See components/ShipmentSettlementTab.jsx.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -35,6 +39,7 @@ import Modal from '../../components/Modal';
 import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import ShipmentTrackingTab from '../../components/ShipmentTrackingTab';
+import ShipmentSettlementTab from '../../components/ShipmentSettlementTab';
 import { ChangeTankModal } from '../../components/TankSource';
 
 const TABS = [
@@ -45,6 +50,7 @@ const TABS = [
   { key: 'trip', label: 'Trip Expenses', icon: 'bi-wallet2' },
   { key: 'delivery', label: 'Delivery', icon: 'bi-geo-alt' },
   { key: 'financial', label: 'Financial Summary', icon: 'bi-calculator' },
+  { key: 'settlement', label: 'Invoices & Ledger', icon: 'bi-journal-text' },
   { key: 'activity', label: 'Activity Log', icon: 'bi-clock-history' },
 ];
 
@@ -394,6 +400,7 @@ export default function ShipmentDetail() {
         <FinancialTab shipment={s} sheets={sheets} advances={advances} expenses={expenses} onChanged={load}
                       canFinalize={can('costing.finalize')} canEdit={canWork} />
       )}
+      {tab === 'settlement' && <ShipmentSettlementTab shipment={s} />}
       {tab === 'activity' && <ActivityTab timeline={timeline} audit={audit} />}
 
       {showTransition && (

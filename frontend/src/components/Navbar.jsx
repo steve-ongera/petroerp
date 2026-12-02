@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
-import { useAuth } from '../context/AppContext';
+import { useApp, useAuth } from '../context/AppContext';
 import { flatNav } from '../navigation';
 import { initials } from './Sidebar';
 
@@ -13,6 +13,7 @@ const segLabel = (seg) => (/^\d+$/.test(seg) || seg.length > 20 ? `#${seg.slice(
 
 export default function Navbar({ onToggleSidebar, unread = 0 }) {
   const { can, user, logout } = useAuth();
+  const { companies, activeCompanyObj, setActiveCompany } = useApp();
   const navigate = useNavigate();
   const { pathname } = useLocation();
 
@@ -96,6 +97,8 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
 
   const displayName = user?.full_name || user?.name || user?.username || 'Account';
   const role = user?.role_name || user?.role || '';
+  // "Group Administrator / DPK": the role followed by the legal entity every new record will be created in
+  const roleLabel = [role, activeCompanyObj?.code].filter(Boolean).join(' / ');
 
   return (
     <header className="app-navbar">
@@ -205,7 +208,7 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
             <span className="app-navbar__avatar">{initials(displayName)}</span>
             <span className="app-navbar__user-info">
               <strong>{displayName}</strong>
-              {role && <small>{role}</small>}
+              {roleLabel && <small>{roleLabel}</small>}
             </span>
             <i className="bi bi-chevron-down" style={{ fontSize: '0.7rem' }} aria-hidden="true" />
           </button>
@@ -214,7 +217,19 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
             <div className="app-navbar__dropdown app-navbar__profile-menu" style={{ width: '14.5rem' }} role="menu">
               <div className="app-navbar__profile-menu-head">
                 <strong>{displayName}</strong>
-                {role && <small>{role}</small>}
+                {companies.length > 1 ? (
+                  <select
+                    className="form-select form-select-sm mt-1"
+                    aria-label="Active legal entity"
+                    value={activeCompanyObj?.id ?? ''}
+                    onChange={(e) => setActiveCompany(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {companies.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
+                  </select>
+                ) : (
+                  roleLabel && <small>{roleLabel}</small>
+                )}
               </div>
               <div className="app-navbar__profile-menu-divider" />
               <Link to="/profile" className="app-navbar__profile-menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>

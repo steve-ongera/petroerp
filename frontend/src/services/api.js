@@ -8,6 +8,9 @@
  *    use errorMessage(err) to show them.
  *  - The server is the only authority for permissions, entity access, calculations and postings.
  *    Nothing here calculates money.
+ *  - ACTIVE COMPANY (new): AppContext calls setActiveCompanyId(). Every record CREATE (POST to /<resource>/)
+ *    that carries no ?company= gets the active company added, so the server never has to guess the legal entity.
+ *    GETs and action endpoints are NOT touched, so lists and detail pages behave exactly as before.
  *
  *  Usage
  *      import api from '../services/api';
@@ -21,6 +24,7 @@
 
 const BASE = (import.meta.env?.VITE_API_URL || 'http://localhost:8000/api').replace(/\/+$/, '');
 const REFRESH_KEY = 'petroerp.refresh';
+const COMPANY_KEY = 'petroerp.company';
 
 // ------------------------------------------------------------------ session
 let accessToken = null;
@@ -35,6 +39,14 @@ const setTokens = ({ access, refresh }) => {
   if (refresh) store()?.setItem(REFRESH_KEY, refresh);
 };
 const clearTokens = () => { accessToken = null; store()?.removeItem(REFRESH_KEY); };
+
+// ------------------------------------------------------------------ active legal entity
+// Starts from the saved choice so a page reload never sends a create without a company.
+let activeCompanyId = store()?.getItem(COMPANY_KEY) || null;
+/** Called by AppContext whenever the active company changes (null = none). */
+export const setActiveCompanyId = (id) => { activeCompanyId = id ? String(id) : null; };
+/** POST to a plain collection URL such as /payments/ (not /auth/..., not /stock/transfer/, not /x/1/action/). */
+const isCreate = (method, path) => method === 'POST' && /^\/[a-z-]+\/$/.test(path) && !path.startsWith('/auth');
 
 export class ApiError extends Error {
   constructor(status, data) {
@@ -95,9 +107,14 @@ async function request(method, path, { params, body, blob = false, auth = true, 
   else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
   if (auth && accessToken) headers.Authorization = `Bearer ${accessToken}`;
 
+  // A create with no ?company= takes the active legal entity (the server fills it only when the body has none).
+  const query = isCreate(method, path) && activeCompanyId && params?.company === undefined
+    ? { ...params, company: activeCompanyId }
+    : params;
+
   let res;
   try {
-    res = await fetch(`${BASE}${path}${qs(params)}`, { method, headers, body: payload });
+    res = await fetch(`${BASE}${path}${qs(query)}`, { method, headers, body: payload });
   } catch {
     throw new ApiError(0, { detail: 'Cannot reach the server. Check your connection.' });
   }
@@ -431,6 +448,8 @@ const shipments = {
   timeline: (id) => get(`/shipments/${id}/timeline/`),
   financials: (id) => get(`/shipments/${id}/financials/`),
   exportFinancials: (id, fmt = 'xlsx') => download(`/shipments/${id}/financials/`, { export: fmt }),
+  settlement: (id) => get(`/shipments/${id}/settlement/`),
+  exportSettlement: (id) => download(`/shipments/${id}/settlement/`, { export: 'xlsx' }),
   /** Creates DRAFT expenses from the linked purchase order's estimated costs (once each). */
   importPoCosts: (id) => post(`/shipments/${id}/import-po-costs/`),
   /** Own-truck transport charge on a shipment. body: { amount, currency?, expense_date, description? } */
