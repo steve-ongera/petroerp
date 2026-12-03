@@ -11,6 +11,9 @@
  *  - ACTIVE COMPANY (new): AppContext calls setActiveCompanyId(). Every record CREATE (POST to /<resource>/)
  *    that carries no ?company= gets the active company added, so the server never has to guess the legal entity.
  *    GETs and action endpoints are NOT touched, so lists and detail pages behave exactly as before.
+ *  - TRIP JOURNEY (new): after every successful write (POST / PUT / PATCH / DELETE) the window event
+ *    'journey:refresh' is fired. components/TripJourney.jsx listens to it to notice a finished step and offer the next page.
+ *    Nothing else listens to it, so it has no effect on the pages.
  *
  *  Usage
  *      import api from '../services/api';
@@ -130,6 +133,13 @@ async function request(method, path, { params, body, blob = false, auth = true, 
     try { data = await res.json(); } catch { /* non-JSON error body */ }
     throw new ApiError(res.status, data);
   }
+
+  // Something was saved: tell the trip journey so it can check whether a step was finished.
+  // (The report preview endpoints are POSTs that only read, so blob downloads are skipped.)
+  if (method !== 'GET' && !blob && auth && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('journey:refresh'));
+  }
+
   if (blob) {
     const cd = res.headers.get('Content-Disposition') || '';
     const filename = /filename="?([^";]+)"?/i.exec(cd)?.[1] || 'download';

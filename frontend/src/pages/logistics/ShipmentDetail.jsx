@@ -2,6 +2,7 @@
  * Shipment detail - the operations cockpit.
  *
  * Tabs: Overview | Loading | Tracking | Documents | Trip Expenses | Delivery | Financial Summary | Invoices & Ledger | Activity Log
+ * A tab can be opened from a link: /logistics/shipments/:id?tab=delivery  (the trip journey uses this).
  *
  * Endpoints used:
  *   /shipments/:id/ (detail + lines)         PUT = edit header + replace lines (DRAFT only) | DELETE = delete a DRAFT
@@ -28,11 +29,15 @@
  * Estimated purchase order costs (customs, transport, road use) only become real shipment costs once they are posted
  * as expenses, approved and posted in Expenses.
  *
+ * Hired truck: the Financial Summary starts with "what we pay the haulier" (hire charge less the costs taken out).
+ *
  * Invoices & Ledger tab (read only): the sales / supplier / haulier invoices, cash, journals (debit and credit) and
  * account totals behind the shipment, with PDF (QR code) and Excel downloads. See components/ShipmentSettlementTab.jsx.
+ *
+ * Trip journey: opening a shipment makes it the trip being followed (setJourney), see components/TripJourney.jsx.
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import Modal from '../../components/Modal';
@@ -40,6 +45,8 @@ import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import ShipmentTrackingTab from '../../components/ShipmentTrackingTab';
 import ShipmentSettlementTab from '../../components/ShipmentSettlementTab';
+import HiredTruckNet from '../../components/HiredTruckNet';
+import { setJourney } from '../../components/TripJourney';
 import { ChangeTankModal } from '../../components/TankSource';
 
 const TABS = [
@@ -190,6 +197,7 @@ export default function ShipmentDetail() {
   const navigate = useNavigate();
   const { can, user } = useAuth();
   const { notify } = useApp();
+  const [searchParams] = useSearchParams();
   const [s, setS] = useState(null);
   const [lines, setLines] = useState([]);
   const [timeline, setTimeline] = useState([]);
@@ -211,6 +219,12 @@ export default function ShipmentDetail() {
   const [showTank, setShowTank] = useState(false);
   const [directLoad, setDirectLoad] = useState(null);   // goods receipt the server made at dispatch
 
+  // open the tab named in the link (?tab=delivery), used by the trip journey
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t && TABS.some((x) => x.key === t)) setTab(t);
+  }, [searchParams]);
+
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
@@ -229,6 +243,7 @@ export default function ShipmentDetail() {
         detail.vehicle ? api.vehicleMaintenance.listAll({ vehicle: detail.vehicle, ordering: '-maintenance_date' }).catch(() => []) : Promise.resolve([]),
       ]);
       setS(detail);
+      setJourney({ shipment: detail.id, po: detail.purchase_order, so: detail.sales_order });   // this is the trip being followed
       setLines(detail.lines || []);
       setTimeline(tl || []);
       setAudit(hist || []);
@@ -2561,6 +2576,8 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
       {shipment.truck_ownership === 'OWNED' && shipment.vehicle && (
         <OwnTruckSection shipment={shipment} expenses={expenses} onChanged={onChanged} canEdit={canEdit} />
       )}
+
+      {shipment.truck_ownership === 'HIRED' && <HiredTruckNet shipment={shipment} expenses={expenses} />}
 
       <MoneyStatement shipment={shipment} expenses={expenses} advances={advances} onChanged={onChanged} canEdit={canEdit} />
 

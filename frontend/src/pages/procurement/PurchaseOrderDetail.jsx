@@ -24,6 +24,8 @@
  * Additional estimated costs (transport, customs, road use, other) are captured as editable rows after the lines.
  * The server returns `landed_cost` (product subtotal + costs, per litre, per line). These are estimates: they are
  * not posted. Actual costs are added on each received load, and those do change the stock value.
+ *
+ * Trip journey: creating a PO starts a new trip (startJourney), see components/TripJourney.jsx.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -33,6 +35,7 @@ import Modal from '../../components/Modal';
 import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import { SectionHeader, SectionBody, KV, EmptyState } from '../../components/PageSection';
+import { startJourney } from '../../components/TripJourney';
 import { poStatusPill } from './PurchaseOrders';
 import { litres as fmtLitres, perLitre as fmtPerLitre } from '../../components/LandedCosts';
 
@@ -232,6 +235,7 @@ function POForm({ po, onSaved, onCancel }) {
         ['expected_loading_date', 'loading_depot', 'currency'].forEach((k) => { if (!body[k]) delete body[k]; });
         if (requisition) body.requisition = Number(requisition);
         const created = await api.purchaseOrders.create(body);
+        startJourney({ po: created.id });   // a new purchase order starts a new trip
         notify('Purchase order created.', 'success');
         onSaved(created);
       }
