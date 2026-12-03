@@ -11,6 +11,13 @@
  * - Back / Continue buttons, clickable finished steps, and swipe left / right on phones (via HandCoach).
  * - A pointing hand shows the next button to press (HandCoach). Tips can be turned off and on.
  *
+ * Compact + draggable:
+ * - One slim row: grip | trip + step | step dots (current one labelled) | icon buttons. Progress is a 3px line at the bottom.
+ * - Drag the grip to float the bar anywhere; double-click the grip (or the pin button, or Escape) docks it back.
+ *   Arrow keys on the focused grip nudge it (Shift = bigger steps).
+ * - The minimise button folds it to a small pill: trip, "3/9 · Shipment" and Continue.
+ * - Position and minimised state are kept in this browser (petroerp.journey.ui) and re-fitted on window resize.
+ *
  * Mount once, inside the router, in AppLayout above the page content:   <TripJourney />
  * Start or follow a trip from any page:   setJourney({ po: id })   setJourney({ shipment: id, po, so })
  * Refresh is triggered by window event 'journey:refresh' (api.js fires it after every successful POST/PUT/PATCH/DELETE).
@@ -46,6 +53,25 @@ export const setJourney = (patch) => {
 };
 /** A brand new trip: forget the previous one. */
 export const startJourney = (first) => setJourney({ po: null, so: null, shipment: null, ...first });
+
+/* ---------------------------------------------------------------- bar position / size (this browser only) */
+const UI_KEY = 'petroerp.journey.ui';
+const readUi = () => {
+  try {
+    const u = JSON.parse(localStorage.getItem(UI_KEY)) || {};
+    return { pos: u.pos && Number.isFinite(u.pos.x) && Number.isFinite(u.pos.y) ? u.pos : null, mini: !!u.mini };
+  } catch { return { pos: null, mini: false }; }
+};
+const saveUi = (u) => { try { localStorage.setItem(UI_KEY, JSON.stringify(u)); } catch { /* ignore */ } };
+const EDGE = 6;
+const clampPos = (x, y, el) => {
+  const w = el?.offsetWidth || 320;
+  const h = el?.offsetHeight || 44;
+  return {
+    x: Math.round(Math.min(Math.max(EDGE, x), Math.max(EDGE, window.innerWidth - w - EDGE))),
+    y: Math.round(Math.min(Math.max(EDGE, y), Math.max(EDGE, window.innerHeight - h - EDGE))),
+  };
+};
 
 /* ---------------------------------------------------------------- step logic */
 const ORDER = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED', 'DISPATCHED', 'IN_TRANSIT',
@@ -257,6 +283,14 @@ export default function TripJourney() {
   const [endedAt, setEndedAt] = useState(null);    // page where the user pressed End (do not auto-restart there)
   const seen = useRef(null);                       // key of the step we were on
 
+  /* position + minimised state */
+  const [ui, setUi] = useState(readUi);            // { pos: {x,y} | null (docked), mini: bool }
+  const cardRef = useRef(null);
+  const drag = useRef(null);
+  const updateUi = useCallback((patch) => {
+    setUi((u) => { const n = { ...u, ...patch }; saveUi(n); return n; });
+  }, []);
+
   const here = `${location.pathname}${location.search}`;
   const go = useCallback((to) => { if (to && to !== here) navigate(to); }, [navigate, here]);
 
@@ -295,14 +329,69 @@ export default function TripJourney() {
     return () => clearTimeout(t);
   }, [auto, here, go]);
 
-  // keep the current step visible in the scrolling chip row (phones)
+  // keep the current step visible in the scrolling dot row
   const stepsRef = useRef(null);
   useEffect(() => {
     const box = stepsRef.current;
     const el = box?.querySelector('[data-state="current"]');
     if (!box || !el) return;
-    box.scrollTo({ left: Math.max(0, el.offsetLeft - box.clientWidth / 2 + el.clientWidth / 2), behavior: 'smooth' });
-  }, [current?.key, currentIndex, ctx.po, ctx.shipment]);
+    const left = el.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft;
+    box.scrollTo({ left: Math.max(0, left - box.clientWidth / 2 + el.clientWidth / 2), behavior: 'smooth' });
+  }, [current?.key, currentIndex, ctx.po, ctx.shipment, ui.mini]);
+
+  // floating: stay inside the window when it is resized or the bar changes size
+  useEffect(() => {
+    if (!ui.pos) return undefined;
+    const fit = () => {
+      const el = cardRef.current;
+      if (!el || drag.current) return;
+      const p = clampPos(ui.pos.x, ui.pos.y, el);
+      if (p.x !== ui.pos.x || p.y !== ui.pos.y) updateUi({ pos: p });
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, [ui.pos, ui.mini, auto, currentIndex, updateUi]);
+
+  /* dragging (pointer events: mouse, pen and touch) */
+  const onGripDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const el = cardRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    drag.current = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top, moved: false };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+  const onGripMove = (e) => {
+    const d = drag.current;
+    if (!d) return;
+    const dx = e.clientX - d.sx;
+    const dy = e.clientY - d.sy;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;   // a click, not a drag
+    d.moved = true;
+    setUi((u) => ({ ...u, pos: clampPos(d.ox + dx, d.oy + dy, cardRef.current) }));
+  };
+  const onGripUp = (e) => {
+    const d = drag.current;
+    drag.current = null;
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    if (d?.moved) updateUi({ pos: clampPos(d.ox + e.clientX - d.sx, d.oy + e.clientY - d.sy, cardRef.current) });
+  };
+  const onGripKey = (e) => {
+    if (e.key === 'Escape' || e.key === 'Home') {
+      if (ui.pos) { e.preventDefault(); updateUi({ pos: null }); }
+      return;
+    }
+    const s = e.shiftKey ? 48 : 16;
+    const m = { ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, -s], ArrowDown: [0, s] }[e.key];
+    if (!m || !cardRef.current) return;
+    e.preventDefault();
+    const r = cardRef.current.getBoundingClientRect();
+    const base = ui.pos || { x: r.left, y: r.top };
+    updateUi({ pos: clampPos(base.x + m[0], base.y + m[1], cardRef.current) });
+  };
+  const dock = () => updateUi({ pos: null });
+  const toggleMini = () => updateUi({ mini: !ui.mini });
 
   // show on the New PO page even before a trip exists; otherwise only while a trip is followed
   const following = !!(ctx.po || ctx.shipment);
@@ -328,71 +417,112 @@ export default function TripJourney() {
   const doneCount = shown.filter((s) => s.done).length;
   const stepNo = current ? shown.indexOf(current) + 1 : total;
   const pct = total ? Math.round((doneCount / total) * 100) : 0;
+  const floating = !!ui.pos;
+  const sub = finished ? 'All steps done' : current ? `${stepNo}/${total} \u00b7 ${current.label}` : '';
 
   return (
     <>
-      <div className="journey">
-        <section className="journey-card" aria-label="Trip journey">
-          <div className="journey-top">
-            <div className="journey-id">
-              <span className="journey-id__icon" aria-hidden="true"><i className="bi bi-signpost-split"></i></span>
-              <div className="journey-id__text">
-                <strong className="journey-id__title">{title}</strong>
-                <span className="journey-id__sub">
-                  {finished ? 'Every step is done' : current ? `Step ${stepNo} of ${total} \u00b7 Next: ${current.label}` : ''}
-                </span>
+      <div
+        className={`journey${floating ? ' is-floating' : ''}${ui.mini ? ' is-mini' : ''}`}
+        style={floating ? { left: ui.pos.x, top: ui.pos.y } : undefined}
+      >
+        <section className="journey-card" ref={cardRef} aria-label="Trip journey">
+          <div className="journey-row">
+            <button
+              type="button"
+              className="journey-grip"
+              aria-label="Move the trip bar. Arrow keys move it, Escape docks it."
+              title={floating ? 'Drag to move \u00b7 double-click to dock' : 'Drag to move'}
+              onPointerDown={onGripDown}
+              onPointerMove={onGripMove}
+              onPointerUp={onGripUp}
+              onPointerCancel={onGripUp}
+              onDoubleClick={dock}
+              onKeyDown={onGripKey}
+            >
+              <i className="bi bi-grip-vertical" aria-hidden="true"></i>
+            </button>
+
+            <div className="journey-id" title={`${title}${sub ? ` \u2014 ${sub}` : ''}`}>
+              <strong className="journey-id__title">{title}</strong>
+              <span className="journey-id__sub">{sub}</span>
+            </div>
+
+            {!ui.mini && (
+              <div className="journey-steps" ref={stepsRef}>
+                {shown.map((s, i) => {
+                  const state = s.done ? 'done' : s === current ? 'current' : 'todo';
+                  return (
+                    <button key={s.key} type="button" className="journey-chip" data-state={state}
+                            disabled={state === 'todo'} onClick={() => go(s.to)}
+                            aria-current={state === 'current' ? 'step' : undefined}
+                            aria-label={`Step ${i + 1}: ${s.label}${s.done ? ' (done)' : ''}`}
+                            title={`${i + 1}. ${s.label}`}>
+                      <span className="journey-chip__num" aria-hidden="true">
+                        {s.done ? <i className="bi bi-check-lg"></i> : i + 1}
+                      </span>
+                      <span className="journey-chip__label">{s.label}</span>
+                    </button>
+                  );
+                })}
               </div>
-            </div>
+            )}
+
             <div className="journey-actions">
-              <button type="button" className="btn btn-sm btn-secondary" onClick={back} disabled={!prev}>
-                <i className="bi bi-arrow-left"></i><span className="journey-btn-label">Back</span>
-              </button>
-              <button type="button" className="btn btn-sm btn-primary" onClick={forward} disabled={!next}>
-                <span>Continue</span><i className="bi bi-arrow-right"></i>
-              </button>
-              <button type="button" className="btn btn-sm btn-secondary" onClick={toggleTips} aria-pressed={tips} title={tips ? 'Tips are on' : 'Tips are off'}>
-                <i className={`bi ${tips ? 'bi-lightbulb-fill' : 'bi-lightbulb'}`}></i>
-                <span className="journey-btn-label">{tips ? 'Tips on' : 'Tips off'}</span>
-              </button>
-              <button type="button" className="btn btn-sm btn-outline-danger" onClick={endTrip} title="Stop following this trip">
-                <i className="bi bi-x-lg"></i><span className="journey-btn-label">End</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="journey-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
-            <span style={{ width: `${pct}%` }} />
-          </div>
-
-          <div className="journey-steps" ref={stepsRef}>
-            {shown.map((s, i) => {
-              const state = s.done ? 'done' : s === current ? 'current' : 'todo';
-              return (
-                <button key={s.key} type="button" className="journey-chip" data-state={state}
-                        disabled={state === 'todo'} onClick={() => go(s.to)}
-                        aria-current={state === 'current' ? 'step' : undefined} title={s.label}>
-                  <span className="journey-chip__num" aria-hidden="true">
-                    {s.done ? <i className="bi bi-check-lg"></i> : i + 1}
-                  </span>
-                  <span className="journey-chip__label">{s.label}</span>
+              {!ui.mini && (
+                <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={back} disabled={!prev}
+                        title={prev ? `Back to ${prev.label}` : 'Back'} aria-label="Back">
+                  <i className="bi bi-arrow-left"></i>
                 </button>
-              );
-            })}
+              )}
+              <button type="button" className="btn btn-sm btn-primary journey-go" onClick={forward} disabled={!next}
+                      title={next ? `Go to ${next.label}` : 'Continue'}>
+                <span className="journey-go__label">Continue</span><i className="bi bi-arrow-right"></i>
+              </button>
+              {!ui.mini && (
+                <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={toggleTips}
+                        aria-pressed={tips} title={tips ? 'Tips are on' : 'Tips are off'} aria-label="Tips">
+                  <i className={`bi ${tips ? 'bi-lightbulb-fill' : 'bi-lightbulb'}`}></i>
+                </button>
+              )}
+              {floating && (
+                <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={dock}
+                        title="Dock under the navbar" aria-label="Dock">
+                  <i className="bi bi-pin-angle"></i>
+                </button>
+              )}
+              <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={toggleMini}
+                      aria-expanded={!ui.mini} title={ui.mini ? 'Show steps' : 'Minimise'}
+                      aria-label={ui.mini ? 'Show steps' : 'Minimise'}>
+                <i className={`bi ${ui.mini ? 'bi-arrows-angle-expand' : 'bi-arrows-angle-contract'}`}></i>
+              </button>
+              {!ui.mini && (
+                <button type="button" className="btn btn-sm btn-outline-danger journey-icon-btn" onClick={endTrip}
+                        title="Stop following this trip" aria-label="End trip">
+                  <i className="bi bi-x-lg"></i>
+                </button>
+              )}
+            </div>
           </div>
 
           {auto && (
             <div className="journey-auto" role="status">
               <span className="journey-auto__text">
                 <i className="bi bi-check-circle-fill" aria-hidden="true"></i>
-                Done. Opening <strong>{auto.label}</strong> in {Math.max(auto.secs, 0)}s
+                <span>Opening <strong>{auto.label}</strong> in {Math.max(auto.secs, 0)}s</span>
               </span>
               <span className="journey-auto__bar" aria-hidden="true"><span style={{ width: `${(Math.max(auto.secs, 0) / 4) * 100}%` }} /></span>
               <span className="journey-auto__btns">
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => { go(auto.to); setAuto(null); }}>Go now</button>
-                <button type="button" className="btn btn-sm btn-secondary" onClick={() => setAuto(null)}>Stay here</button>
+                <button type="button" className="btn btn-sm btn-secondary" onClick={() => setAuto(null)}>Stay</button>
               </span>
             </div>
           )}
+
+          <div className="journey-progress" role="progressbar" aria-label="Trip progress"
+               aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+            <span style={{ width: `${pct}%` }} />
+          </div>
         </section>
       </div>
 
