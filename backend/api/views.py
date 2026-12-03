@@ -31,6 +31,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 from . import models as m
 from . import serializers as sz
 from . import services as svc
+from . import shipment_payments as spay
 
 from . import landed
 from . import shipment_extras as sx
@@ -1161,6 +1162,19 @@ class ShipmentViewSet(make_viewset(m.Shipment,
             title, cols, rows = svc.financial_summary_table(res)
             return table_response(request, {'title': title, 'columns': cols, 'rows': rows})
         return Response(res)
+
+    @action(detail=True, methods=['get'])
+    def payables(self, request, pk=None):
+        """Everything still to be paid for this shipment (figures computed on the server)."""
+        return Response(spay.shipment_payables(self.get_object()))
+
+    @action(detail=True, methods=['post'], url_path='create-payments')
+    def create_payments(self, request, pk=None):
+        d = sz.ShipmentPaymentsIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        v = d.validated_data
+        made = spay.create_payments(self.get_object(), request.user, [dict(i) for i in v['items']], v['submit'])
+        return Response({'created': [p.reference for p in made]}, status=201)
 
 
 reg('shipment-status-history', m.ShipmentStatusHistory, readonly=True, filters_=('shipment',))
