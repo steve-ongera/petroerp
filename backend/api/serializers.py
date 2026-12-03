@@ -281,6 +281,11 @@ _PaymentBase = make_serializer(m.Payment, computed=('unallocated_amount',),
 class PaymentSerializer(_PaymentBase):
     """A payment, its bank account and its party must all belong to the same legal entity."""
 
+    executed_at = serializers.SerializerMethodField()
+
+    def get_executed_at(self, obj):
+        return obj.journal.posted_at if obj.journal_id else None
+
     def validate(self, attrs):
         attrs = super().validate(attrs)
         get = lambda k: attrs[k] if k in attrs else getattr(self.instance, k, None)
@@ -815,3 +820,19 @@ class TripAdvanceReconcileIn(serializers.Serializer):
     returned_amount = serializers.DecimalField(max_digits=18, decimal_places=2, required=False, default=0)
     return_reference = serializers.CharField(required=False, allow_blank=True)
     notes = serializers.CharField(required=False, allow_blank=True)
+
+
+
+
+class ShipmentPaymentItemIn(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=['PURCHASE_INVOICE', 'TRANSPORTER_INVOICE', 'EXPENSE'])
+    id = serializers.IntegerField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    bank_account = serializers.PrimaryKeyRelatedField(queryset=m.BankAccount.objects.all())
+    reference = serializers.CharField(required=False, allow_blank=True)
+    payment_date = serializers.DateField(required=False)
+
+
+class ShipmentPaymentsIn(serializers.Serializer):
+    items = ShipmentPaymentItemIn(many=True)
+    submit = serializers.BooleanField(required=False, default=False)

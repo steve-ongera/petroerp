@@ -466,6 +466,12 @@ const shipments = {
   ownTruckCharge: (id, b) => post(`/shipments/${id}/own-truck-charge/`, b),
   financialSummary: (params) => get('/shipments/financial-summary/', params),
   exportFinancialSummary: (params, fmt = 'xlsx') => download('/shipments/financial-summary/', { ...params, export: fmt }),
+
+    /** Everything still to be paid for this shipment: { items, totals, notes, company }. */
+  payables: (id) => get(`/shipments/${id}/payables/`),
+  /** body: { submit, items: [{ kind, id, amount, bank_account, reference? }] } -> one draft payment per item. */
+  createPayments: (id, b) => post(`/shipments/${id}/create-payments/`, b),
+  
 };
 const shipmentStatusHistory = readOnly('shipment-status-history');
 const shipmentStages = crud('shipment-stages');

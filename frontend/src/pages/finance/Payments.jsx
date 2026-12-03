@@ -6,16 +6,19 @@
  * - POST /payments/:id/post/              { allocations:[{sales_invoice|purchase_invoice|transporter_invoice|expense, amount}] }
  * - POST /payments/:id/apply-advance/     allocate an existing unallocated advance
  * - POST /payments/:id/reverse/           { reason }
- * - GET  /payments/:id/suggest-matches/   M-Pesa/bank receipt ? likely invoices
+ * - GET  /payments/:id/suggest-matches/   M-Pesa/bank receipt -> likely invoices
  *
- * Segregation of duties enforced server-side: approver ? submitter, executor ? approver.
+ * Segregation of duties enforced server-side: approver != submitter, executor != approver.
  *
  * Paying a purchase invoice: "Pay purchase invoice" here, or "Pay" on Purchase invoices
  * (/finance/payments?invoice=ID). Picking the invoice autofills the form. A payment has no invoice field:
  * the invoice reference is kept in the narration, and Execute uses it to pre-select the invoice.
+ *
+ * Paying for a shipment: "New payment", then pick the shipment. api.shipments.payables() returns what is
+ * owed and api.shipments.createPayments() creates one payment per ticked line.
  * Paging is server-side (25 per page).
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
 import { useAccess } from '../../utils/access';
@@ -51,6 +54,8 @@ const fmtMoney = (n, c = '') => {
   const x = Number(n);
   return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
+
+const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
 
 /** True when the narration names this invoice reference (whole reference only). */
 const mentions = (text, ref) => !!ref && String(text || '').split(/[^A-Za-z0-9-]+/).includes(ref);
@@ -119,7 +124,7 @@ export default function Payments() {
       {/* ---------- Page header ---------- */}
       <div className="page-header">
         <div className="page-header__lead">
-          
+
           <div className="page-header__text">
             <h1 className="page-title">Payments</h1>
             <p className="page-subtitle">
@@ -229,7 +234,7 @@ export default function Payments() {
                 <thead>
                   <tr>
                     <th>Reference</th>
-                    <th>Date</th>
+                    <th>Date &amp; time</th>
                     <th>Direction</th>
                     <th>Party</th>
                     <th className="text-right">Amount</th>
@@ -243,7 +248,13 @@ export default function Payments() {
                     <tr key={r.id} style={{ cursor: r.status === 'DRAFT' ? 'pointer' : 'default' }}
                         onClick={() => { if (r.status === 'DRAFT' && can('payments.edit')) setEditing(r); }}>
                       <td className="cell-mono text-brand fw-600">{r.reference}</td>
-                      <td>{r.payment_date}</td>
+                      <td>
+                        {r.payment_date}
+                        <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}
+                             title={r.executed_at ? 'Time it was executed' : 'Time it was created'}>
+                          {fmtTime(r.executed_at || r.created_at)}
+                        </div>
+                      </td>
                       <td>
                         <span className={`status-pill ${r.direction === 'RECEIPT' ? 'status-pill--success' : 'status-pill--neutral'}`}>
                           {r.direction}
@@ -311,9 +322,9 @@ export default function Payments() {
           row={editing}
           companyParams={companyParams}
           onClose={() => setEditing(null)}
-          onSaved={(direction) => {
+          onSaved={(direction, message) => {
             setEditing(null); setActionError('');
-            notify(direction === 'PAYMENT' ? 'Saved as draft. Next: press Submit to send it for approval.' : 'Saved.', 'success');
+            notify(message || (direction === 'PAYMENT' ? 'Saved as draft. Next: press Submit to send it for approval.' : 'Saved.'), 'success');
             load();
           }}
         />
@@ -353,6 +364,10 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
+  const canPickShipment = isNew && !row.payInvoice && !row.invoiceId;
+  const [shipments, setShipments] = useState([]);
+  const [shipmentId, setShipmentId] = useState('');
+  const [ps, setPs] = useState({ busy: false, count: 0 });  // state of the shipment panel, for the footer
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
   const company = invoice?.company ?? row.company ?? companyParams().company;
@@ -372,6 +387,15 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
     ]).then(([b, c, s, t]) => { setBankAccounts(b); setCustomers(c); setSuppliers(s); setTransporters(t); })
       .catch((err) => setError(errorMessage(err)));
   }, [companyParams]);
+
+  // Shipments that can be paid for (new, manual payments only).
+  useEffect(() => {
+    if (!canPickShipment) return;
+    api.shipments.list({ ...companyParams(), ordering: '-id', page_size: 300 })
+      .then((r) => setShipments((r?.results || r || []).filter((s) => !['DRAFT', 'CANCELLED'].includes(s.status))))
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** Fill the form from a purchase invoice. keep = true leaves a saved draft's values alone. */
   const chooseInvoice = (inv, keep = false) => {
@@ -479,109 +503,140 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
       footer={
         <>
           <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" type="submit" form="paymentForm" disabled={busy || loadingData}>
-            <i className="bi bi-save"></i>
-            {busy ? 'Saving...' : 'Save'}
-          </button>
+          {shipmentId ? (
+            <button className="btn btn-primary" type="submit" form="shipPayForm" disabled={ps.busy || !ps.count}>
+              <i className="bi bi-save"></i>
+              {ps.busy ? 'Saving...' : `Create ${ps.count} payment${ps.count === 1 ? '' : 's'}`}
+            </button>
+          ) : (
+            <button className="btn btn-primary" type="submit" form="paymentForm" disabled={busy || loadingData}>
+              <i className="bi bi-save"></i>
+              {busy ? 'Saving...' : 'Save'}
+            </button>
+          )}
         </>
       }
     >
-      <form id="paymentForm" onSubmit={submit}>
-        {(row.payInvoice || row.invoiceId || form.direction === 'PAYMENT') && (
-          <>
-            <h6 className="modal-section-title"><i className="bi bi-receipt-cutoff" aria-hidden="true"></i>Purchase Invoice</h6>
-            <div className="form-grid">
-              <Field label="Invoice to pay" required={!!row.payInvoice} span>
-                <select
-                  className="form-select" value={invoice ? String(invoice.id) : ''} disabled={loadingData}
-                  onChange={(e) => chooseInvoice(invoices.find((i) => String(i.id) === e.target.value) || null)}
-                >
-                  <option value="">{loadingData ? 'Loading...' : ' none '}</option>
-                  {invoices.map((i) => (
-                    <option key={i.id} value={i.id}>
-                      {i.reference} · {i.supplier_label || i.supplier} · {i.supplier_invoice_no} · owes {fmtMoney(i.outstanding, i.currency)}
-                    </option>
-                  ))}
+      {canPickShipment && (
+        <div className="form-grid" style={{ marginBottom: 12 }}>
+          <Field label="Pay for a shipment (optional)" span>
+            <select className="form-select" value={shipmentId} onChange={(e) => setShipmentId(e.target.value)}>
+              <option value="">None: enter a single payment manually</option>
+              {shipments.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.reference} · {s.customer_label || '—'} · {s.destination || '—'} · {s.status.replace(/_/g, ' ')}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
+      )}
+
+      {shipmentId ? (
+        <ShipmentPayPanel
+          key={shipmentId}
+          shipmentId={shipmentId}
+          formId="shipPayForm"
+          onState={setPs}
+          onDone={(msg) => onSaved('PAYMENT', msg)}
+        />
+      ) : (
+        <form id="paymentForm" onSubmit={submit}>
+          {(row.payInvoice || row.invoiceId || form.direction === 'PAYMENT') && (
+            <>
+              <h6 className="modal-section-title"><i className="bi bi-receipt-cutoff" aria-hidden="true"></i>Purchase Invoice</h6>
+              <div className="form-grid">
+                <Field label="Invoice to pay" required={!!row.payInvoice} span>
+                  <select
+                    className="form-select" value={invoice ? String(invoice.id) : ''} disabled={loadingData}
+                    onChange={(e) => chooseInvoice(invoices.find((i) => String(i.id) === e.target.value) || null)}
+                  >
+                    <option value="">{loadingData ? 'Loading...' : '— none —'}</option>
+                    {invoices.map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.reference} · {i.supplier_label || i.supplier} · {i.supplier_invoice_no} · owes {fmtMoney(i.outstanding, i.currency)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              {!loadingData && !invoices.length && (
+                <p className="text-muted-soft">No posted purchase invoices have a balance to pay.</p>
+              )}
+              {invoice && (
+                <div className="alert alert-info mt-3 mb-0" role="status">
+                  <div>
+                    <strong>{invoice.reference}</strong> · due {invoice.due_date || '—'} · total {fmtMoney(invoice.total, invoice.currency)} ·{' '}
+                    paid {fmtMoney(invoice.amount_paid, invoice.currency)} · outstanding <strong>{fmtMoney(invoice.outstanding, invoice.currency)}</strong>
+                  </div>
+                </div>
+              )}
+              {pending.length > 0 && (
+                <div className="alert alert-danger mt-3 mb-0" role="alert">
+                  <span>
+                    Already being paid by {pending.map((p) => `${p.reference} (${fmtMoney(p.amount, p.currency)}, ${p.status.replace(/_/g, ' ')})`).join(', ')}.
+                    Check before saving so you do not pay twice.
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+
+          <h6 className="modal-section-title"><i className="bi bi-person-lines-fill" aria-hidden="true"></i>Party</h6>
+          <div className="form-grid">
+            <Field label="Direction" required>
+              <select className="form-select" value={form.direction} disabled={!!invoice}
+                      onChange={(e) => { const v = e.target.value; setForm((f) => ({ ...f, direction: v })); }}>
+                {DIRECTIONS.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </Field>
+            <Field label="Party type" required>
+              <select className="form-select" value={form.party_type} onChange={set('party_type')} disabled={!!invoice}>
+                {PARTY_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+            </Field>
+            {form.party_type === 'CUSTOMER' && (
+              <Field label="Customer" required err={fieldErr.customer} span>
+                <select className="form-select" value={form.customer} onChange={set('customer')} required>
+                  <option value="">—</option>
+                  {customers.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
                 </select>
               </Field>
-            </div>
-            {!loadingData && !invoices.length && (
-              <p className="text-muted-soft">No posted purchase invoices have a balance to pay.</p>
             )}
-            {invoice && (
-              <div className="alert alert-info mt-3 mb-0" role="status">
-                <div>
-                  <strong>{invoice.reference}</strong> · due {invoice.due_date || '—'} · total {fmtMoney(invoice.total, invoice.currency)} 
-                  paid {fmtMoney(invoice.amount_paid, invoice.currency)} · outstanding <strong>{fmtMoney(invoice.outstanding, invoice.currency)}</strong>
-                </div>
-              </div>
+            {form.party_type === 'SUPPLIER' && (
+              <Field label="Supplier" required err={fieldErr.supplier} span>
+                <select className="form-select" value={form.supplier} onChange={set('supplier')} required disabled={!!invoice}>
+                  {invoice && !suppliers.some((x) => String(x.id) === String(invoice.supplier)) && (
+                    <option value={invoice.supplier}>{invoice.supplier_label || invoice.supplier}</option>
+                  )}
+                  <option value="">—</option>
+                  {suppliers.map((s) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
+                </select>
+              </Field>
             )}
-            {pending.length > 0 && (
-              <div className="alert alert-danger mt-3 mb-0" role="alert">
-                <span>
-                  Already being paid by {pending.map((p) => `${p.reference} (${fmtMoney(p.amount, p.currency)}, ${p.status.replace(/_/g, ' ')})`).join(', ')}.
-                  Check before saving so you do not pay twice.
-                </span>
-              </div>
+            {form.party_type === 'TRANSPORTER' && (
+              <Field label="Transporter" required err={fieldErr.transporter} span>
+                <select className="form-select" value={form.transporter} onChange={set('transporter')} required>
+                  <option value="">—</option>
+                  {transporters.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
+                </select>
+              </Field>
             )}
-          </>
-        )}
+            {form.party_type === 'OTHER' && (
+              <Field label="Payee" span>
+                <input className="form-control" value={form.payee} onChange={set('payee')} />
+              </Field>
+            )}
+          </div>
 
-        <h6 className="modal-section-title"><i className="bi bi-person-lines-fill" aria-hidden="true"></i>Party</h6>
-        <div className="form-grid">
-          <Field label="Direction" required>
-            <select className="form-select" value={form.direction} disabled={!!invoice}
-                    onChange={(e) => { const v = e.target.value; setForm((f) => ({ ...f, direction: v })); }}>
-              {DIRECTIONS.map((d) => <option key={d} value={d}>{d}</option>)}
-            </select>
-          </Field>
-          <Field label="Party type" required>
-            <select className="form-select" value={form.party_type} onChange={set('party_type')} disabled={!!invoice}>
-              {PARTY_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
-          </Field>
-          {form.party_type === 'CUSTOMER' && (
-            <Field label="Customer" required err={fieldErr.customer} span>
-              <select className="form-select" value={form.customer} onChange={set('customer')} required>
-                <option value="">—</option>
-                {customers.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
+          <h6 className="modal-section-title"><i className="bi bi-bank" aria-hidden="true"></i>Payment Details</h6>
+          <div className="form-grid">
+            <Field label="Method" required>
+              <select className="form-select" value={form.method} onChange={set('method')}>
+                {METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
             </Field>
-          )}
-          {form.party_type === 'SUPPLIER' && (
-            <Field label="Supplier" required err={fieldErr.supplier} span>
-              <select className="form-select" value={form.supplier} onChange={set('supplier')} required disabled={!!invoice}>
-                {invoice && !suppliers.some((x) => String(x.id) === String(invoice.supplier)) && (
-                  <option value={invoice.supplier}>{invoice.supplier_label || invoice.supplier}</option>
-                )}
-                <option value="">—</option>
-                {suppliers.map((s) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
-              </select>
-            </Field>
-          )}
-          {form.party_type === 'TRANSPORTER' && (
-            <Field label="Transporter" required err={fieldErr.transporter} span>
-              <select className="form-select" value={form.transporter} onChange={set('transporter')} required>
-                <option value="">—</option>
-                {transporters.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
-              </select>
-            </Field>
-          )}
-          {form.party_type === 'OTHER' && (
-            <Field label="Payee" span>
-              <input className="form-control" value={form.payee} onChange={set('payee')} />
-            </Field>
-          )}
-        </div>
-
-        <h6 className="modal-section-title"><i className="bi bi-bank" aria-hidden="true"></i>Payment Details</h6>
-        <div className="form-grid">
-          <Field label="Method" required>
-            <select className="form-select" value={form.method} onChange={set('method')}>
-              {METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-          </Field>
-          <Field label="Bank / cash account" required err={fieldErr.bank_account}>
+            <Field label="Bank / cash account" required err={fieldErr.bank_account}>
               <>
                 <select className="form-select" value={form.bank_account} onChange={(e) => pickBank(e.target.value)} required>
                   <option value="">—</option>
@@ -591,43 +646,221 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
                   <p className="text-muted-soft mt-2 mb-0">No {invoice.currency} account for this company. Add one under Bank.</p>
                 )}
               </>
-          </Field>
-          <Field label="Date" required err={fieldErr.payment_date}>
-            <input type="date" className="form-control" value={form.payment_date} onChange={set('payment_date')} required />
-          </Field>
-          <Field label="Amount" required err={fieldErr.amount}>
-            <>
-              <input type="number" step="0.01" min="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
-              {invoice && (
-                <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
-                  {tooMuch ? 'More than the outstanding amount.' : 'You can enter less to part-pay.'}
-                </p>
-              )}
-            </>
-          </Field>
-          <Field label="Purpose">
-            <select className="form-select" value={form.purpose} onChange={set('purpose')} disabled={!!invoice}>
-              {PURPOSES.map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
-          </Field>
-          {form.method === 'MPESA' && (
-            <Field label="M-Pesa reference" err={fieldErr.mpesa_reference}>
-              <input className="form-control font-mono" value={form.mpesa_reference} onChange={set('mpesa_reference')} />
             </Field>
-          )}
-          {form.method === 'BANK' && (
-            <Field label="Bank reference">
-              <input className="form-control font-mono" value={form.bank_reference} onChange={set('bank_reference')} />
+            <Field label="Date" required err={fieldErr.payment_date}>
+              <input type="date" className="form-control" value={form.payment_date} onChange={set('payment_date')} required />
             </Field>
-          )}
-          <Field label="Narration" span>
-            <input className="form-control" value={form.narration} onChange={set('narration')} />
-          </Field>
-        </div>
+            <Field label="Amount" required err={fieldErr.amount}>
+              <>
+                <input type="number" step="0.01" min="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
+                {invoice && (
+                  <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
+                    {tooMuch ? 'More than the outstanding amount.' : 'You can enter less to part-pay.'}
+                  </p>
+                )}
+              </>
+            </Field>
+            <Field label="Purpose">
+              <select className="form-select" value={form.purpose} onChange={set('purpose')} disabled={!!invoice}>
+                {PURPOSES.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+            </Field>
+            {form.method === 'MPESA' && (
+              <Field label="M-Pesa reference" err={fieldErr.mpesa_reference}>
+                <input className="form-control font-mono" value={form.mpesa_reference} onChange={set('mpesa_reference')} />
+              </Field>
+            )}
+            {form.method === 'BANK' && (
+              <Field label="Bank reference">
+                <input className="form-control font-mono" value={form.bank_reference} onChange={set('bank_reference')} />
+              </Field>
+            )}
+            <Field label="Narration" span>
+              <input className="form-control" value={form.narration} onChange={set('narration')} />
+            </Field>
+          </div>
 
-        {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
-      </form>
+          {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
+        </form>
+      )}
     </Modal>
+  );
+}
+
+/** Everything still owed on one shipment; creates one payment per ticked line. */
+function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
+  const [data, setData] = useState(null);
+  const [banks, setBanks] = useState([]);
+  const [sel, setSel] = useState({});            // "KIND-id" -> { on, amount, bank, ref }
+  const [submitToo, setSubmitToo] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const keyOf = (i) => `${i.kind}-${i.id}`;
+  const banksFor = (cur) => banks.filter((b) => b.currency === cur);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true); setError(''); setData(null);
+    (async () => {
+      try {
+        const d = await api.shipments.payables(shipmentId);
+        const b = (await api.bankAccounts.listAll({ company: d.company })).filter((x) => x.is_active !== false);
+        if (!alive) return;
+        const init = {};
+        d.items.forEach((i) => {
+          const opts = b.filter((x) => x.currency === i.currency);
+          init[`${i.kind}-${i.id}`] = {
+            on: Number(i.payable) > 0, amount: money2(i.payable), bank: opts.length === 1 ? String(opts[0].id) : '', ref: '',
+          };
+        });
+        setBanks(b); setData(d); setSel(init);
+      } catch (err) { if (alive) setError(errorMessage(err)); }
+      finally { if (alive) setLoading(false); }
+    })();
+    return () => { alive = false; };
+  }, [shipmentId]);
+
+  const chosen = useMemo(() => (data?.items || []).filter((i) => sel[keyOf(i)]?.on), [data, sel]);
+  useEffect(() => { onState({ busy, count: chosen.length }); }, [busy, chosen.length, onState]);
+
+  const patch = (i, p) => setSel((s) => ({ ...s, [keyOf(i)]: { ...s[keyOf(i)], ...p } }));
+  const totals = {};
+  chosen.forEach((i) => { totals[i.currency] = (totals[i.currency] || 0) + Number(sel[keyOf(i)].amount || 0); });
+
+  const applyBank = (id) => {
+    const b = banks.find((x) => String(x.id) === String(id));
+    if (!b) return;
+    setSel((s) => {
+      const n = { ...s };
+      (data?.items || []).forEach((i) => {
+        if (i.currency === b.currency && n[keyOf(i)]) n[keyOf(i)] = { ...n[keyOf(i)], bank: String(b.id) };
+      });
+      return n;
+    });
+  };
+
+  const submit = async (e) => {
+    e.preventDefault(); setError('');
+    for (const i of chosen) {
+      const s = sel[keyOf(i)];
+      if (!s.bank) { setError(`Choose the paying account for ${i.reference}.`); return; }
+      const a = Number(s.amount);
+      if (!(a > 0) || a > Number(i.payable)) { setError(`${i.reference}: the amount must be between 0.01 and ${money2(i.payable)}.`); return; }
+    }
+    setBusy(true);
+    try {
+      const res = await api.shipments.createPayments(shipmentId, {
+        submit: submitToo,
+        items: chosen.map((i) => ({
+          kind: i.kind, id: i.id, amount: sel[keyOf(i)].amount, bank_account: sel[keyOf(i)].bank, reference: sel[keyOf(i)].ref,
+        })),
+      });
+      onDone(`${res.created.length} payment(s) created${submitToo ? ' and sent for approval' : ' as drafts'}: ${res.created.join(', ')}`);
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setBusy(false); }
+  };
+
+  if (loading) return <p className="text-muted-soft">Loading what is owed...</p>;
+  if (!data) return error ? <div className="alert alert-danger" role="alert">{error}</div> : null;
+
+  const currencies = [...new Set(data.items.map((i) => i.currency))];
+  return (
+    <form id={formId} onSubmit={submit}>
+      <div className="alert alert-info" role="status">
+        <strong>{data.shipment.reference}</strong> · {data.shipment.customer || '—'}. The amounts below are worked out by the
+        system. Anything already paid, or already in a payment waiting for approval, cannot be paid again.
+      </div>
+      {data.notes.map((n) => <p key={n} className="text-muted-soft mb-1">{n}</p>)}
+
+      {!data.items.length ? (
+        <p className="text-muted-soft">This shipment has no supplier invoice, haulier invoice or credit expense to pay.</p>
+      ) : (
+        <>
+          {banks.length > 0 && (
+            <div className="form-grid" style={{ marginBottom: 8 }}>
+              <Field label="Use one account for all (same currency)" span>
+                <select className="form-select" value="" onChange={(e) => applyBank(e.target.value)}>
+                  <option value="">Choose to apply to every line...</option>
+                  {banks.map((b) => <option key={b.id} value={b.id}>{b.name} · {b.currency}</option>)}
+                </select>
+              </Field>
+            </div>
+          )}
+          <div className="table-wrap">
+            <div className="table-responsive">
+              <table className="table table-hover mb-0">
+                <thead>
+                  <tr>
+                    <th style={{ width: '2.5rem' }}></th><th>Document</th><th>Pay to</th>
+                    <th className="text-right">Outstanding</th><th className="text-right">In progress</th>
+                    <th>Amount to pay</th><th>Paying account</th><th>M-Pesa / bank ref</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.items.map((i) => {
+                    const s = sel[keyOf(i)] || {};
+                    const off = Number(i.payable) <= 0;
+                    return (
+                      <tr key={keyOf(i)} style={off ? { opacity: 0.6 } : undefined}>
+                        <td>
+                          <input type="checkbox" className="form-check-input" disabled={off} checked={!!s.on}
+                                 onChange={(e) => patch(i, { on: e.target.checked })} aria-label={`Pay ${i.reference}`} />
+                        </td>
+                        <td>
+                          <div className="cell-mono text-brand fw-600">{i.reference}</div>
+                          <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{i.label}{i.number ? ` · ${i.number}` : ''}</div>
+                          {i.blocked && <span className="status-pill status-pill--neutral">{i.blocked}</span>}
+                        </td>
+                        <td>{i.party}</td>
+                        <td className="cell-num">{fmtMoney(i.outstanding, i.currency)}</td>
+                        <td className="cell-num">
+                          {Number(i.in_progress) > 0 ? (
+                            <span title={(i.in_progress_list || []).map((p) => `${p.reference} ${p.status}`).join(', ')}>
+                              {fmtMoney(i.in_progress)}
+                            </span>
+                          ) : '—'}
+                        </td>
+                        <td>
+                          {!off && s.on && (
+                            <input type="number" step="0.01" min="0.01" max={money2(i.payable)} className="form-control num" style={{ width: 150 }}
+                                   value={s.amount} onChange={(e) => patch(i, { amount: e.target.value })} />
+                          )}
+                          {!off && <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>max {money2(i.payable)}</div>}
+                        </td>
+                        <td>
+                          {!off && s.on && (
+                            <select className="form-select" value={s.bank} onChange={(e) => patch(i, { bank: e.target.value })} required>
+                              <option value="">—</option>
+                              {banksFor(i.currency).map((b) => <option key={b.id} value={b.id}>{b.name} · {b.currency}</option>)}
+                            </select>
+                          )}
+                        </td>
+                        <td>
+                          {!off && s.on && (
+                            <input className="form-control font-mono" value={s.ref} onChange={(e) => patch(i, { ref: e.target.value })} />
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <p className="mt-3 mb-1">
+            <strong>To pay now:</strong>{' '}
+            {currencies.map((c) => fmtMoney(totals[c] || 0, c)).join('  ·  ')}
+          </p>
+          <label className="mt-2" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input type="checkbox" className="form-check-input" checked={submitToo} onChange={(e) => setSubmitToo(e.target.checked)} />
+            Send for approval straight away (another user must approve, then another execute)
+          </label>
+        </>
+      )}
+      {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
+    </form>
   );
 }
 
@@ -642,25 +875,34 @@ function PostPaymentModal({ payment, onClose, onSaved }) {
   const left = Math.round((available - allocated) * 100) / 100;
 
   useEffect(() => {
-    const SOURCES = [
-      ['sales_invoice', api.salesInvoices, 'customer', 'RECEIPT'],
-      ['purchase_invoice', api.purchaseInvoices, 'supplier', 'PAYMENT'],
-      ['transporter_invoice', api.transporterInvoices, 'transporter', 'PAYMENT'],
-    ];
     const load = async () => {
-      const source = SOURCES.find(([, , party, direction]) => direction === payment.direction && payment[party]);
-      if (!source) return;
-      const [kind, resource, party] = source;
       try {
-        const inv = await resource.listAll({ company: payment.company, [party]: payment[party] });
-        const list = inv.filter((i) => isOpen(i) && i.currency === payment.currency).map((i) => ({
-          kind, id: i.id, ref: i.reference, extra: i.supplier_invoice_no || i.invoice_no || '', outstanding: i.outstanding,
-        }));
+        const SOURCES = [
+          ['sales_invoice', api.salesInvoices, 'customer', 'RECEIPT'],
+          ['purchase_invoice', api.purchaseInvoices, 'supplier', 'PAYMENT'],
+          ['transporter_invoice', api.transporterInvoices, 'transporter', 'PAYMENT'],
+        ];
+        const list = [];
+        for (const [kind, resource, party, direction] of SOURCES) {
+          if (direction !== payment.direction || !payment[party]) continue;
+          const inv = await resource.listAll({ company: payment.company, [party]: payment[party] });
+          inv.filter((i) => isOpen(i) && i.currency === payment.currency).forEach((i) => list.push({
+            kind, id: i.id, ref: i.reference, extra: i.supplier_invoice_no || i.invoice_no || '', outstanding: i.outstanding,
+          }));
+        }
+        if (payment.direction === 'PAYMENT') {          // credit expenses named in the narration
+          const exps = await api.expenses.listAll({ company: payment.company });
+          exps.filter((x) => x.status === 'POSTED' && x.payment_method === 'CREDIT' && Number(x.outstanding) > 0
+            && x.currency === payment.currency && mentions(payment.narration, x.reference))
+            .forEach((x) => list.push({
+              kind: 'expense', id: x.id, ref: x.reference, extra: x.receipt_no || x.description || '', outstanding: x.outstanding,
+            }));
+        }
         setCandidates(list);
-        // Pre-select the purchase invoice named in the narration.
-        const named = kind === 'purchase_invoice' && list.find((c) => mentions(payment.narration, c.ref));
+        // Pre-select the document named in the narration.
+        const named = list.find((c) => mentions(payment.narration, c.ref));
         if (named) {
-          setAllocations([{ kind, id: named.id, ref: named.ref, amount: money2(Math.min(Number(named.outstanding), available)) }]);
+          setAllocations([{ kind: named.kind, id: named.id, ref: named.ref, amount: money2(Math.min(Number(named.outstanding), available)) }]);
         }
       } catch (err) { setError(errorMessage(err)); }
     };
