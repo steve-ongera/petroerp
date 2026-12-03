@@ -203,15 +203,20 @@
 *, *::before, *::after { box-sizing: border-box; }
 
 html {
-  /* 100% = 16px root, so body text is 14px (--fs-base 0.875rem) and clearly readable.
-     To make the whole UI a little smaller/larger, change only this one number (e.g. 94% or 106%). */
-  font-size: 100%;
+  /* UI SCALE: 80% = 12.8px root, so body text is ~11.2px (--fs-base 0.875rem) and the
+     whole interface is ~20% more compact than the old 100% (16px root).
+     To make the whole UI smaller/larger, change only this one number
+     (e.g. 75% = tighter, 85% = a bit roomier, 100% = original size). */
+  font-size: 80%;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   scroll-behavior: smooth;
   text-rendering: optimizeLegibility;
 }
-@media (min-width: 1920px) { html { font-size: 106%; } }
+/* very large monitors: slightly bigger so the UI doesn't look tiny (was 106%) */
+@media (min-width: 1920px) { html { font-size: 85%; } }
+/* phones: 80% would make text too small to read/tap comfortably, so keep full size */
+@media (max-width: 767px) { html { font-size: 100%; } }
 
 html, body, #root { height: 100%; }
 
@@ -2630,12 +2635,15 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
    Measured from the 1672 x 941 design. --u equals 1px at that size and
    scales with the viewport height, so the proportions stay the same.
    Uses its own .login-* classes so global .field / .btn rules do not apply.
+   Fields have no visible labels: the icon sits inside the input and the
+   placeholder names the field (labels stay as .sr-only for screen readers).
    ========================================================================== */
 .login-screen {
   --u: clamp(0.68px, calc(100vh / 941), 1.15px);
   --login-navy: #02205c;
   --login-navy-hover: #0a2f7a;
   --login-muted: #5d6e95;
+  --login-icon: #6b7a9d;
   --login-border: #d2daee;
   --login-danger: #e11d1d;
   position: relative;
@@ -2677,12 +2685,11 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
   width: 100%;
   max-width: calc(742 * var(--u));
   margin: auto;
-  transform: translateY(calc(22 * var(--u)));
 }
 
 .login-card {
   width: 100%;
-  padding: calc(32 * var(--u)) calc(44 * var(--u)) calc(41 * var(--u));
+  padding: calc(36 * var(--u)) calc(52 * var(--u)) calc(44 * var(--u));
   background: #fff;
   border: 1px solid #d5e0f7;
   border-radius: calc(20 * var(--u));
@@ -2695,11 +2702,11 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
   max-width: 100%;
   height: calc(224 * var(--u));
   object-fit: contain;
-  margin-bottom: 1 px;
+  margin: 0 auto calc(4 * var(--u));
 }
 
 .login-card h1 {
-  margin: calc(26 * var(--u)) 0 0;
+  margin: calc(22 * var(--u)) 0 0;
   text-align: center;
   font-size: calc(35 * var(--u));
   font-weight: 700;
@@ -2715,39 +2722,23 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
   color: var(--login-muted);
 }
 
-.login-form { margin-top: calc(23 * var(--u)); }
-.login-field + .login-field { margin-top: calc(21 * var(--u)); }
+.login-form { margin-top: calc(32 * var(--u)); }
+.login-field + .login-field { margin-top: calc(18 * var(--u)); }
 
-.login-label {
-  display: flex;
-  align-items: center;
-  gap: calc(13 * var(--u));
-  height: calc(34 * var(--u));
-  margin-bottom: calc(4 * var(--u));
-  padding-left: calc(4 * var(--u));
-  font-size: calc(20 * var(--u));
-  font-weight: 700;
-  color: var(--login-navy);
-}
-.login-label svg {
-  flex: none;
-  width: calc(33 * var(--u));
-  height: calc(33 * var(--u));
-}
-.login-req { color: var(--login-danger); }
-
+/* ---------- inputs (icon inside, on the left) ---------- */
 .login-input-wrap { position: relative; }
+
 .login-input {
   display: block;
   width: 100%;
-  height: calc(60 * var(--u));
-  padding: 0 calc(20 * var(--u)) 0 calc(52 * var(--u));
+  height: calc(64 * var(--u));
+  padding: 0 calc(20 * var(--u)) 0 calc(64 * var(--u));
   font-family: inherit;
   font-size: calc(20.3 * var(--u));
   color: var(--login-navy);
   background: #fff;
   border: 1px solid var(--login-border);
-  border-radius: calc(9 * var(--u));
+  border-radius: calc(10 * var(--u));
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .login-input::placeholder { color: var(--login-muted); opacity: 1; }
@@ -2766,6 +2757,21 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
 /* hide the extra reveal button Edge adds */
 .login-input::-ms-reveal { display: none; }
 
+/* leading icon: user / lock / shield */
+.login-input-icon {
+  position: absolute;
+  top: 50%;
+  left: calc(20 * var(--u));
+  transform: translateY(-50%);
+  width: calc(27 * var(--u));
+  height: calc(27 * var(--u));
+  color: var(--login-icon);
+  pointer-events: none;
+  transition: color 0.15s ease;
+}
+.login-input-wrap:focus-within .login-input-icon { color: var(--login-navy); }
+
+/* show / hide password button (right side, inside the input) */
 .login-eye {
   position: absolute;
   top: 50%;
@@ -2773,44 +2779,52 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
   transform: translateY(-50%);
   display: grid;
   place-items: center;
-  width: calc(42 * var(--u));
-  height: calc(42 * var(--u));
-  color: #6b7a9d;
+  width: calc(44 * var(--u));
+  height: calc(44 * var(--u));
+  color: var(--login-icon);
   border-radius: calc(8 * var(--u));
 }
-.login-eye svg { width: calc(32 * var(--u)); height: calc(32 * var(--u)); }
+.login-eye svg { width: calc(28 * var(--u)); height: calc(28 * var(--u)); }
 .login-eye:hover { color: var(--login-navy); background: #eef2fc; }
+.login-eye:focus-visible { outline: 2px solid var(--login-navy); outline-offset: 1px; }
 
+/* error state */
 .login-field.has-error .login-input { border-color: var(--danger-600); }
-.login-field .form-text-error { margin-top: calc(5 * var(--u)); }
-.login-form .alert { margin: calc(16 * var(--u)) 0 0; }
+.login-field.has-error .login-input:focus { box-shadow: 0 0 0 3px rgba(220, 61, 67, 0.15); }
+.login-field.has-error .login-input-icon { color: var(--danger-600); }
+.login-field .form-text-error { margin-top: calc(6 * var(--u)); padding-left: calc(4 * var(--u)); }
+.login-form .alert { margin: calc(18 * var(--u)) 0 0; }
 
+/* ---------- button ---------- */
 .login-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: calc(15 * var(--u));
+  gap: calc(14 * var(--u));
   width: 100%;
-  height: calc(61 * var(--u));
-  margin-top: calc(17 * var(--u));
-  font-size: calc(23 * var(--u));
+  height: calc(64 * var(--u));
+  margin-top: calc(24 * var(--u));
+  font-size: calc(22 * var(--u));
   font-weight: 700;
   color: #fff;
   background: var(--login-navy);
-  border-radius: calc(9 * var(--u));
-  transition: background 0.15s ease;
+  border-radius: calc(10 * var(--u));
+  transition: background 0.15s ease, transform 0.05s ease;
 }
-.login-btn svg { width: calc(33 * var(--u)); height: calc(33 * var(--u)); }
+.login-btn svg { width: calc(28 * var(--u)); height: calc(28 * var(--u)); }
 .login-btn:hover:not(:disabled) { background: var(--login-navy-hover); }
+.login-btn:active:not(:disabled) { transform: translateY(1px); }
+.login-btn:focus-visible { outline: 2px solid var(--login-navy); outline-offset: 2px; }
 .login-btn:disabled { opacity: 0.75; }
 .login-spinner { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; }
 
+/* ---------- note + footer ---------- */
 .login-note {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: calc(30 * var(--u));
-  margin: calc(27 * var(--u)) 0 0;
+  margin: calc(28 * var(--u)) 0 0;
   font-size: calc(18.8 * var(--u));
   line-height: calc(30 * var(--u));
   text-align: center;
@@ -2825,29 +2839,38 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
 }
 
 .login-foot {
-  margin: calc(48 * var(--u)) 0 0;
+  margin: calc(32 * var(--u)) 0 0;
   text-align: center;
   font-size: calc(17 * var(--u));
   line-height: calc(28 * var(--u));
   color: var(--login-muted);
 }
 
-/* phones: fixed comfortable sizes instead of height-based scaling */
+/* ---------- phones: fixed comfortable sizes instead of height-based scaling ---------- */
 @media (max-width: 767px) {
   .login-screen { --u: 0.76px; padding: 20px 14px; }
   .login-screen::before { width: 55vw; height: 18vh; }
   .login-screen::after { width: 65vw; height: 18vh; }
-  .login-wrap { max-width: 27rem; transform: none; }
+  .login-wrap { max-width: 27rem; }
   .login-card { padding: 24px 18px 26px; }
   .login-logo { width: 100%; max-width: 300px; height: auto; }
-  /* 16px stops iOS zooming in when an input is focused */
-  .login-input { height: 48px; padding-left: 16px; font-size: 16px; }
-  .login-btn { height: 48px; font-size: 16px; }
-  .login-label { font-size: 15px; }
-  .login-note { justify-content: center; font-size: 13px; line-height: 1.5; }
+  .login-card h1 { font-size: 26px; line-height: 1.25; margin-top: 18px; }
+  .login-card__sub { font-size: 15px; line-height: 1.4; }
+  .login-form { margin-top: 22px; }
+  .login-field + .login-field { margin-top: 14px; }
+
+  /* 16px text stops iOS zooming in when an input is focused */
+  .login-input { height: 50px; padding-left: 48px; font-size: 16px; border-radius: 9px; }
+  .login-input-wrap--password .login-input { padding-right: 50px; }
+  .login-input-icon { left: 15px; width: 21px; height: 21px; }
+  .login-eye { right: 6px; width: 38px; height: 38px; }
+  .login-eye svg { width: 22px; height: 22px; }
+
+  .login-btn { height: 50px; margin-top: 20px; font-size: 16px; border-radius: 9px; gap: 10px; }
+  .login-btn svg { width: 20px; height: 20px; }
+  .login-note { justify-content: center; margin-top: 20px; font-size: 13px; line-height: 1.5; }
   .login-note::before, .login-note::after { display: none; }
-  .login-card__sub { font-size: 15px; }
-  .login-foot { font-size: 12px; }
+  .login-foot { margin-top: 20px; font-size: 12px; line-height: 1.5; }
 }
 
 /* ==========================================================================

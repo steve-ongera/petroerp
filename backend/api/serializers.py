@@ -830,8 +830,9 @@ class ShipmentPaymentItemIn(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=18, decimal_places=2)
     bank_account = serializers.PrimaryKeyRelatedField(queryset=m.BankAccount.objects.all())
     reference = serializers.CharField(required=False, allow_blank=True)
+    payee = serializers.CharField(required=False, allow_blank=True)
     payment_date = serializers.DateField(required=False)
-
+    
 
 class ShipmentPaymentsIn(serializers.Serializer):
     items = ShipmentPaymentItemIn(many=True)

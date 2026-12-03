@@ -25,7 +25,8 @@ def _in_progress(company, ref):
             [{'reference': p.reference, 'status': p.status, 'amount': p.amount} for p in rows])
 
 
-def _row(sh, kind, label, doc, ref, number, party, party_type, status, outstanding, total, paid, **extra):
+def _row(sh, kind, label, doc, ref, number, party, party_type, status, outstanding, total, paid,
+         party_missing=False, **extra):
     blocked = ''
     if status in ('DRAFT', 'AWAITING_APPROVAL', 'APPROVED'):
         blocked = f'{label} is not posted yet. Post it first.'
@@ -36,9 +37,9 @@ def _row(sh, kind, label, doc, ref, number, party, party_type, status, outstandi
     if not blocked and payable <= 0:
         blocked = 'Already covered by payments waiting for approval/execution.'
     return {'kind': kind, 'id': doc.id, 'label': label, 'reference': ref, 'number': number, 'party': party,
-            'party_type': party_type, 'currency': doc.currency_id, 'status': status, 'total': total, 'paid': paid,
-            'outstanding': outstanding, 'in_progress': busy, 'in_progress_list': busy_list,
-            'payable': payable, 'blocked': blocked, **extra}
+            'party_type': party_type, 'party_missing': party_missing, 'currency': doc.currency_id,
+            'status': status, 'total': total, 'paid': paid, 'outstanding': outstanding,
+            'in_progress': busy, 'in_progress_list': busy_list, 'payable': payable, 'blocked': blocked, **extra}
 
 
 def shipment_payables(sh):
@@ -63,11 +64,12 @@ def shipment_payables(sh):
     for e in (m.Expense.objects.filter(shipment=sh, payment_method='CREDIT', internal_charge=False,
                                        haulier_booking__isnull=True).exclude(status='REJECTED')
               .exclude(pk__in=carried).select_related('supplier', 'transporter', 'category').order_by('id')):
-        party = (e.supplier.name if e.supplier_id else e.transporter.name if e.transporter_id else e.payee) or '-'
+        named = e.supplier.name if e.supplier_id else e.transporter.name if e.transporter_id else e.payee
+        party = named or e.category.name        # fallback name; the user can type the real payee on the line
         items.append(_row(sh, 'EXPENSE', f'Expense: {e.category.name}', e, e.reference, e.receipt_no, party,
                           'TRANSPORTER' if e.transporter_id else 'SUPPLIER', e.status, e.outstanding, e.total,
-                          e.amount_paid, supplier=e.supplier_id, transporter=e.transporter_id, payee=e.payee,
-                          due_date=e.expense_date))
+                          e.amount_paid, party_missing=not named, supplier=e.supplier_id,
+                          transporter=e.transporter_id, payee=e.payee, due_date=e.expense_date))
     totals = {}
     for r in items:
         t = totals.setdefault(r['currency'], {'currency': r['currency'], 'outstanding': D0, 'payable': D0})
@@ -107,9 +109,10 @@ def create_payments(sh, user, items, submit=False):
             err(f"{row['reference']} is in {row['currency']}: pay it from a {row['currency']} account.")
         method = METHOD_FOR.get(bank.account_type, 'BANK')
         ref = it.get('reference', '')
+        payee = (it.get('payee') or row['payee'] or row['party'] or '')[:150]    # who is paid, always recorded
         p = m.Payment.objects.create(
             company=sh.company, direction='PAYMENT', party_type=row['party_type'],
-            supplier_id=row['supplier'], transporter_id=row['transporter'], payee=row['payee'][:150],
+            supplier_id=row['supplier'], transporter_id=row['transporter'], payee=payee,
             method=method, bank_account=bank, currency_id=bank.currency_id,
             payment_date=it.get('payment_date') or svc.today(), amount=amount, purpose='INVOICE',
             mpesa_reference=ref if method == 'MPESA' else '', bank_reference=ref if method == 'BANK' else '',

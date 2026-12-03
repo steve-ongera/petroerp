@@ -3,38 +3,47 @@ import { useAuth } from '../../context/AppContext';
 import { errorMessage, fieldErrors } from '../../services/api';
 import logo from '../../assets/petro_logo.png';
 
-/* Inline icons, so the login page matches the design without an icon font */
+/* Inline icons, so the login page needs no icon font */
 const Icon = ({ children, ...props }) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false" {...props}>
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    focusable="false"
+    {...props}
+  >
     {children}
   </svg>
 );
 
-const stroke = {
-  fill: 'none', stroke: 'currentColor', strokeLinecap: 'round', strokeLinejoin: 'round',
-};
-
-const UserIcon = () => (
-  <Icon>
-    <circle cx="12" cy="6.5" r="5" />
-    <path d="M3 21c0-4.8 4-8 9-8s9 3.200 9 8v1H3z" />
+const UserIcon = (props) => (
+  <Icon {...props}>
+    <circle cx="12" cy="8" r="4" />
+    <path d="M4 21c0-4 3.6-7 8-7s8 3 8 7" />
   </Icon>
 );
 
-const LockIcon = () => (
-  <Icon>
-    <path {...stroke} strokeWidth="2.6" d="M7.5 11V7a4.5 4.5 0 0 1 9 0v4" />
-    <rect x="3.5" y="10" width="17" height="13" rx="2.5" />
-    <path {...stroke} stroke="#fff" strokeWidth="2.2" d="M12 15v3" />
+const LockIcon = (props) => (
+  <Icon {...props}>
+    <rect x="4" y="10.5" width="16" height="10.5" rx="2.5" />
+    <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+    <path d="M12 15v2.5" />
   </Icon>
 );
 
-const ShieldIcon = () => (
-  <Icon><path d="M12 1 3 4.500V11c0 5.600 3.800 10.300 9 12 5.200-1.700 9-6.400 9-12V4.500z" /></Icon>
+const ShieldIcon = (props) => (
+  <Icon {...props}>
+    <path d="M12 2.5 4 5.5V11c0 5 3.4 8.800 8 10.500 4.600-1.700 8-5.500 8-10.500V5.500z" />
+    <path d="m8.500 12 2.500 2.500 4.500-5" />
+  </Icon>
 );
 
 const EyeIcon = ({ off }) => (
-  <Icon {...stroke} strokeWidth="1.900">
+  <Icon>
     <path d="M1.500 12S5.500 5 12 5s10.500 7 10.500 7-4 7-10.500 7S1.500 12 1.500 12z" />
     <circle cx="12" cy="12" r="3.200" />
     {off && <path d="M4 3l16 18" />}
@@ -42,7 +51,7 @@ const EyeIcon = ({ off }) => (
 );
 
 const SignInIcon = () => (
-  <Icon {...stroke} strokeWidth="2.600">
+  <Icon strokeWidth="2.600">
     <path d="M14 3h4.500A2.500 2.500 0 0 1 21 5.500v13a2.500 2.500 0 0 1-2.500 2.500H14" />
     <path d="M2.500 12H14M9.500 7l5 5-5 5" />
   </Icon>
@@ -87,35 +96,35 @@ export default function Login() {
           <p className="login-card__sub">Sign in to your PetroERP account</p>
 
           <form onSubmit={submit} className="login-form">
+            {/* Username */}
             <div className={fieldClass('username')}>
-              <label className="login-label" htmlFor="username">
-                <UserIcon />
-                <span>Username <span className="login-req">*</span></span>
-              </label>
-              <input
-                id="username"
-                className="login-input"
-                placeholder="Enter your username"
-                autoFocus
-                autoComplete="username"
-                value={form.username}
-                onChange={set('username')}
-                required
-              />
+              <label className="sr-only" htmlFor="username">Username</label>
+              <div className="login-input-wrap">
+                <UserIcon className="login-input-icon" />
+                <input
+                  id="username"
+                  className="login-input"
+                  placeholder="Username"
+                  autoFocus
+                  autoComplete="username"
+                  value={form.username}
+                  onChange={set('username')}
+                  required
+                />
+              </div>
               {fieldErr.username && <span className="form-text-error">{fieldErr.username}</span>}
             </div>
 
+            {/* Password */}
             <div className={fieldClass('password')}>
-              <label className="login-label" htmlFor="password">
-                <LockIcon />
-                <span>Password <span className="login-req">*</span></span>
-              </label>
+              <label className="sr-only" htmlFor="password">Password</label>
               <div className="login-input-wrap login-input-wrap--password">
+                <LockIcon className="login-input-icon" />
                 <input
                   id="password"
                   type={showPassword ? 'text' : 'password'}
                   className="login-input"
-                  placeholder="Enter your password"
+                  placeholder="Password"
                   autoComplete="current-password"
                   value={form.password}
                   onChange={set('password')}
@@ -134,22 +143,23 @@ export default function Login() {
               {fieldErr.password && <span className="form-text-error">{fieldErr.password}</span>}
             </div>
 
+            {/* Authenticator code (only when required) */}
             {needOtp && (
               <div className={fieldClass('otp')}>
-                <label className="login-label" htmlFor="otp">
-                  <ShieldIcon />
-                  <span>Authenticator code <span className="login-req">*</span></span>
-                </label>
-                <input
-                  id="otp"
-                  className="login-input"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  placeholder="6-digit code"
-                  value={form.otp}
-                  onChange={set('otp')}
-                  required
-                />
+                <label className="sr-only" htmlFor="otp">Authenticator code</label>
+                <div className="login-input-wrap">
+                  <ShieldIcon className="login-input-icon" />
+                  <input
+                    id="otp"
+                    className="login-input"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder="6-digit authenticator code"
+                    value={form.otp}
+                    onChange={set('otp')}
+                    required
+                  />
+                </div>
                 {fieldErr.otp && <span className="form-text-error">{fieldErr.otp}</span>}
               </div>
             )}

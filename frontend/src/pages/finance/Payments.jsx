@@ -8,14 +8,15 @@
  * - POST /payments/:id/reverse/           { reason }
  * - GET  /payments/:id/suggest-matches/   M-Pesa/bank receipt -> likely invoices
  *
- * Segregation of duties enforced server-side: approver != submitter, executor != approver.
+ * Segregation of duties is enforced server-side for ordinary users: approver != submitter, executor != approver.
+ * The Group Administrator / superuser may submit, approve and execute a payment alone.
  *
  * Paying a purchase invoice: "Pay purchase invoice" here, or "Pay" on Purchase invoices
  * (/finance/payments?invoice=ID). Picking the invoice autofills the form. A payment has no invoice field:
  * the invoice reference is kept in the narration, and Execute uses it to pre-select the invoice.
  *
  * Paying for a shipment: "New payment", then pick the shipment. api.shipments.payables() returns what is
- * owed and api.shipments.createPayments() creates one payment per ticked line.
+ * owed and api.shipments.createPayments() creates one payment per ticked line (with who is paid).
  * Paging is server-side (25 per page).
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -65,6 +66,8 @@ const money2 = (n) => Number(n || 0).toFixed(2);
 export default function Payments() {
   const { can, user } = useAccess();
   const { companyParams, activeCompanyObj, notify } = useApp();
+  // Group Administrator / superuser can submit, approve and execute alone (the server allows the same).
+  const isAdmin = ['GROUP_ADMIN', 'SUPERUSER'].includes(user?.role);
   const [rows, setRows] = useState([]);
   const [count, setCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -236,7 +239,7 @@ export default function Payments() {
                     <th>Reference</th>
                     <th>Date &amp; time</th>
                     <th>Direction</th>
-                    <th>Party</th>
+                    <th>Paid to / received from</th>
                     <th className="text-right">Amount</th>
                     <th className="text-right">Unallocated</th>
                     <th>Status</th>
@@ -272,16 +275,16 @@ export default function Payments() {
                           {r.status === 'DRAFT' && r.direction === 'PAYMENT' && can('payments.edit') && (
                             <button className="btn btn-sm btn-secondary" onClick={() => act(() => api.payments.submit(r.id), 'Sent for approval.')}>Submit</button>
                           )}
-                          {r.status === 'AWAITING_APPROVAL' && can('approvals.decide') && r.created_by !== user?.id && (
+                          {r.status === 'AWAITING_APPROVAL' && (isAdmin || (can('approvals.decide') && r.created_by !== user?.id)) && (
                             <button className="btn btn-sm btn-primary" onClick={() => act(() => api.payments.approve(r.id), 'Payment approved.')}>Approve</button>
                           )}
-                          {r.status === 'APPROVED' && can('payments.execute') && r.approved_by !== user?.id && (
+                          {r.status === 'APPROVED' && (isAdmin || (can('payments.execute') && r.approved_by !== user?.id)) && (
                             <button className="btn btn-sm btn-primary" onClick={() => setPosting(r)}>Execute</button>
                           )}
-                          {r.status === 'AWAITING_APPROVAL' && r.created_by === user?.id && (
+                          {!isAdmin && r.status === 'AWAITING_APPROVAL' && r.created_by === user?.id && (
                             <span className="text-muted-soft" style={{ fontSize: '0.75rem' }}>Another user must approve</span>
                           )}
-                          {r.status === 'APPROVED' && r.approved_by === user?.id && (
+                          {!isAdmin && r.status === 'APPROVED' && r.approved_by === user?.id && (
                             <span className="text-muted-soft" style={{ fontSize: '0.75rem' }}>Another user must execute</span>
                           )}
                           {r.status === 'DRAFT' && r.direction === 'RECEIPT' && can('payments.edit') && (
@@ -691,7 +694,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
 function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
   const [data, setData] = useState(null);
   const [banks, setBanks] = useState([]);
-  const [sel, setSel] = useState({});            // "KIND-id" -> { on, amount, bank, ref }
+  const [sel, setSel] = useState({});            // "KIND-id" -> { on, amount, bank, ref, payee }
   const [submitToo, setSubmitToo] = useState(true);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -712,6 +715,7 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
           const opts = b.filter((x) => x.currency === i.currency);
           init[`${i.kind}-${i.id}`] = {
             on: Number(i.payable) > 0, amount: money2(i.payable), bank: opts.length === 1 ? String(opts[0].id) : '', ref: '',
+            payee: i.party_missing ? i.party : '',
           };
         });
         setBanks(b); setData(d); setSel(init);
@@ -745,6 +749,7 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
     for (const i of chosen) {
       const s = sel[keyOf(i)];
       if (!s.bank) { setError(`Choose the paying account for ${i.reference}.`); return; }
+      if (i.party_missing && !(s.payee || '').trim()) { setError(`Enter who is paid for ${i.reference}.`); return; }
       const a = Number(s.amount);
       if (!(a > 0) || a > Number(i.payable)) { setError(`${i.reference}: the amount must be between 0.01 and ${money2(i.payable)}.`); return; }
     }
@@ -753,7 +758,8 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
       const res = await api.shipments.createPayments(shipmentId, {
         submit: submitToo,
         items: chosen.map((i) => ({
-          kind: i.kind, id: i.id, amount: sel[keyOf(i)].amount, bank_account: sel[keyOf(i)].bank, reference: sel[keyOf(i)].ref,
+          kind: i.kind, id: i.id, amount: sel[keyOf(i)].amount, bank_account: sel[keyOf(i)].bank,
+          reference: sel[keyOf(i)].ref, payee: sel[keyOf(i)].payee,
         })),
       });
       onDone(`${res.created.length} payment(s) created${submitToo ? ' and sent for approval' : ' as drafts'}: ${res.created.join(', ')}`);
@@ -812,7 +818,12 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
                           <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{i.label}{i.number ? ` · ${i.number}` : ''}</div>
                           {i.blocked && <span className="status-pill status-pill--neutral">{i.blocked}</span>}
                         </td>
-                        <td>{i.party}</td>
+                        <td>
+                          {i.party_missing && !off && s.on ? (
+                            <input className="form-control" placeholder="Who is paid?" value={s.payee || ''}
+                                   onChange={(e) => patch(i, { payee: e.target.value })} required />
+                          ) : i.party}
+                        </td>
                         <td className="cell-num">{fmtMoney(i.outstanding, i.currency)}</td>
                         <td className="cell-num">
                           {Number(i.in_progress) > 0 ? (
@@ -855,7 +866,7 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
           </p>
           <label className="mt-2" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
             <input type="checkbox" className="form-check-input" checked={submitToo} onChange={(e) => setSubmitToo(e.target.checked)} />
-            Send for approval straight away (another user must approve, then another execute)
+            Send for approval straight away (an ordinary user needs another user to approve and execute; the admin can do all three)
           </label>
         </>
       )}

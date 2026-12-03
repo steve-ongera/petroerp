@@ -1002,13 +1002,16 @@ def request_payment_approval(payment, user):
     return request_approval(payment, user, f'Payment {payment.amount} {payment.currency_id} to {payment.payee or payment.party_type}')
 
 
+# Replace these two functions in services.py (same place as before, nothing else changes).
+
 @transaction.atomic
 def post_payment(payment, user, allocations=None):
     """
     Execute a payment/receipt.
       RECEIPT : Dr Bank/Cash/M-Pesa / Cr AR (invoice rates) [+ Cr customer advances] [+/- realized FX]
       PAYMENT : Dr AP (invoice rates) [+ Dr supplier advances] / Cr Bank [+/- realized FX]
-    Payments must be APPROVED by someone other than the creator AND executed by someone other than the approver.
+    Payments must be APPROVED before execution. For ordinary users the executor must not be the approver.
+    The Group Administrator / superuser may submit, approve and execute alone.
     """
     p, co = payment, payment.company
     if p.status == 'POSTED':
@@ -1016,7 +1019,7 @@ def post_payment(payment, user, allocations=None):
     if p.direction == 'PAYMENT':
         if p.status != 'APPROVED':
             err('Payments must be approved before execution.')
-        if p.approved_by_id == user.id:
+        if p.approved_by_id == user.id and not user.is_group_admin:
             err('Segregation of duties: the approver cannot execute the payment.')
     elif p.status not in ('DRAFT', 'APPROVED'):
         err(f'Receipt is {p.status}.')
@@ -1102,16 +1105,18 @@ def post_payment(payment, user, allocations=None):
     return p
 
 
+
 def _refresh_expense(e):
     e.status = 'PAID' if e.outstanding <= 0 else 'POSTED'
     e.save(update_fields=['status'])
+
 
 
 @transaction.atomic
 def approve_payment(payment, user):
     if payment.status != 'AWAITING_APPROVAL':
         err('Payment is not awaiting approval.')
-    if payment.created_by_id == user.id:
+    if payment.created_by_id == user.id and not user.is_group_admin:
         err('Segregation of duties: you cannot approve a payment you created.')
     payment.status, payment.approved_by, payment.approved_at = 'APPROVED', user, timezone.now()
     payment.save()
