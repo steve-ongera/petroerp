@@ -21,9 +21,14 @@
  * pre-fill the form, and everything stays editable. The server marks the requisition CONVERTED on save.
  * The company is always sent explicitly and cannot be changed once the PO exists.
  *
+ * New PO defaults: currency USD, and the four additional-cost rows (transport, customs, road use, other) are
+ * already listed. Rows left without an amount are not saved.
+ *
  * Additional estimated costs (transport, customs, road use, other) are captured as editable rows after the lines.
  * The server returns `landed_cost` (product subtotal + costs, per litre, per line). These are estimates: they are
  * not posted. Actual costs are added on each received load, and those do change the stock value.
+ *
+ * New PurchaseOrder fields (models.py): collection_location, supplier_reference, notes.
  *
  * Trip journey: creating a PO starts a new trip (startJourney), see components/TripJourney.jsx.
  */
@@ -54,6 +59,13 @@ const emptyLine = () => ({ product: '', quantity: '', unit_price: '', tax_code: 
 const emptyCost = () => ({
   category: 'TRANSPORT', description: '', payee: '', amount: '', currency: '', tax_code: '', allocation_method: 'LITRES',
 });
+// The four costs every new purchase order starts with. Rows left without an amount are not saved.
+const defaultCosts = () => [
+  { ...emptyCost(), category: 'TRANSPORT', description: 'Hired truck transport' },
+  { ...emptyCost(), category: 'CUSTOMS', description: 'Customs charges' },
+  { ...emptyCost(), category: 'ROAD_USE', description: 'Road permit fees' },
+  { ...emptyCost(), category: 'OTHER', description: 'Other costs' },
+];
 
 const COST_CATEGORIES = [
   ['TRANSPORT', 'Transport fee'],
@@ -109,12 +121,16 @@ function POForm({ po, onSaved, onCancel }) {
     order_date: po.order_date || todayISO(),
     expected_loading_date: po.expected_loading_date || '',
     loading_depot: po.loading_depot ? String(po.loading_depot) : '',
+    collection_location: po.collection_location || '',
     delivery_location: po.delivery_location || '',
     payment_terms_days: po.payment_terms_days ?? 30,
     currency: po.currency || '',
+    supplier_reference: po.supplier_reference || '',
+    notes: po.notes || '',
   } : {
     supplier: '', order_date: todayISO(), expected_loading_date: '',
-    loading_depot: '', delivery_location: '', payment_terms_days: 30, currency: '',
+    loading_depot: '', collection_location: '', delivery_location: '', payment_terms_days: 30,
+    currency: 'USD', supplier_reference: '', notes: '',
   }));
   const [lines, setLines] = useState(() => (isEdit && (po.lines || []).length
     ? po.lines.map((l) => ({
@@ -126,7 +142,7 @@ function POForm({ po, onSaved, onCancel }) {
       category: c.category, description: c.description || '', payee: c.payee || '', amount: c.amount,
       currency: c.currency || '', tax_code: c.tax_code || '', allocation_method: c.allocation_method || 'LITRES',
     }))
-    : []));
+    : defaultCosts()));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
@@ -344,6 +360,9 @@ function POForm({ po, onSaved, onCancel }) {
                   {depots.map((d) => <option key={d.id} value={d.id}>{d.code} · {d.name}</option>)}
                 </select>
               </Field>
+              <Field label="Collection location" err={fieldErr.collection_location}>
+                <input className="form-control" placeholder="e.g. Galana Loading Facility" value={form.collection_location} onChange={set('collection_location')} />
+              </Field>
               <Field label="Delivery location" err={fieldErr.delivery_location}>
                 <input className="form-control" value={form.delivery_location} onChange={set('delivery_location')} />
               </Field>
@@ -492,6 +511,21 @@ function POForm({ po, onSaved, onCancel }) {
               Estimates only. They are not posted. Enter actual costs on each load after it is received. Tax treatment and actual amounts must be verified.
               {foreign > 0 && ` ${foreign} cost${foreign !== 1 ? 's are' : ' is'} in another currency and ${foreign !== 1 ? 'are' : 'is'} not in these totals; the server converts ${foreign !== 1 ? 'them' : 'it'} at the order-date rate when you save.`}
             </p>
+          </SectionBody>
+        </section>
+
+        {/* ---------- other information */}
+        <section className="page-card">
+          <SectionHeader first icon="bi-chat-left-text" title="Other information" />
+          <SectionBody>
+            <div className="form-grid">
+              <Field label="Supplier quotation / reference" err={fieldErr.supplier_reference}>
+                <input className="form-control" placeholder="e.g. GAL-2026-987" value={form.supplier_reference} onChange={set('supplier_reference')} />
+              </Field>
+              <Field label="Internal notes" err={fieldErr.notes}>
+                <input className="form-control" placeholder="Add any additional notes..." value={form.notes} onChange={set('notes')} />
+              </Field>
+            </div>
           </SectionBody>
         </section>
 
@@ -705,10 +739,13 @@ function EditPO({ id }) {
             ['Order date', po.order_date],
             ['Expected loading', po.expected_loading_date || '—'],
             ['Loading depot', po.loading_depot_label || '—'],
+            ['Collection location', po.collection_location || '—'],
+            ['Delivery location', po.delivery_location || '—'],
+            ['Payment terms', `${po.payment_terms_days} days`],
             ['Currency', po.currency || 'functional'],
             ['Exchange rate', po.exchange_rate || '—'],
-            ['Payment terms', `${po.payment_terms_days} days`],
-            ['Delivery location', po.delivery_location || '—'],
+            ['Supplier quotation / reference', po.supplier_reference || '—'],
+            ['Internal notes', po.notes || '—'],
           ]} />
         </SectionBody>
       </section>

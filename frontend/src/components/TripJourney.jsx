@@ -6,6 +6,7 @@
  *   Only the ids of the trip being followed are kept in this browser (setJourney).
  * - The bar shows from the PO: on the New PO page (step 1 is current, the hand points at Create PO), and when an
  *   existing PO is opened while no trip is being followed (that PO becomes the trip).
+ * - Opening a sales order while a trip is followed and no sales order is attached yet attaches it to the trip.
  * - When a step is finished, a 4-second banner offers the next page and opens it ("Stay here" cancels).
  *   It waits while a dialog is open.
  * - Back / Continue buttons, clickable finished steps, and swipe left / right on phones (via HandCoach).
@@ -296,6 +297,7 @@ export default function TripJourney() {
 
   const onNewPo = location.pathname === ROUTES.poNew;
   const poMatch = location.pathname.match(/^\/procurement\/purchase-orders\/(\d+)\/?$/);
+  const soMatch = location.pathname.match(/^\/sales\/orders\/(\d+)\/?$/);   // CHANGED
   const ended = endedAt === location.pathname;
 
   // opening a PO while no trip is being followed starts following it
@@ -303,6 +305,13 @@ export default function TripJourney() {
     if (poMatch && !ended && !ctx.po && !ctx.shipment) setJourney({ po: Number(poMatch[1]) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.pathname, ctx.po, ctx.shipment, ended]);
+
+  // CHANGED: opening (or just creating) a sales order while a trip is followed and has no sales order yet
+  // attaches that order to the trip. Once a shipment exists, the order comes from the shipment.
+  useEffect(() => {
+    if (soMatch && !ended && ctx.po && !ctx.so && !ctx.shipment) setJourney({ so: Number(soMatch[1]) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname, ctx.po, ctx.so, ctx.shipment, ended]);
 
   // a step was finished: offer the next page, open it after 4 seconds
   useEffect(() => {

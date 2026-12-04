@@ -8,9 +8,20 @@
  * - POST   /sales-orders/:id/submit/
  * - POST   /sales-orders/:id/cancel/
  * - POST   /approvals/:requestId/approve/ | reject/  { comment }  (the order's pending approval request)
+ *
+ * Form helpers (display only, the server stays the authority for price, cost, margin and tax):
+ * - live line totals, tax and order total
+ * - estimated cost per litre and margin per line (from the purchase order's landed cost when the form is opened
+ *   with ?po=<id>, otherwise from the average cost of stock). Shown only when it is in the order currency.
+ * - tax code per line (active, verified tax configs; blank = Exempt)
+ * - customer contract picker (fills pricing method and fixed price)
+ * - customer credit status (limit, exposure, available)
+ *
+ * Open the create form from a purchase order with  /sales/orders/new?po=<purchaseOrderId>  to pre-fill the
+ * legal entity, currency, delivery location, products and quantities.
  */
-import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
 import Modal from '../../components/Modal';
@@ -20,17 +31,25 @@ import { SectionHeader, SectionBody, KV, EmptyState } from '../../components/Pag
 import { orderStatusPill } from './SalesOrders';
 
 const PRICING = ['FIXED', 'MARKET', 'COST_PLUS'];
+const INCOTERMS = ['EXW', 'FCA', 'FOB', 'CFR', 'CIF', 'DAP', 'DDP'];
 const fmtMoney = (n, c = '') => {
   if (n == null || n === '') return '\u2014';
   const x = Number(n);
   return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
+const fmtRate = (n, c = '') => {
+  if (n == null || n === '' || Number.isNaN(Number(n))) return '\u2014';
+  return `${c ? `${c} ` : ''}${Number(n).toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 4 })}`;
+};
+const fmtPct = (n) => (n == null || Number.isNaN(n) ? '\u2014' : `${n.toFixed(1)}%`);
+const num = (v) => Number(v) || 0;
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const emptyLine = () => ({
   product: '', quantity: '', pricing_method: 'FIXED',
   unit_price: '', base_price: '', premium: '', target_margin_pct: '',
   tax_code: '', tax_rate: '',
 });
+const rightInput = { textAlign: 'right' };
 
 /** Zero / null from the server means "not set" for these optional price fields. */
 const nz = (v) => (v == null || v === '' || Number(v) === 0 ? '' : String(v));
@@ -64,13 +83,27 @@ export default function SalesOrderDetail() {
   return <EditSO id={id} />;
 }
 
+function SummaryBox({ label, value, strong, tone }) {
+  const color = tone === 'bad' ? '#c2272d' : tone === 'good' ? '#15803d' : undefined;
+  return (
+    <div style={{
+      border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', padding: '.55rem .75rem',
+      background: strong ? 'var(--blue-50)' : undefined,
+    }}>
+      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--ink-500)' }}>{label}</div>
+      <div style={{ fontSize: 'var(--fs-lg)', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color }}>{value}</div>
+    </div>
+  );
+}
+
 /* ---------------------------------------------------------------- shared order form (create + edit) */
 
 /**
  * `initial` = a saved order -> edit mode (PUT). No `initial` -> create mode (POST).
+ * `poId`    = create mode only: pre-fill from this purchase order.
  * The legal entity cannot be changed on an existing order (its customer and prices depend on it).
  */
-function OrderForm({ initial, onSaved, onCancel }) {
+function OrderForm({ initial, poId, onSaved, onCancel }) {
   const isEdit = Boolean(initial);
   const { user } = useAuth();
   const { companyParams, notify } = useApp();
@@ -83,6 +116,12 @@ function OrderForm({ initial, onSaved, onCancel }) {
   const [currencies, setCurrencies] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [products, setProducts] = useState([]);
+  const [taxConfigs, setTaxConfigs] = useState([]);
+  const [contracts, setContracts] = useState([]);
+  const [contract, setContract] = useState(() => (isEdit && initial.contract ? String(initial.contract) : ''));
+  const [credit, setCredit] = useState(null);
+  const [costMap, setCostMap] = useState({});          // { productId: { cost, ccy, source } }
+  const [poSource, setPoSource] = useState(null);
   const [form, setForm] = useState(() => (isEdit ? {
     customer: initial.customer != null ? String(initial.customer) : '',
     order_date: initial.order_date || todayISO(),
@@ -100,6 +139,8 @@ function OrderForm({ initial, onSaved, onCancel }) {
   const [fieldErr, setFieldErr] = useState({});
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setLine = (i, k, v) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
+  // changing the tax code drops the saved rate so the server looks up the rate of the new code
+  const pickTax = (i, code) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, tax_code: code, tax_rate: '' } : l)));
 
   useEffect(() => {
     Promise.all([api.products.listAll(), api.currencies.listAll()])
@@ -107,32 +148,174 @@ function OrderForm({ initial, onSaved, onCancel }) {
       .catch((err) => setError(errorMessage(err)));
   }, []);
 
-  // Customers belong to one legal entity.
+  // Pre-fill from a purchase order (create only).
   useEffect(() => {
-    setCustomers([]);
+    if (isEdit || !poId) return undefined;
+    let alive = true;
+    api.purchaseOrders.get(poId)
+      .then((p) => {
+        if (!alive) return;
+        setPoSource(p);
+        setCompany(String(p.company));
+        setForm((f) => ({
+          ...f,
+          currency: p.currency || f.currency,
+          delivery_location: f.delivery_location || p.delivery_location || '',
+        }));
+        if ((p.lines || []).length) {
+          setLines(p.lines.map((l) => ({ ...emptyLine(), product: String(l.product), quantity: String(l.quantity) })));
+        }
+      })
+      .catch((err) => { if (alive) setError(`Could not load purchase order ${poId}: ${errorMessage(err)}`); });
+    return () => { alive = false; };
+  }, [isEdit, poId]);
+
+  // Customers and tax codes belong to one legal entity.
+  useEffect(() => {
+    setCustomers([]); setTaxConfigs([]);
     if (!company) return undefined;
     let alive = true;
     api.customers.listAll({ company, status: 'ACTIVE' })
       .then((c) => { if (alive) setCustomers(c); })
       .catch((err) => { if (alive) setError(errorMessage(err)); });
+    api.taxConfigs.listAll({ company })
+      .then((t) => { if (alive) setTaxConfigs(t); })
+      .catch(() => { if (alive) setTaxConfigs([]); });
     return () => { alive = false; };
   }, [company]);
 
+  // Active contracts of the chosen customer (the contracts list has no customer filter, so it is filtered here).
+  useEffect(() => {
+    setContracts([]);
+    if (!company || !form.customer) return undefined;
+    let alive = true;
+    api.customerContracts.listAll({ company, status: 'ACTIVE' })
+      .then((cs) => {
+        if (!alive) return;
+        const on = form.order_date || todayISO();
+        setContracts(cs.filter((c) => String(c.customer) === String(form.customer)
+          && (!c.valid_from || c.valid_from <= on) && (!c.valid_to || c.valid_to >= on)));
+      })
+      .catch(() => { if (alive) setContracts([]); });
+    return () => { alive = false; };
+  }, [company, form.customer, form.order_date]);
+
+  // Credit position of the chosen customer.
+  useEffect(() => {
+    setCredit(null);
+    if (!form.customer) return undefined;
+    let alive = true;
+    api.customers.creditStatus(form.customer)
+      .then((c) => { if (alive) setCredit(c); })
+      .catch(() => { if (alive) setCredit(null); });
+    return () => { alive = false; };
+  }, [form.customer]);
+
+  const companyCcy = companies.find((c) => String(c.id) === String(company))?.currency || '';
+  const orderCcy = form.currency || companyCcy;
+
+  // Estimated cost per litre: average stock cost, replaced by the purchase order's landed cost when we have one.
+  useEffect(() => {
+    setCostMap({});
+    if (!company) return undefined;
+    let alive = true;
+    api.stockBalances.listAll({ company })
+      .then((rows) => {
+        if (!alive) return;
+        const agg = {};
+        rows.forEach((b) => {
+          const k = String(b.product);
+          agg[k] ||= { q: 0, v: 0 };
+          agg[k].q += Number(b.quantity || 0);
+          agg[k].v += Number(b.value || 0);
+        });
+        const map = {};
+        Object.entries(agg).forEach(([k, a]) => {
+          if (a.q > 0) map[k] = { cost: a.v / a.q, ccy: companyCcy, source: 'average stock cost' };
+        });
+        if (poSource?.landed_cost?.lines) {
+          (poSource.lines || []).forEach((l) => {
+            const lc = poSource.landed_cost.lines.find((x) => x.line === l.id);
+            if (lc?.landed_per_litre != null) {
+              map[String(l.product)] = { cost: Number(lc.landed_per_litre), ccy: poSource.landed_cost.currency, source: 'purchase order landed cost' };
+            }
+          });
+        }
+        setCostMap(map);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [company, companyCcy, poSource]);
+
   const changeCompany = (e) => {
     setCompany(e.target.value);
+    setContract('');
     setForm((f) => ({ ...f, customer: '', currency: '' }));
   };
 
-  /** Picking a customer fills in their currency and payment terms (both can be changed). */
+  /** Picking a customer fills in their currency (it can be changed). Payment terms come from the customer record. */
   const pickCustomer = (e) => {
     const value = e.target.value;
     const c = customers.find((x) => String(x.id) === value);
-    setForm((f) => ({
-      ...f, customer: value,
-      currency: c?.currency || '',
-      delivery_terms: f.delivery_terms || c?.payment_terms || '',
+    setContract('');
+    setForm((f) => ({ ...f, customer: value, currency: c?.currency || f.currency }));
+  };
+
+  /** A contract fills the pricing method and the fixed price of the matching lines. */
+  const pickContract = (value) => {
+    setContract(value);
+    const c = contracts.find((x) => String(x.id) === String(value));
+    if (!c) return;
+    if (c.currency) setForm((f) => ({ ...f, currency: c.currency }));
+    setLines((ls) => ls.map((l) => {
+      if (l.product && String(l.product) !== String(c.product)) return l;
+      return {
+        ...l, product: String(c.product), pricing_method: c.pricing_method,
+        unit_price: c.pricing_method === 'FIXED' ? String(Number(c.price_per_litre)) : l.unit_price,
+      };
     }));
   };
+
+  // ---- live preview (display only)
+  const taxRate = (l) => {
+    const cfg = taxConfigs.find((t) => t.code === l.tax_code);
+    return cfg ? num(cfg.rate_percent) : num(l.tax_rate);
+  };
+  const costOf = (l) => {
+    const cm = costMap[String(l.product)];
+    return cm && cm.ccy === orderCcy ? cm.cost : null;
+  };
+  const priceOf = (l) => {
+    if (l.pricing_method === 'FIXED') return num(l.unit_price);
+    if (l.pricing_method === 'MARKET') return l.base_price ? num(l.base_price) + num(l.premium) : 0;
+    const c = costOf(l);
+    const m = num(l.target_margin_pct);
+    return c != null && m < 100 ? c / (1 - m / 100) : 0;
+  };
+  const rows = lines.map((l) => {
+    const price = priceOf(l);
+    const cost = costOf(l);
+    const total = num(l.quantity) * price;
+    const margin = price > 0 && cost != null ? ((price - cost) / price) * 100 : null;
+    const product = products.find((p) => String(p.id) === String(l.product));
+    const floor = product?.min_margin_pct;
+    const below = floor != null && floor !== '' && margin != null && margin < num(floor);
+    return { price, cost, total, margin, tax: total * taxRate(l) / 100, floor, below, name: product?.name };
+  });
+  const subtotal = rows.reduce((a, r) => a + r.total, 0);
+  const taxTotal = rows.reduce((a, r) => a + r.tax, 0);
+  const orderTotal = subtotal + taxTotal;
+  const costTotal = lines.reduce((a, l, i) => a + (rows[i].cost != null ? rows[i].cost * num(l.quantity) : 0), 0);
+  const allCosted = lines.length > 0 && lines.every((l, i) => !l.product || rows[i].cost != null);
+  const orderMargin = allCosted && subtotal > 0 ? ((subtotal - costTotal) / subtotal) * 100 : null;
+  const costSources = [...new Set(lines.map((l) => costMap[String(l.product)]).filter((c) => c && c.ccy === orderCcy).map((c) => c.source))];
+  const missingCost = lines.some((l) => l.product && costOf(l) == null);
+  const belowRows = rows.filter((r) => r.below);
+
+  const creditLimit = credit ? num(credit.credit_limit) : 0;
+  const creditAvail = credit && creditLimit > 0 ? num(credit.available) : null;
+  const overCredit = creditAvail != null && orderCcy === companyCcy && orderTotal > creditAvail;
+  const selectedCustomer = customers.find((c) => String(c.id) === String(form.customer));
 
   const submit = async (e) => {
     e.preventDefault(); setError(''); setFieldErr({});
@@ -158,7 +341,7 @@ function OrderForm({ initial, onSaved, onCancel }) {
           ...(l.pricing_method === 'MARKET' && l.base_price ? { base_price: l.base_price } : {}),
           ...(l.pricing_method === 'MARKET' && l.premium ? { premium: l.premium } : {}),
           ...(l.pricing_method === 'COST_PLUS' ? { target_margin_pct: l.target_margin_pct } : {}),
-          // keep the tax settings of lines that were already saved with one
+          // blank tax code = exempt. A saved rate is kept only while its code is unchanged.
           ...(l.tax_code ? { tax_code: l.tax_code, ...(l.tax_rate !== '' ? { tax_rate: l.tax_rate } : {}) } : {}),
         })),
       };
@@ -168,12 +351,14 @@ function OrderForm({ initial, onSaved, onCancel }) {
         const newCurrency = form.currency || null;
         body.required_date = form.required_date || null;
         body.currency = newCurrency;
+        body.contract = contract ? Number(contract) : null;
         // The booked exchange rate belongs to the old currency; clear it so the server fetches the new one.
         if (newCurrency !== (initial.currency || null)) body.exchange_rate = null;
         so = await api.salesOrders.update(initial.id, body);
         notify('Sales order updated.', 'success');
       } else {
         ['required_date', 'currency'].forEach((k) => { if (!body[k]) delete body[k]; });
+        if (contract) body.contract = Number(contract);
         so = await api.salesOrders.create(body);
         notify('Sales order created.', 'success');
       }
@@ -184,6 +369,8 @@ function OrderForm({ initial, onSaved, onCancel }) {
 
   // An edited order may point at a customer who is no longer ACTIVE; keep them selectable.
   const customerMissing = form.customer && !customers.some((c) => String(c.id) === String(form.customer));
+  const contractMissing = contract && !contracts.some((c) => String(c.id) === String(contract));
+  const taxOptions = useMemo(() => taxConfigs.filter((t) => t.is_active && t.verified_at), [taxConfigs]);
 
   return (
     <>
@@ -209,6 +396,23 @@ function OrderForm({ initial, onSaved, onCancel }) {
                   {customers.map((c) => <option key={c.id} value={c.id}>{c.code} &middot; {c.name}</option>)}
                 </select>
               </Field>
+              <Field label="Customer contract" err={fieldErr.contract}>
+                <>
+                  <select className="form-select" value={contract} onChange={(e) => pickContract(e.target.value)} disabled={!form.customer}>
+                    <option value="">{form.customer ? 'No contract' : 'Select the customer first'}</option>
+                    {contractMissing && <option value={contract}>{initial?.contract_label || `Contract #${contract}`}</option>}
+                    {contracts.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.reference} &middot; {String(c.pricing_method).replace('_', ' ')}
+                        {c.pricing_method === 'FIXED' ? ` \u00b7 ${Number(c.price_per_litre)}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {form.customer && !contracts.length && (
+                    <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>This customer has no active contract on the order date.</p>
+                  )}
+                </>
+              </Field>
               <Field label="Currency" err={fieldErr.currency}>
                 <select className="form-select" value={form.currency} onChange={set('currency')}>
                   <option value="">Company currency</option>
@@ -224,10 +428,39 @@ function OrderForm({ initial, onSaved, onCancel }) {
               <Field label="Delivery location" err={fieldErr.delivery_location}>
                 <input className="form-control" value={form.delivery_location} onChange={set('delivery_location')} />
               </Field>
-              <Field label="Terms" err={fieldErr.delivery_terms}>
-                <input className="form-control" value={form.delivery_terms} onChange={set('delivery_terms')} />
+              <Field label="Delivery terms" err={fieldErr.delivery_terms}>
+                <>
+                  <input className="form-control" list="delivery-terms-list" placeholder="e.g. DAP, CIF, FOB"
+                         value={form.delivery_terms} onChange={set('delivery_terms')} />
+                  <datalist id="delivery-terms-list">
+                    {INCOTERMS.map((t) => <option key={t} value={t} />)}
+                  </datalist>
+                </>
               </Field>
             </div>
+
+            {credit && (
+              <div style={{ marginTop: '1rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(11rem,1fr))', gap: '.6rem' }}>
+                  <SummaryBox label="Credit limit" value={creditLimit > 0 ? fmtMoney(creditLimit, companyCcy) : 'No limit set'} />
+                  <SummaryBox label="Current exposure" value={fmtMoney(credit.exposure, companyCcy)} />
+                  <SummaryBox label="Available credit" value={creditAvail != null ? fmtMoney(creditAvail, companyCcy) : '\u2014'}
+                              tone={creditAvail != null && creditAvail <= 0 ? 'bad' : undefined} />
+                  <SummaryBox label="Payment terms"
+                              value={selectedCustomer ? `${selectedCustomer.credit_period_days} days` : '\u2014'} />
+                </div>
+                {(credit.overdue_invoices || []).length > 0 && (
+                  <div className="alert alert-warning mt-2 mb-0" role="alert">
+                    This customer has {credit.overdue_invoices.length} overdue invoice{credit.overdue_invoices.length !== 1 ? 's' : ''}.
+                  </div>
+                )}
+                {overCredit && (
+                  <div className="alert alert-danger mt-2 mb-0" role="alert">
+                    This order ({fmtMoney(orderTotal, orderCcy)}) is more than the available credit. The invoice cannot be posted unless someone with credit override permission approves it.
+                  </div>
+                )}
+              </div>
+            )}
           </SectionBody>
         </section>
 
@@ -242,71 +475,109 @@ function OrderForm({ initial, onSaved, onCancel }) {
               <table className="table mb-0">
                 <thead>
                   <tr>
-                    <th>Product</th>
-                    <th className="text-right">Qty</th>
-                    <th>Pricing</th>
-                    <th className="text-right">Fixed / base price</th>
-                    <th className="text-right">Premium</th>
-                    <th className="text-right">Target margin %</th>
+                    <th style={{ minWidth: '13rem' }}>Product</th>
+                    <th className="text-right" style={{ minWidth: '8rem' }}>Qty</th>
+                    <th style={{ minWidth: '9rem' }}>Pricing</th>
+                    <th className="text-right" style={{ minWidth: '8rem' }}>Fixed / base price</th>
+                    <th className="text-right" style={{ minWidth: '7rem' }}>Premium</th>
+                    <th className="text-right" style={{ minWidth: '7rem' }}>Target margin %</th>
+                    <th style={{ minWidth: '9rem' }}>Tax</th>
+                    <th className="text-right" style={{ minWidth: '8rem' }}>Est. cost / L</th>
+                    <th className="text-right" style={{ minWidth: '7rem' }}>Est. margin</th>
+                    <th className="text-right" style={{ minWidth: '9rem' }}>Line total</th>
                     <th style={{ width: '3rem' }}></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {lines.map((l, i) => (
-                    <tr key={i}>
-                      <td>
-                        <select className="form-select" value={l.product} onChange={(e) => setLine(i, 'product', e.target.value)}>
-                          <option value="">&mdash;</option>
-                          {products.map((p) => <option key={p.id} value={p.id}>{p.code} &middot; {p.name}</option>)}
-                        </select>
-                      </td>
-                      <td><input type="number" step="0.001" className="form-control num" value={l.quantity} onChange={(e) => setLine(i, 'quantity', e.target.value)} /></td>
-                      <td>
-                        <select className="form-select" value={l.pricing_method} onChange={(e) => setLine(i, 'pricing_method', e.target.value)}>
-                          {PRICING.map((p) => <option key={p} value={p}>{p.replace('_', ' ')}</option>)}
-                        </select>
-                      </td>
-                      <td>
-                        {l.pricing_method === 'FIXED' ? (
-                          <input type="number" step="0.000001" className="form-control num" value={l.unit_price}
-                                 onChange={(e) => setLine(i, 'unit_price', e.target.value)} />
-                        ) : (
-                          <input type="number" step="0.000001" className="form-control num" value={l.base_price}
-                                 onChange={(e) => setLine(i, 'base_price', e.target.value)} disabled={l.pricing_method === 'COST_PLUS'} />
-                        )}
-                      </td>
-                      <td>
-                        <input type="number" step="0.000001" className="form-control num" value={l.premium}
-                               onChange={(e) => setLine(i, 'premium', e.target.value)} disabled={l.pricing_method !== 'MARKET'} />
-                      </td>
-                      <td>
-                        <input type="number" step="0.001" className="form-control num" value={l.target_margin_pct}
-                               onChange={(e) => setLine(i, 'target_margin_pct', e.target.value)} disabled={l.pricing_method !== 'COST_PLUS'} />
-                      </td>
-                      <td>
-                        {lines.length > 1 && (
-                          <button type="button" className="btn btn-icon" title="Remove line" aria-label="Remove line"
-                                  onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}>
-                            <i className="bi bi-x-lg"></i>
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {lines.map((l, i) => {
+                    const r = rows[i];
+                    const savedTaxMissing = l.tax_code && !taxOptions.some((t) => t.code === l.tax_code);
+                    return (
+                      <tr key={i}>
+                        <td>
+                          <select className="form-select" value={l.product} onChange={(e) => setLine(i, 'product', e.target.value)}>
+                            <option value="">&mdash;</option>
+                            {products.map((p) => <option key={p.id} value={p.id}>{p.code} &middot; {p.name}</option>)}
+                          </select>
+                        </td>
+                        <td><input type="number" step="0.001" className="form-control num" style={rightInput} value={l.quantity} onChange={(e) => setLine(i, 'quantity', e.target.value)} /></td>
+                        <td>
+                          <select className="form-select" value={l.pricing_method} onChange={(e) => setLine(i, 'pricing_method', e.target.value)}>
+                            {PRICING.map((p) => <option key={p} value={p}>{p.replace('_', ' ')}</option>)}
+                          </select>
+                        </td>
+                        <td>
+                          {l.pricing_method === 'FIXED' ? (
+                            <input type="number" step="0.000001" className="form-control num" style={rightInput} value={l.unit_price}
+                                   onChange={(e) => setLine(i, 'unit_price', e.target.value)} />
+                          ) : (
+                            <input type="number" step="0.000001" className="form-control num" style={rightInput} value={l.base_price}
+                                   onChange={(e) => setLine(i, 'base_price', e.target.value)} disabled={l.pricing_method === 'COST_PLUS'} />
+                          )}
+                        </td>
+                        <td>
+                          <input type="number" step="0.000001" className="form-control num" style={rightInput} value={l.premium}
+                                 onChange={(e) => setLine(i, 'premium', e.target.value)} disabled={l.pricing_method !== 'MARKET'} />
+                        </td>
+                        <td>
+                          <input type="number" step="0.001" className="form-control num" style={rightInput} value={l.target_margin_pct}
+                                 onChange={(e) => setLine(i, 'target_margin_pct', e.target.value)} disabled={l.pricing_method !== 'COST_PLUS'} />
+                        </td>
+                        <td>
+                          <select className="form-select" value={l.tax_code} onChange={(e) => pickTax(i, e.target.value)}>
+                            <option value="">Exempt</option>
+                            {savedTaxMissing && <option value={l.tax_code}>{l.tax_code}</option>}
+                            {taxOptions.map((t) => <option key={t.id} value={t.code}>{t.code} ({t.rate_percent}%)</option>)}
+                          </select>
+                        </td>
+                        <td className="cell-num">{r.cost != null ? fmtRate(r.cost) : '\u2014'}</td>
+                        <td className="cell-num" style={{ color: r.below ? '#c2272d' : undefined, fontWeight: r.below ? 700 : undefined }}>
+                          {fmtPct(r.margin)}
+                        </td>
+                        <td className="cell-num fw-600">{r.total ? fmtMoney(r.total) : '\u2014'}</td>
+                        <td>
+                          {lines.length > 1 && (
+                            <button type="button" className="btn btn-icon" title="Remove line" aria-label="Remove line"
+                                    onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}>
+                              <i className="bi bi-x-lg"></i>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
+
           <SectionBody>
-            <p className="text-muted-soft" style={{ fontSize: '0.8125rem', margin: 0 }}>
-              The server applies <code>apply_line_pricing</code> and blocks margins below the product or company floor
-              unless you hold <code>sales.below_margin</code>.
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(11rem,1fr))', gap: '.6rem' }}>
+              <SummaryBox label="Subtotal" value={fmtMoney(subtotal, orderCcy)} />
+              <SummaryBox label="Tax" value={fmtMoney(taxTotal, orderCcy)} />
+              <SummaryBox label="Order total" value={fmtMoney(orderTotal, orderCcy)} strong />
+              <SummaryBox label="Estimated margin" value={fmtPct(orderMargin)}
+                          tone={belowRows.length ? 'bad' : orderMargin != null ? 'good' : undefined} />
+            </div>
+
+            {belowRows.length > 0 && (
+              <div className="alert alert-warning mt-3 mb-0" role="alert">
+                {belowRows.map((r) => `${r.name}: ${fmtPct(r.margin)} is below the minimum margin of ${r.floor}%`).join('. ')}.
+                {' '}Only users with permission to sell below margin can save this order.
+              </div>
+            )}
+
+            <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+              Totals and margins here are estimates. The server sets the final price, cost, margin and tax when the order is saved
+              and checks the price against the minimum margin; you need permission to sell below it.
+              {costSources.length > 0 && ` Estimated cost comes from the ${costSources.join(' and ')}.`}
+              {missingCost && ' Cost is not shown for lines with no stock or purchase cost in the order currency.'}
               {isEdit && ' Saving replaces all lines and recalculates cost, margin and totals.'}
             </p>
           </SectionBody>
         </section>
 
-        <div className="d-flex gap-2">
+        <div className="d-flex gap-2" style={{ marginTop: '1rem' }}>
           <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>Cancel</button>
           <button className="btn btn-primary" disabled={busy}>
             <i className="bi bi-save"></i>
@@ -321,6 +592,9 @@ function OrderForm({ initial, onSaved, onCancel }) {
 /* ---------------------------------------------------------------- create */
 
 function CreateSO({ onCreated, onCancel }) {
+  const [params] = useSearchParams();
+  const poId = params.get('po') || '';
+
   return (
     <div>
       <div className="page-header">
@@ -328,7 +602,10 @@ function CreateSO({ onCreated, onCancel }) {
          
           <div className="page-header__text">
             <h1 className="page-title">New sales order</h1>
-            <p className="page-subtitle">Pricing is applied per line when the order is saved</p>
+            <p className="page-subtitle">
+              {poId ? 'Pre-filled from the purchase order. Pricing is applied per line when the order is saved'
+                : 'Pricing is applied per line when the order is saved'}
+            </p>
           </div>
         </div>
         <div className="page-header__actions">
@@ -339,7 +616,7 @@ function CreateSO({ onCreated, onCancel }) {
         </div>
       </div>
 
-      <OrderForm onSaved={onCreated} onCancel={onCancel} />
+      <OrderForm poId={poId} onSaved={onCreated} onCancel={onCancel} />
     </div>
   );
 }
@@ -583,7 +860,9 @@ function EditSO({ id }) {
         <SectionHeader first icon="bi-info-circle" title="Order Details" />
         <SectionBody>
           <KV items={[
+            ['Legal entity', so.company_label || so.company],
             ['Customer', so.customer_label || so.customer],
+            ['Customer contract', so.contract_label || '\u2014'],
             ['Order date', so.order_date],
             ['Required date', so.required_date || '\u2014'],
             ['Delivery location', so.delivery_location || '\u2014'],
