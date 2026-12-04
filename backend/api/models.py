@@ -708,6 +708,12 @@ class PurchaseOrder(FXDoc, TotalsMixin):
     payment_terms_days = models.PositiveIntegerField(default=30)
     status = Choice('DRAFT AWAITING_APPROVAL APPROVED PARTIALLY_RECEIVED RECEIVED INVOICED CLOSED CANCELLED')
 
+    collection_location = Char(200, default='')
+    supplier_reference = Char(80, default='')
+    notes = Text(default='')
+
+
+
 
 class PurchaseOrderLine(Line):
     order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name='lines')
