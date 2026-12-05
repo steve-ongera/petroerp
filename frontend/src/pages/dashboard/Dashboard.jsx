@@ -10,14 +10,23 @@
  * The server strips financial data for users without finance.view. The page only formats values.
  * Every figure is shown in full (no k / M abbreviations). Charts are dependency-free SVG.
  *
- * Layout (matches the design mock-up):
- *   header  : big title + subtitle | Daily/Weekly/Monthly/Annual pill + month picker
- *   row 1   : metric cards
- *   row 2   : Revenue & Margin (7 cols)      | Expense Breakdown (5 cols)
- *   row 3   : Shipment Profitability (6 cols)| Financial Summary (6 cols)
+ * Structure (same as the Purchase orders page):
+ *   .page-header  : page-header__lead (title + subtitle)  |  page-header__actions (period + month + refresh)
+ *   stat-grid     : metric cards (unchanged)
+ *   .page-card    : every panel is a <section className="page-card"> with a .table-wrap__header
+ *                   (panel-title + chart-card__subtitle) and a body of ONE fixed height, so all four
+ *                   panels are exactly the same size. Long content (financial summary, long legends,
+ *                   many shipments) scrolls inside its own panel instead of stretching it.
+ *
+ * Layout:
+ *   row 1 : metric cards
+ *   row 2 : Revenue & Margin (6 cols)         | Expense Breakdown (6 cols)
+ *   row 3 : Shipment Profitability (6 cols)   | Financial Summary (6 cols)
+ *
+ * The filter group (Daily/Weekly/Monthly/Annual + month + refresh) is always pinned to the far
+ * right end of the header, on every screen size.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
 import { useAccess } from '../../utils/access';
 import api, { errorMessage } from '../../services/api';
@@ -208,31 +217,25 @@ export default function Dashboard() {
     });
   }, [data]);
   const hasShare = summaryRows.some((r) => r.share_pct != null);
-
-  const links = [
-    can('procurement.view') && { to: '/procurement/purchase-orders', icon: 'bi-bag', label: 'Purchase orders' },
-    can('sales.view') && { to: '/sales/orders', icon: 'bi-receipt', label: 'Sales orders' },
-    can('shipments.view') && { to: '/logistics/shipments', icon: 'bi-truck', label: 'Shipments' },
-    can('payments.view') && { to: '/finance/payments', icon: 'bi-cash-coin', label: 'Payments' },
-    can('approvals.decide') && { to: '/approvals', icon: 'bi-check2-square', label: 'Approvals' },
-    can('reports.view') && { to: '/reports', icon: 'bi-bar-chart', label: 'Reports' },
-    can('ai.view') && { to: '/ai', icon: 'bi-stars', label: 'AI assistant' },
-    can('audit.view') && { to: '/admin/audit', icon: 'bi-shield-check', label: 'Audit log' },
-  ].filter(Boolean);
+  const financeEmpty = canFinance ? null : 'Visible to roles with finance access';
 
   return (
     <div className="dx">
       <style>{STYLES}</style>
 
-      {/* ---------- Page header ---------- */}
+      {/* ---------- Page header (same structure as Purchase orders) ---------- */}
       <div className="page-header">
-        <div>
-          <h1 className="page-title">Dashboard</h1>
-          <p className="page-subtitle">
-            Overview of your petroleum business performance
-            {activeCompanyObj ? ` · ${activeCompanyObj.name}` : ''}
-          </p>
+        <div className="page-header__lead">
+          <div className="page-header__text">
+            <h1 className="page-title">Dashboard</h1>
+            <p className="page-subtitle">
+              Overview of your petroleum business performance
+              {activeCompanyObj ? ` · ${activeCompanyObj.name}` : ''}
+            </p>
+          </div>
         </div>
+
+        {/* filters: always pinned to the far right end of the header */}
         <div className="page-header__actions dx-controls">
           <div className="dx-pills" role="tablist" aria-label="Period">
             {PERIODS.map((p) => (
@@ -258,7 +261,7 @@ export default function Dashboard() {
               aria-label="Reporting month"
             />
           </label>
-          <button className="dx-refresh" onClick={load} disabled={loading} aria-label="Refresh" title="Refresh">
+          <button type="button" className="dx-refresh" onClick={load} disabled={loading} aria-label="Refresh" title="Refresh">
             <i className={`bi bi-arrow-clockwise ${loading ? 'dx-spin' : ''}`}></i>
           </button>
         </div>
@@ -287,13 +290,13 @@ export default function Dashboard() {
         <>
           {/* ---------- Row 1: key metrics (unchanged) ---------- */}
           {statKeys.length === 0 ? (
-            <div className="chart-card">
+            <section className="page-card">
               <div className="empty-state">
                 <i className="bi bi-speedometer2"></i>
                 <h6>No metrics available</h6>
                 <p className="text-muted-soft">The server has not returned any figures for this period</p>
               </div>
-            </div>
+            </section>
           ) : (
             <div className="stat-grid">
               {statKeys.map((key) => {
@@ -325,8 +328,8 @@ export default function Dashboard() {
 
           {/* ---------- Row 2: Revenue & Margin | Expense Breakdown ---------- */}
           <div className="row g-3 dx-row">
-            <div className="col-12 col-lg-7">
-              <ChartCard
+            <div className="col-12 col-lg-6">
+              <Panel
                 icon="bi-bar-chart-line-fill"
                 title="Revenue & Margin"
                 legend={revenueSeries.length > 0 ? [
@@ -335,7 +338,7 @@ export default function Dashboard() {
                 ] : null}
                 empty={revenueSeries.length === 0}
                 emptyIcon="bi-bar-chart-line"
-                emptyText={canFinance ? 'No revenue recorded yet' : 'Visible to roles with finance access'}
+                emptyText={financeEmpty || 'No revenue recorded yet'}
               >
                 <ComboChart
                   labels={trendLabels}
@@ -346,14 +349,14 @@ export default function Dashboard() {
                   fmtLeft={fmtWhole}
                   fmtRight={(v) => `${fmtWhole(v)}%`}
                 />
-              </ChartCard>
+              </Panel>
             </div>
 
-            <div className="col-12 col-lg-5">
-              <ChartCard
+            <div className="col-12 col-lg-6">
+              <Panel
                 icon={donutIsExpenses ? 'bi-pie-chart-fill' : 'bi-box-seam-fill'}
                 title={donutIsExpenses ? 'Expense Breakdown' : 'Shipments by Status'}
-                pill={donutItems.length > 0 ? `${donutItems.length} ${donutIsExpenses ? 'Categories' : 'Statuses'}` : null}
+                meta={donutItems.length > 0 ? `${donutItems.length} ${donutIsExpenses ? 'categories' : 'statuses'}` : null}
                 empty={donutItems.length === 0}
                 emptyIcon="bi-pie-chart"
                 emptyText="Nothing to show for this period"
@@ -365,37 +368,36 @@ export default function Dashboard() {
                   centerMid={donutIsExpenses ? currency : 'Shipments'}
                   centerText={donutIsExpenses ? fmtWhole(donutTotal) : fmtNum(donutTotal)}
                 />
-              </ChartCard>
+              </Panel>
             </div>
           </div>
 
           {/* ---------- Row 3: Shipment Profitability | Financial Summary ---------- */}
           <div className="row g-3 dx-row">
             <div className="col-12 col-lg-6">
-              <ChartCard
+              <Panel
                 icon="bi-graph-up-arrow"
                 title="Shipment Profitability"
-                subtitle="Best and worst shipments by contribution"
-                pill={profitItems.length > 0 ? `${profitItems.length} Shipments` : null}
+                meta={profitItems.length > 0 ? `${profitItems.length} shipment${profitItems.length !== 1 ? 's' : ''}` : null}
                 empty={profitItems.length === 0}
                 emptyIcon="bi-bar-chart"
-                emptyText={canFinance ? 'No costed shipments in this period' : 'Visible to roles with finance access'}
+                emptyText={financeEmpty || 'No costed shipments in this period'}
               >
                 <HBarChart items={profitItems} fmt={fmtWhole} fmtFull={(v) => fmtMoney(v, currency)} />
-              </ChartCard>
+              </Panel>
             </div>
 
             <div className="col-12 col-lg-6">
-              <ChartCard
+              <Panel
                 icon="bi-calculator-fill"
                 title="Financial Summary"
-                subtitle="Income and expenses overview"
+                meta={summaryRows.length > 0 ? 'Income and expenses' : null}
                 empty={summaryRows.length === 0}
                 emptyIcon="bi-calculator"
-                emptyText={canFinance ? 'No summary for this period' : 'Visible to roles with finance access'}
+                emptyText={financeEmpty || 'No summary for this period'}
                 flush
               >
-                <div className="table-responsive">
+                <div className="table-responsive dx-scroll">
                   <table className="dx-summary">
                     <thead>
                       <tr>
@@ -420,25 +422,9 @@ export default function Dashboard() {
                     </tbody>
                   </table>
                 </div>
-              </ChartCard>
+              </Panel>
             </div>
           </div>
-
-          {/* ---------- Quick links ---------- */}
-          {links.length > 0 && (
-            <>
-              <div className="dx-links-title">Jump to</div>
-              <div className="dx-links">
-                {links.map((l) => (
-                  <Link key={l.to} to={l.to} className="chart-card dx-link">
-                    <span className="dx-link__icon" aria-hidden="true"><i className={`bi ${l.icon}`}></i></span>
-                    <span className="dx-link__label">{l.label}</span>
-                    <i className="bi bi-chevron-right dx-link__chev" aria-hidden="true"></i>
-                  </Link>
-                ))}
-              </div>
-            </>
-          )}
         </>
       )}
     </div>
@@ -461,43 +447,42 @@ function DashboardSkeleton() {
         ))}
       </div>
       <div className="row g-3 dx-row">
-        <div className="col-12 col-lg-7">
-          <div className="chart-card h-100">
-            <div className="skeleton" style={{ width: 200, height: 18, marginBottom: 16 }}></div>
-            <div className="skeleton" style={{ width: '100%', height: 260 }}></div>
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="col-12 col-lg-6">
+            <section className="page-card dx-panel">
+              <div className="table-wrap__header">
+                <div className="skeleton" style={{ width: 170, height: 18 }}></div>
+              </div>
+              <div className="dx-panel__body">
+                <div className="skeleton" style={{ width: '100%', height: '100%' }}></div>
+              </div>
+            </section>
           </div>
-        </div>
-        <div className="col-12 col-lg-5">
-          <div className="chart-card h-100">
-            <div className="skeleton" style={{ width: 150, height: 18, marginBottom: 16 }}></div>
-            <div className="skeleton" style={{ width: '100%', height: 260 }}></div>
-          </div>
-        </div>
+        ))}
       </div>
     </div>
   );
 }
 
-/* ------------------------------------------------------------------ chart card shell */
-function ChartCard({ icon, title, subtitle, legend, pill, empty, emptyIcon, emptyText, flush, children }) {
+/* ------------------------------------------------------------------ panel shell (all four panels share this, so they are identical in size) */
+function Panel({ icon, title, meta, legend, empty, emptyIcon, emptyText, flush, children }) {
   return (
-    <div className="chart-card h-100 dx-card">
-      <div className="dx-card__head">
-        <span className="dx-card__tile" aria-hidden="true"><i className={`bi ${icon}`}></i></span>
-        <div className="dx-card__titles">
-          <div className="dx-card__title">{title}</div>
-          {subtitle && <div className="dx-card__sub">{subtitle}</div>}
-        </div>
+    <section className="page-card dx-panel">
+      <div className="table-wrap__header">
+        <span className="panel-title">
+          <i className={`bi ${icon} text-brand`} aria-hidden="true"></i>
+          {title}
+        </span>
         {legend && (
-          <ul className="dx-legend dx-legend--head">
+          <ul className="dx-legend">
             {legend.map((l) => (
               <li key={l.name}><span className="dx-dot" style={{ background: l.color }} />{l.name}</li>
             ))}
           </ul>
         )}
-        {pill && <span className="dx-pill-tag">{pill}</span>}
+        {meta && <span className="chart-card__subtitle">{meta}</span>}
       </div>
-      <div className={flush ? 'dx-card__body dx-card__body--flush' : 'dx-card__body'}>
+      <div className={flush ? 'dx-panel__body dx-panel__body--flush' : 'dx-panel__body'}>
         {empty ? (
           <div className="empty-state">
             <i className={`bi ${emptyIcon}`}></i>
@@ -505,7 +490,7 @@ function ChartCard({ icon, title, subtitle, legend, pill, empty, emptyIcon, empt
           </div>
         ) : children}
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -543,7 +528,7 @@ function ComboChart({ labels, bars, line, fmtLeft, fmtRight }) {
   const linePts = line ? line.values.map((v, i) => [cx(i), yR(v)]) : [];
 
   return (
-    <div className="dx-chart">
+    <div className="dx-chart dx-chart--fit">
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Revenue and gross margin" onMouseLeave={() => setHover(null)}>
         <defs>
           <linearGradient id="dx-bar" x1="0" y1="0" x2="0" y2="1">
@@ -627,77 +612,130 @@ function ComboChart({ labels, bars, line, fmtLeft, fmtRight }) {
   );
 }
 
-/* ------------------------------------------------------------------ donut chart */
+/* ------------------------------------------------------------------ donut chart
+ * Thin ring. Every slice has a leader line in its own colour: it leaves the slice radially,
+ * bends, and runs horizontally to a one-line label "Name - 21.05%" (left labels end at the line,
+ * right labels start at it). Labels are spread vertically so they never overlap.
+ * Full amounts show in the centre and in the tooltip when a slice is hovered.
+ */
 function DonutChart({ items, fmt, centerTop, centerMid, centerText }) {
   const [active, setActive] = useState(null);
   const total = items.reduce((a, b) => a + b.value, 0);
   if (!total) return <div className="dx-empty">No data.</div>;
 
-  const R = 68;
+  const W = 640;
+  const H = 360;
+  const cx = W / 2;
+  const cy = H / 2;
+  const R = 92;
+  const SW = 26;
+  const outer = R + SW / 2;
   const C = 2 * Math.PI * R;
+  const tailX = outer + 46;               // where the horizontal part of every leader ends
+
   let acc = 0;
-  const a = active != null ? items[active] : null;
+  const slices = items.map((it, i) => {
+    const frac = it.value / total;
+    const start = acc;
+    acc += frac;
+    const theta = (start + frac / 2) * 2 * Math.PI - Math.PI / 2;
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    return {
+      ...it,
+      i,
+      frac,
+      len: frac * C,
+      off: start * C,
+      side: cos >= 0 ? 1 : -1,
+      x0: cx + (outer + 1) * cos,          // leader starts on the ring's outer edge
+      y0: cy + (outer + 1) * sin,
+      x1: cx + (outer + 16) * cos,         // bend
+      y: cy + (outer + 16) * sin,          // label height (spread below)
+    };
+  });
+
+  // keep a minimum gap between labels on each side
+  [1, -1].forEach((side) => {
+    const col = slices.filter((s) => s.side === side).sort((a, b) => a.y - b.y);
+    if (!col.length) return;
+    const lo = 22;
+    const hi = H - 22;
+    const gap = Math.min(32, (hi - lo) / Math.max(col.length - 1, 1));
+    col.forEach((s, k) => { s.y = Math.max(s.y, k ? col[k - 1].y + gap : lo); });
+    if (col[col.length - 1].y > hi) col[col.length - 1].y = hi;
+    for (let k = col.length - 2; k >= 0; k -= 1) col[k].y = Math.min(col[k].y, col[k + 1].y - gap);
+  });
+
+  const a = active != null ? slices[active] : null;
 
   return (
-    <div className="dx-donut">
-      <svg viewBox="0 0 200 200" role="img" aria-label="Breakdown" className="dx-donut__svg">
-        <circle cx="100" cy="100" r={R} fill="none" stroke="currentColor" strokeOpacity="0.08" strokeWidth="26" />
-        {items.map((it, i) => {
-          const len = (it.value / total) * C;
-          const off = acc;
-          acc += len;
+    <div className="dx-chart dx-chart--scroll">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Breakdown" className="dx-donut__svg">
+        <circle cx={cx} cy={cy} r={R} fill="none" stroke="currentColor" strokeOpacity="0.06" strokeWidth={SW} />
+
+        {slices.map((s) => (
+          <circle
+            key={s.label}
+            cx={cx}
+            cy={cy}
+            r={R}
+            fill="none"
+            stroke={s.color}
+            strokeWidth={active === s.i ? SW + 4 : SW}
+            strokeDasharray={`${Math.max(s.len - (slices.length > 1 ? 1 : 0), 0)} ${C}`}
+            strokeDashoffset={-s.off}
+            transform={`rotate(-90 ${cx} ${cy})`}
+            style={{ transition: 'stroke-width .15s' }}
+            onMouseEnter={() => setActive(s.i)}
+            onMouseLeave={() => setActive(null)}
+          >
+            <title>{`${s.label}: ${fmt(s.value)} (${(s.frac * 100).toFixed(2)}%)`}</title>
+          </circle>
+        ))}
+
+        {slices.map((s) => {
+          const ex = cx + s.side * tailX;
+          const on = active == null || active === s.i;
           return (
-            <circle
-              key={it.label}
-              cx="100"
-              cy="100"
-              r={R}
-              fill="none"
-              stroke={it.color}
-              strokeWidth={active === i ? 31 : 26}
-              strokeDasharray={`${Math.max(len - (items.length > 1 ? 1.5 : 0), 0)} ${C}`}
-              strokeDashoffset={-off}
-              transform="rotate(-90 100 100)"
-              style={{ transition: 'stroke-width .15s' }}
-              onMouseEnter={() => setActive(i)}
+            <g
+              key={`l-${s.label}`}
+              opacity={on ? 1 : 0.35}
+              onMouseEnter={() => setActive(s.i)}
               onMouseLeave={() => setActive(null)}
             >
-              <title>{`${it.label}: ${fmt(it.value)} (${((it.value / total) * 100).toFixed(1)}%)`}</title>
-            </circle>
+              <path
+                d={`M${s.x0},${s.y0} L${s.x1},${s.y} L${ex},${s.y}`}
+                fill="none"
+                stroke={s.color}
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+              />
+              <text
+                x={ex + s.side * 6}
+                y={s.y + 4}
+                textAnchor={s.side === 1 ? 'start' : 'end'}
+                className="dx-donut__label"
+              >
+                {truncate(s.label, 16)} - {(s.frac * 100).toFixed(2)}%
+              </text>
+            </g>
           );
         })}
+
         {a ? (
           <>
-            <text x="100" y="96" textAnchor="middle" className="dx-donut__mid">{truncate(a.label, 14)}</text>
-            <text x="100" y="118" textAnchor="middle" className="dx-donut__value">{((a.value / total) * 100).toFixed(1)}%</text>
+            <text x={cx} y={cy - 8} textAnchor="middle" className="dx-donut__mid">{truncate(a.label, 18)}</text>
+            <text x={cx} y={cy + 14} textAnchor="middle" className="dx-donut__value">{fmt(a.value)}</text>
           </>
         ) : (
           <>
-            <text x="100" y="88" textAnchor="middle" className="dx-donut__mid">{centerTop}</text>
-            {centerMid && <text x="100" y="104" textAnchor="middle" className="dx-donut__mid">{centerMid}</text>}
-            <text x="100" y="126" textAnchor="middle" className="dx-donut__value">{centerText}</text>
+            <text x={cx} y={cy - 12} textAnchor="middle" className="dx-donut__mid">{centerTop}</text>
+            {centerMid && <text x={cx} y={cy + 4} textAnchor="middle" className="dx-donut__mid">{centerMid}</text>}
+            <text x={cx} y={cy + 26} textAnchor="middle" className="dx-donut__value">{centerText}</text>
           </>
         )}
       </svg>
-      <ul className="dx-donut__legend">
-        {items.map((it, i) => (
-          <li
-            key={it.label}
-            className={active === i ? 'is-active' : ''}
-            onMouseEnter={() => setActive(i)}
-            onMouseLeave={() => setActive(null)}
-          >
-            <span className="dx-dot" style={{ background: it.color }} />
-            <div className="dx-donut__txt">
-              <div className="dx-donut__name">{it.label}</div>
-              <div className="dx-donut__amt">
-                <strong>{fmt(it.value)}</strong>
-                <span>{((it.value / total) * 100).toFixed(1)}%</span>
-              </div>
-            </div>
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }
@@ -721,27 +759,29 @@ function HBarChart({ items, fmt, fmtFull }) {
   const zero = x(0);
 
   return (
-    <div className="dx-chart">
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Contribution by shipment" onMouseLeave={() => setHover(null)}>
-        <line x1={zero} x2={zero} y1={pt} y2={H - pb} stroke="currentColor" strokeOpacity="0.3" />
-        {items.map((it, i) => {
-          const cy = pt + i * rowH + rowH / 2;
-          const x1 = Math.min(zero, x(it.value));
-          const w = Math.max(Math.abs(x(it.value) - zero), 1.5);
-          const neg = it.value < 0;
-          return (
-            <g key={it.label + i} onMouseEnter={() => setHover(i)} opacity={hover == null || hover === i ? 1 : 0.55}>
-              <title>{`${it.label}: ${fmtFull(it.value)} (margin ${fmtNum(it.sub)}%)`}</title>
-              <rect x="0" y={cy - rowH / 2} width={W} height={rowH} fill="transparent" />
-              <text x="0" y={cy + 4} textAnchor="start" className="dx-axis dx-axis--label">{truncate(it.label, 14)}</text>
-              <rect x={x1} y={cy - 10} width={w} height="20" rx="3" fill={neg ? C_BAD : C_GOOD} />
-              <text x={neg ? zero + 8 : x(it.value) + 8} y={cy + 4} textAnchor="start" className="dx-axis dx-axis--strong">
-                {fmt(it.value)}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+    <div className="dx-chart dx-chart--hbar">
+      <div className="dx-scroll">
+        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Contribution by shipment" onMouseLeave={() => setHover(null)}>
+          <line x1={zero} x2={zero} y1={pt} y2={H - pb} stroke="currentColor" strokeOpacity="0.3" />
+          {items.map((it, i) => {
+            const cy = pt + i * rowH + rowH / 2;
+            const x1 = Math.min(zero, x(it.value));
+            const w = Math.max(Math.abs(x(it.value) - zero), 1.5);
+            const neg = it.value < 0;
+            return (
+              <g key={it.label + i} onMouseEnter={() => setHover(i)} opacity={hover == null || hover === i ? 1 : 0.55}>
+                <title>{`${it.label}: ${fmtFull(it.value)} (margin ${fmtNum(it.sub)}%)`}</title>
+                <rect x="0" y={cy - rowH / 2} width={W} height={rowH} fill="transparent" />
+                <text x="0" y={cy + 4} textAnchor="start" className="dx-axis dx-axis--label">{truncate(it.label, 14)}</text>
+                <rect x={x1} y={cy - 10} width={w} height="20" rx="3" fill={neg ? C_BAD : C_GOOD} />
+                <text x={neg ? zero + 8 : x(it.value) + 8} y={cy + 4} textAnchor="start" className="dx-axis dx-axis--strong">
+                  {fmt(it.value)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
       <ul className="dx-legend dx-legend--foot">
         <li><span className="dx-dot" style={{ background: C_GOOD }} />Profit</li>
         <li><span className="dx-dot" style={{ background: C_BAD }} />Loss</li>
@@ -752,50 +792,54 @@ function HBarChart({ items, fmt, fmtFull }) {
 
 /* ------------------------------------------------------------------ scoped styles */
 const STYLES = `
-.dx { --dx-radius: 14px; }
 .dx .is-neg { color: ${C_BAD}; }
 .dx .dx-note { margin: -4px 0 16px; font-size: 13px; opacity: .65; }
 .dx .dx-empty { padding: 40px 12px; text-align: center; opacity: .65; }
-.dx .dx-row { margin-top: 0; }
 .dx .stat-grid { margin-bottom: 16px; }
+.dx .dx-row { margin-top: 0; margin-bottom: 4px; }
 
-/* ----- header typography ----- */
-.dx .page-header { align-items: flex-end; margin-bottom: 20px; }
-.dx .page-title { font-size: 2rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.15; margin: 0; }
-.dx .page-subtitle { margin: 4px 0 0; font-size: 1rem; opacity: .65; }
-.dx .dx-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* ----- header: filters always pinned to the far right end ----- */
+.dx .page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+.dx .page-header__lead { min-width: 0; }
+.dx .dx-controls { margin-left: auto; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
 
-.dx .dx-pills { display: inline-flex; padding: 4px; border-radius: 999px; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); }
-.dx .dx-pills button { border: 0; background: transparent; padding: 7px 16px; font-size: 13.5px; font-weight: 500; border-radius: 999px; cursor: pointer; color: inherit; transition: background .15s, color .15s; }
+.dx .dx-pills { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); }
+.dx .dx-pills button { border: 0; background: transparent; padding: 4px 11px; font-size: 12px; font-weight: 500; border-radius: 999px; cursor: pointer; color: inherit; transition: background .15s, color .15s; }
 .dx .dx-pills button:hover:not(.active) { background: rgba(127,127,127,.1); }
-.dx .dx-pills button.active { background: #1d4fd8; color: #fff; font-weight: 600; box-shadow: 0 2px 6px rgba(29,79,216,.35); }
+.dx .dx-pills button.active { background: #1d4fd8; color: #fff; font-weight: 600; box-shadow: 0 1px 3px rgba(29,79,216,.35); }
 
-.dx .dx-month { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); font-size: 13.5px; font-weight: 500; cursor: pointer; }
+.dx .dx-month { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); font-size: 12px; font-weight: 500; cursor: pointer; margin: 0; }
 .dx .dx-month input { border: 0; background: transparent; font: inherit; color: inherit; outline: none; cursor: pointer; padding: 0; }
-.dx .dx-refresh { width: 38px; height: 38px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); cursor: pointer; color: inherit; }
+.dx .dx-refresh { width: 28px; height: 28px; font-size: 13px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--surface, #fff); box-shadow: 0 1px 3px rgba(15,23,42,.08); cursor: pointer; color: inherit; }
 .dx .dx-refresh:disabled { opacity: .6; cursor: default; }
 .dx .dx-spin { display: inline-block; animation: dx-rot .9s linear infinite; }
 @keyframes dx-rot { to { transform: rotate(360deg); } }
 
-/* ----- chart card typography ----- */
-.dx .dx-card { padding: 20px 22px; border-radius: var(--dx-radius); }
-.dx .dx-card__head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
-.dx .dx-card__tile { width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; flex: none; font-size: 19px; color: #1d4fd8; background: rgba(47,111,237,.12); }
-.dx .dx-card__titles { min-width: 0; flex: 1; }
-.dx .dx-card__title { font-size: 1.15rem; font-weight: 700; letter-spacing: -.01em; line-height: 1.25; }
-.dx .dx-card__sub { font-size: 13px; opacity: .6; margin-top: 2px; }
-.dx .dx-pill-tag { padding: 7px 14px; border-radius: 10px; background: rgba(127,127,127,.1); font-size: 13px; font-weight: 500; white-space: nowrap; }
-.dx .dx-card__body { min-width: 0; }
-.dx .dx-card__body--flush { margin: 0 -22px -20px; }
+/* ----- panels: ONE fixed size for all four, content scrolls inside ----- */
+.dx { --dx-panel-h: 400px; }
+.dx .dx-panel { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.dx .dx-panel .table-wrap__header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dx .dx-panel__body { flex: none; height: var(--dx-panel-h); padding: 16px 20px; overflow: auto; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+.dx .dx-panel__body--flush { padding: 0; justify-content: flex-start; }
+.dx .dx-panel__body .empty-state { margin: auto; }
 
-.dx .dx-legend { list-style: none; margin: 0; padding: 0; display: flex; gap: 16px; font-size: 13px; }
+.dx .dx-scroll { overflow: auto; max-height: 100%; }
+.dx .dx-panel__body--flush .dx-scroll { height: 100%; max-height: none; }
+
+.dx .dx-legend { list-style: none; margin: 0 0 0 auto; padding: 0; display: flex; gap: 16px; font-size: 13px; }
 .dx .dx-legend li { display: flex; align-items: center; gap: 7px; }
-.dx .dx-legend--head { margin-left: auto; }
-.dx .dx-legend--foot { margin-top: 10px; }
+.dx .dx-legend--foot { margin: 10px 0 0; flex: none; }
 .dx .dx-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; display: inline-block; }
 
 /* ----- charts ----- */
+.dx .dx-chart { width: 100%; min-height: 0; }
 .dx .dx-chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+.dx .dx-chart--fit { height: 100%; display: flex; align-items: center; }
+.dx .dx-chart--fit svg { max-height: 100%; }
+.dx .dx-chart--hbar { height: 100%; display: flex; flex-direction: column; justify-content: center; min-height: 0; }
+.dx .dx-chart--hbar .dx-scroll { flex: 0 1 auto; min-height: 0; }
+.dx .dx-chart--scroll { height: 100%; overflow-x: auto; display: flex; align-items: center; }
+.dx .dx-chart--scroll svg { min-width: 520px; max-height: 100%; }
 .dx .dx-axis { font-size: 11.5px; fill: currentColor; opacity: .7; }
 .dx .dx-axis--x { opacity: .8; }
 .dx .dx-axis--label { font-size: 13px; font-weight: 600; opacity: 1; }
@@ -804,40 +848,22 @@ const STYLES = `
 .dx .dx-tip-text { font-size: 11.5px; fill: #e6edf5; }
 .dx .dx-chart rect:focus { outline: none; }
 
-.dx .dx-donut { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; justify-content: center; }
-.dx .dx-donut__svg { width: 190px; max-width: 100%; flex: none; }
 .dx .dx-donut__mid { font-size: 12.5px; fill: currentColor; opacity: .7; }
 .dx .dx-donut__value { font-size: 17px; font-weight: 700; fill: currentColor; }
-.dx .dx-donut__legend { list-style: none; margin: 0; padding: 0; flex: 1; min-width: 190px; display: flex; flex-direction: column; gap: 10px; }
-.dx .dx-donut__legend li { display: flex; align-items: flex-start; gap: 10px; padding: 3px 6px; border-radius: 6px; }
-.dx .dx-donut__legend li.is-active { background: rgba(127,127,127,.1); }
-.dx .dx-donut__legend .dx-dot { margin-top: 5px; }
-.dx .dx-donut__name { font-size: 13px; line-height: 1.25; }
-.dx .dx-donut__amt { display: flex; align-items: baseline; gap: 8px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
-.dx .dx-donut__amt strong { font-weight: 700; }
-.dx .dx-donut__amt span { opacity: .55; font-size: 12.5px; }
+.dx .dx-donut__label { font-size: 13.5px; font-weight: 500; fill: currentColor; font-variant-numeric: tabular-nums; }
 
 /* ----- financial summary ----- */
 .dx .dx-summary { width: 100%; border-collapse: collapse; font-size: 14px; }
-.dx .dx-summary thead th { background: rgba(47,111,237,.07); font-size: 13px; font-weight: 600; padding: 11px 22px; text-align: left; }
-.dx .dx-summary td { padding: 13px 22px; border-bottom: 1px solid rgba(127,127,127,.15); }
+.dx .dx-summary thead th { position: sticky; top: 0; z-index: 1; background: var(--surface, #fff); box-shadow: inset 0 -1px 0 rgba(127,127,127,.2); font-size: 13px; font-weight: 600; padding: 11px 20px; text-align: left; }
+.dx .dx-summary td { padding: 12px 20px; border-bottom: 1px solid rgba(127,127,127,.15); }
 .dx .dx-summary tbody tr:last-child td { border-bottom: 0; }
 .dx .dx-summary .dx-gap td { border-top: 8px solid rgba(127,127,127,.08); }
 .dx .dx-summary .dx-r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dx .dx-summary .dx-measure { font-weight: 700; }
 .dx .dx-summary .dx-val { font-weight: 500; }
 
-/* ----- quick links ----- */
-.dx .dx-links-title { margin: 24px 0 10px; font-size: 13px; font-weight: 600; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
-.dx .dx-links { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
-.dx .dx-link { display: flex; align-items: center; gap: 12px; padding: 12px 16px; text-decoration: none; color: inherit; transition: transform .12s, box-shadow .12s; }
-.dx .dx-link:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgba(0,0,0,.08); }
-.dx .dx-link__icon { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; background: rgba(47,111,237,.12); flex: none; }
-.dx .dx-link__label { font-weight: 600; font-size: 14px; }
-.dx .dx-link__chev { margin-left: auto; opacity: .45; }
-
-@media (max-width: 991px) {
-  .dx .page-header { align-items: flex-start; }
-  .dx .dx-card__body--flush { margin: 0 -22px -20px; }
+@media (max-width: 575px) {
+  .dx .page-header__lead { flex: 1 1 100%; }
+  .dx .dx-pills button { padding: 4px 8px; }
 }
 `;

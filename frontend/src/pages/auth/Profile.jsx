@@ -1,10 +1,11 @@
 ﻿/**
  * My profile.
  * - shows account, role, permissions, companies
- * - change password (PATCH /users/:id/ with password)
- * - enable / disable MFA (auth.mfaSetup / mfaEnable)
+ * - account details are loaded from the database (GET /users/:id/) before the form is shown
+ * - change password (PATCH /users/:id/ with password), with show/hide toggle
+ * - enable MFA (auth.mfaSetup / mfaEnable)
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage } from '../../services/api';
 
@@ -34,21 +35,90 @@ export default function Profile() {
   );
 }
 
+/* ------------------------------------------------------------ password input with eye toggle */
+function EyeIcon({ off }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {off ? (
+        <>
+          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+          <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+          <line x1="1" y1="1" x2="23" y2="23" />
+        </>
+      ) : (
+        <>
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+          <circle cx="12" cy="12" r="3" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function PasswordInput({ value, onChange, autoComplete = 'new-password', required = true }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div style={{ position: 'relative' }}>
+      <input
+        type={show ? 'text' : 'password'}
+        className="input"
+        autoComplete={autoComplete}
+        value={value}
+        onChange={onChange}
+        required={required}
+        style={{ paddingRight: 42, width: '100%' }}
+      />
+      <button
+        type="button"
+        onClick={() => setShow((s) => !s)}
+        aria-label={show ? 'Hide password' : 'Show password'}
+        title={show ? 'Hide password' : 'Show password'}
+        style={{
+          position: 'absolute', top: 0, right: 0, height: '100%', width: 40,
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          background: 'transparent', border: 'none', cursor: 'pointer', color: 'inherit', opacity: 0.65,
+        }}
+      >
+        <EyeIcon off={show} />
+      </button>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ account */
+const pick = (u) => ({
+  first_name: u?.first_name || '',
+  last_name: u?.last_name || '',
+  email: u?.email || '',
+  phone: u?.phone || '',
+});
+
 function AccountTab({ user, refreshUser, notify }) {
-  const [form, setForm] = useState({
-    first_name: user?.first_name || '', last_name: user?.last_name || '',
-    email: user?.email || '', phone: user?.phone || '',
-  });
+  const [form, setForm] = useState(pick(null));
+  const [username, setUsername] = useState(user?.username || '');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    setForm({
-      first_name: user?.first_name || '', last_name: user?.last_name || '',
-      email: user?.email || '', phone: user?.phone || '',
-    });
-  }, [user]);
+  // Fetch the saved record from the database first, so the form never starts blank.
+  const load = useCallback(async () => {
+    if (!user?.id) return;
+    setLoading(true); setLoadError('');
+    try {
+      const fresh = await api.users.get(user.id);
+      setForm(pick(fresh));
+      setUsername(fresh.username || user.username || '');
+    } catch (err) {
+      setLoadError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.id, user?.username]);
+
+  useEffect(() => { load(); }, [load]);
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
@@ -56,7 +126,8 @@ function AccountTab({ user, refreshUser, notify }) {
     e.preventDefault();
     setBusy(true); setError('');
     try {
-      await api.users.patch(user.id, form);
+      const saved = await api.users.patch(user.id, form);
+      if (saved) setForm(pick(saved));
       await refreshUser();
       notify('Profile updated.', 'success');
     } catch (err) {
@@ -65,6 +136,25 @@ function AccountTab({ user, refreshUser, notify }) {
       setBusy(false);
     }
   };
+
+  if (loading) {
+    return (
+      <div className="card">
+        <div className="card__body"><p className="text-muted">Loading your details…</p></div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="card">
+        <div className="card__body">
+          <p className="field-error" role="alert">{loadError}</p>
+          <button className="btn" onClick={load}>Try again</button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="card">
@@ -88,7 +178,7 @@ function AccountTab({ user, refreshUser, notify }) {
           </div>
           <div className="field col-span-2">
             <label className="label">Username</label>
-            <input className="input" value={user?.username || ''} readOnly />
+            <input className="input" value={username} readOnly />
             <span className="field-hint">Usernames are managed by an administrator.</span>
           </div>
           {error && <p className="field-error col-span-2" role="alert">{error}</p>}
@@ -103,7 +193,7 @@ function AccountTab({ user, refreshUser, notify }) {
 
 /* ------------------------------------------------------------------ security */
 function SecurityTab({ user, refreshUser, notify }) {
-  const [pw, setPw] = useState({ current: '', next: '', confirm: '' });
+  const [pw, setPw] = useState({ next: '', confirm: '' });
   const [pwErr, setPwErr] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
 
@@ -119,7 +209,7 @@ function SecurityTab({ user, refreshUser, notify }) {
     setPwBusy(true);
     try {
       await api.users.patch(user.id, { password: pw.next });
-      setPw({ current: '', next: '', confirm: '' });
+      setPw({ next: '', confirm: '' });
       notify('Password changed.', 'success');
     } catch (err) {
       setPwErr(errorMessage(err));
@@ -163,14 +253,12 @@ function SecurityTab({ user, refreshUser, notify }) {
           <form onSubmit={changePassword} className="form" style={{ maxWidth: 420 }}>
             <div className="field">
               <label className="label label--required">New password</label>
-              <input type="password" className="input" autoComplete="new-password"
-                     value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} required />
+              <PasswordInput value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} />
               <span className="field-hint">At least 10 characters.</span>
             </div>
             <div className="field">
               <label className="label label--required">Confirm new password</label>
-              <input type="password" className="input" autoComplete="new-password"
-                     value={pw.confirm} onChange={(e) => setPw({ ...pw, confirm: e.target.value })} required />
+              <PasswordInput value={pw.confirm} onChange={(e) => setPw({ ...pw, confirm: e.target.value })} />
             </div>
             {pwErr && <p className="field-error" role="alert">{pwErr}</p>}
             <div className="form-actions">
@@ -195,6 +283,7 @@ function SecurityTab({ user, refreshUser, notify }) {
               <p className="text-muted mb-3">
                 Add a second factor to your sign-in. You will need an authenticator app (Google Authenticator, Authy, 1Password…).
               </p>
+              {mfaErr && <p className="field-error" role="alert">{mfaErr}</p>}
               <button className="btn btn-primary" onClick={startMfa} disabled={mfaBusy}>
                 {mfaBusy ? 'Preparing…' : 'Enable 2FA'}
               </button>
