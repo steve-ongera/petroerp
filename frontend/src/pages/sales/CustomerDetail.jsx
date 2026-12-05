@@ -1,7 +1,14 @@
 /**
- * Customer detail.
- * - Header: overview + edit / credit status / statement / set credit limit
- * - Tabs: Overview / Credit / Statement / Contacts
+ * Customer detail (customer account / receivables ledger).   src/pages/sales/CustomerDetail.jsx
+ *   GET  /customers/:id/                 the customer
+ *   GET  /customers/:id/credit-status/   limit, exposure, available, utilisation, ageing, open invoices
+ *   GET  /customers/:id/statement/       ledger rows, closing balance and totals per currency
+ *   GET  /customers/:id/statement/?export=pdf|xlsx
+ *
+ * - Header: name, status, credit limit + edit / set credit limit
+ * - Credit summary always visible: limit, owed now, available, utilisation bar
+ * - Tabs: Overview / Credit (ageing + open invoices) / Statement (ledger + export) / Contacts
+ * - Nothing is calculated here: every figure comes from the server.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
@@ -20,29 +27,51 @@ const TABS = [
   { key: 'contacts', label: 'Contacts', icon: 'bi-person-lines-fill' },
 ];
 
+// ageing buckets, in the order the server sends them
+const BUCKETS = [
+  ['current', 'Not yet due'],
+  ['d1_30', '1–30 days late'],
+  ['d31_60', '31–60 days late'],
+  ['d61_90', '61–90 days late'],
+  ['d90_plus', 'Over 90 days late'],
+];
+const BUCKET_COLORS = ['#10b981', '#f59e0b', '#f97316', '#ef4444', '#b91c1c'];
+
+// statement row type -> pill colour
+const TYPE_TONE = { Invoice: 'info', Receipt: 'success', 'Credit note': 'warning' };
+
+const num = (v) => Number(v || 0);
 const fmtMoney = (n, c = '') => {
   if (n == null || n === '') return '—';
   const x = Number(n);
   return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
+const meterColor = (pct) => (pct > 100 ? '#ef4444' : pct >= 80 ? '#f59e0b' : '#10b981');
 
 export default function CustomerDetail() {
   const { id } = useParams();
   const { can } = useAuth();
   const { notify } = useApp();
   const [customer, setCustomer] = useState(null);
+  const [credit, setCredit] = useState(null);
   const [tab, setTab] = useState('overview');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(false);
   const [creditOpen, setCreditOpen] = useState(false);
 
+  const loadCredit = useCallback(async () => {
+    try { setCredit(await api.customers.creditStatus(id)); }
+    catch { setCredit(null); }
+  }, [id]);
+
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try { setCustomer(await api.customers.get(id)); }
     catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [id]);
+    loadCredit();
+  }, [id, loadCredit]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -61,19 +90,19 @@ export default function CustomerDetail() {
   }
   if (!customer) return null;
   const c = customer;
+  const limitCcy = credit?.currency || c.currency;
 
   return (
     <div>
       <div className="page-header">
         <div className="page-header__lead">
-          
           <div className="page-header__text">
             <h1 className="page-title">
               {c.name}{' '}
               <span className={`status-pill ${customerStatusPill(c.status)}`}>{c.status.replace('_', ' ')}</span>
             </h1>
             <p className="page-subtitle">
-              {c.code} · {c.country} · {c.credit_period_days} days · credit limit {fmtMoney(c.credit_limit, c.currency)}
+              {c.code} · {c.country} · {c.credit_period_days} days payment terms · credit limit {num(c.credit_limit) > 0 ? fmtMoney(c.credit_limit, limitCcy) : 'not set'}
             </p>
           </div>
         </div>
@@ -97,6 +126,8 @@ export default function CustomerDetail() {
         </div>
       </div>
 
+      <CreditSummary data={credit} />
+
       <div className="tabs">
         {TABS.map((t) => (
           <button key={t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
@@ -106,8 +137,8 @@ export default function CustomerDetail() {
       </div>
 
       {tab === 'overview' && <Overview c={c} />}
-      {tab === 'credit' && <CreditTab id={id} />}
-      {tab === 'statement' && <StatementTab id={id} />}
+      {tab === 'credit' && <CreditTab data={credit} />}
+      {tab === 'statement' && <StatementTab id={id} customer={c} />}
       {tab === 'contacts' && <ContactsTab customer={c} canEdit={can('customers.edit')} />}
 
       {editing && (
@@ -128,6 +159,56 @@ export default function CustomerDetail() {
   );
 }
 
+/* ------------------------------------------------------------------ credit summary (above the tabs) */
+const statBox = { padding: '12px 16px', border: '1px solid var(--border-color)', borderRadius: 8 };
+
+function Stat({ label, value, hint, tone }) {
+  return (
+    <div style={statBox}>
+      <div className="text-muted-soft" style={{ fontSize: '0.8125rem' }}>{label}</div>
+      <div style={{ fontSize: '1.25rem', fontWeight: 600, color: tone || 'inherit' }}>{value}</div>
+      {hint && <div className="text-muted-soft" style={{ fontSize: '0.75rem', marginTop: 2 }}>{hint}</div>}
+    </div>
+  );
+}
+
+function CreditSummary({ data }) {
+  if (!data) return null;
+  const ccy = data.currency;
+  const hasLimit = num(data.credit_limit) > 0;
+  const pct = data.utilisation_pct != null ? num(data.utilisation_pct) : null;
+  const over = hasLimit && num(data.available) < 0;
+  const overdue = num(data.overdue_total);
+
+  return (
+    <section className="page-card" style={{ marginBottom: '1rem' }}>
+      <SectionBody>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+          <Stat label="Credit limit" value={hasLimit ? fmtMoney(data.credit_limit, ccy) : 'No limit set'} />
+          <Stat label="Owed to us now" value={fmtMoney(data.exposure, ccy)}
+                hint={overdue > 0 ? `${fmtMoney(overdue, ccy)} of it is overdue` : 'Nothing overdue'}
+                tone={overdue > 0 ? '#b45309' : undefined} />
+          <Stat label="Available credit" value={hasLimit ? fmtMoney(data.available, ccy) : '—'}
+                hint={over ? 'Over the limit: new invoices need a credit override' : undefined}
+                tone={over ? '#dc2626' : undefined} />
+        </div>
+        {hasLimit && pct != null && (
+          <div style={{ marginTop: 14 }}>
+            <div className="text-muted-soft" style={{ fontSize: '0.8125rem', marginBottom: 6 }}>
+              {pct.toFixed(1)}% of the credit limit is used
+            </div>
+            <div style={{ height: 10, borderRadius: 5, background: 'var(--border-color)', overflow: 'hidden' }}
+                 role="img" aria-label={`${pct.toFixed(1)} percent of the credit limit used`}>
+              <div style={{ width: `${Math.min(pct, 100)}%`, height: '100%', background: meterColor(pct) }} />
+            </div>
+          </div>
+        )}
+      </SectionBody>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ overview */
 function Overview({ c }) {
   return (
     <section className="page-card">
@@ -139,7 +220,7 @@ function Overview({ c }) {
           ['Phone', c.phone || '—'],
           ['Email', c.email || '—'],
           ['Currency', c.currency || '—'],
-          ['Payment terms', c.payment_terms || '—'],
+          ['Payment terms', c.payment_terms || `${c.credit_period_days} days`],
         ]} />
         {c.address && (
           <p className="text-muted-soft" style={{ marginTop: '1rem', marginBottom: 0 }}>
@@ -151,48 +232,73 @@ function Overview({ c }) {
   );
 }
 
-function CreditTab({ id }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    setLoading(true);
-    api.customers.creditStatus(id).then(setData).catch(() => {}).finally(() => setLoading(false));
-  }, [id]);
-
-  if (loading) return <section className="page-card"><TableSkeleton rows={4} columns={3} /></section>;
+/* ------------------------------------------------------------------ credit tab: ageing + open invoices */
+function CreditTab({ data }) {
   if (!data) return <section className="page-card"><EmptyState icon="bi-credit-card" title="Credit status unavailable" /></section>;
 
-  const overdue = data.overdue_invoices || [];
+  const ccy = data.currency;
+  const ageing = data.ageing || {};
+  const total = num(data.exposure);
+  const invoices = data.invoices || [];
+  const late = invoices.filter((i) => i.days_overdue > 0).length;
+
   return (
     <>
       <section className="page-card">
-        <SectionHeader first icon="bi-credit-card" title="Credit" />
+        <SectionHeader first icon="bi-hourglass-split" title="Ageing" subtitle={`from each invoice's due date, in ${ccy}`} />
         <SectionBody>
-          <KV items={[
-            ['Credit limit', fmtMoney(data.credit_limit)],
-            ['Exposure', fmtMoney(data.exposure)],
-            ['Available', data.available != null ? fmtMoney(data.available) : '—'],
-          ]} />
+          {total > 0 && (
+            <div style={{ display: 'flex', height: 14, borderRadius: 7, overflow: 'hidden', background: 'var(--border-color)', marginBottom: 14 }}
+                 role="img" aria-label="Share of the balance in each ageing bucket">
+              {BUCKETS.map(([key, label], i) => num(ageing[key]) > 0 && (
+                <div key={key} title={`${label}: ${fmtMoney(ageing[key], ccy)}`}
+                     style={{ width: `${(num(ageing[key]) / total) * 100}%`, background: BUCKET_COLORS[i] }} />
+              ))}
+            </div>
+          )}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12 }}>
+            {BUCKETS.map(([key, label], i) => (
+              <div key={key} style={{ ...statBox, borderLeft: `4px solid ${BUCKET_COLORS[i]}` }}>
+                <div className="text-muted-soft" style={{ fontSize: '0.8125rem' }}>{label}</div>
+                <div style={{ fontWeight: 600 }}>{fmtMoney(ageing[key], ccy)}</div>
+              </div>
+            ))}
+          </div>
+          <p className="text-muted-soft mt-3 mb-0" style={{ fontSize: '0.8125rem' }}>
+            The {data.credit_period_days ?? ''} payment terms do not make every invoice late after that period:
+            each invoice is aged from its own due date.
+          </p>
         </SectionBody>
       </section>
 
       <section className="page-card">
-        <SectionHeader first icon="bi-exclamation-triangle" title="Overdue Invoices" subtitle={`${overdue.length} invoice${overdue.length !== 1 ? 's' : ''}`} />
-        {!overdue.length ? (
-          <EmptyState icon="bi-check-circle" title="No overdue invoices" />
+        <SectionHeader first icon="bi-receipt" title="Open invoices"
+                       subtitle={`${invoices.length} unpaid${late ? `, ${late} overdue` : ''}`} />
+        {!invoices.length ? (
+          <EmptyState icon="bi-check-circle" title="No unpaid invoices" />
         ) : (
           <div className="table-wrap">
             <div className="table-responsive">
               <table className="table table-hover mb-0">
                 <thead>
-                  <tr><th>Reference</th><th>Due</th><th className="text-right">Outstanding</th></tr>
+                  <tr>
+                    <th>Reference</th><th>Due</th><th>Status</th>
+                    <th className="text-right">Outstanding</th>
+                    <th className="text-right">In {ccy}</th>
+                  </tr>
                 </thead>
                 <tbody>
-                  {overdue.map((i) => (
+                  {invoices.map((i) => (
                     <tr key={i.reference}>
                       <td className="cell-mono text-brand fw-600">{i.reference}</td>
                       <td>{i.due}</td>
-                      <td className="cell-num">{fmtMoney(i.outstanding)}</td>
+                      <td>
+                        {i.days_overdue > 0
+                          ? <span className="status-pill status-pill--danger">{i.days_overdue} day{i.days_overdue !== 1 ? 's' : ''} late</span>
+                          : <span className="status-pill status-pill--success">{i.days_overdue === 0 ? 'Due today' : `Due in ${-i.days_overdue} days`}</span>}
+                      </td>
+                      <td className="cell-num">{fmtMoney(i.outstanding, i.currency)}</td>
+                      <td className="cell-num">{fmtMoney(i.outstanding_functional)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -205,32 +311,60 @@ function CreditTab({ id }) {
   );
 }
 
-function StatementTab({ id }) {
+/* ------------------------------------------------------------------ statement tab */
+function StatementTab({ id, customer }) {
+  const { notify } = useApp();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState('');
+
   useEffect(() => {
     setLoading(true);
     api.customers.statement(id).then(setData).catch(() => {}).finally(() => setLoading(false));
   }, [id]);
+
+  const exportAs = async (fmt) => {
+    setExporting(fmt);
+    try { await api.customers.exportStatement(id, fmt); }
+    catch (err) { notify(errorMessage(err), 'error'); }
+    finally { setExporting(''); }
+  };
 
   if (loading) return <section className="page-card"><TableSkeleton rows={6} columns={7} /></section>;
   if (!data) return <section className="page-card"><EmptyState icon="bi-file-text" title="Statement unavailable" /></section>;
 
   const rows = data.rows || [];
   const closing = Object.entries(data.closing || {});
+  const totals = data.totals || {};
+
   return (
     <>
       {closing.length > 0 && (
         <section className="page-card">
-          <SectionHeader first icon="bi-cash-stack" title="Closing Balance" />
+          <SectionHeader first icon="bi-cash-stack" title="Account summary" subtitle="what this customer owes us">
+            <button className="btn btn-sm btn-secondary" onClick={() => exportAs('pdf')} disabled={!!exporting}>
+              <i className="bi bi-file-earmark-pdf"></i> {exporting === 'pdf' ? 'Preparing...' : 'PDF'}
+            </button>
+            <button className="btn btn-sm btn-secondary" onClick={() => exportAs('xlsx')} disabled={!!exporting} style={{ marginLeft: 8 }}>
+              <i className="bi bi-file-earmark-excel"></i> {exporting === 'xlsx' ? 'Preparing...' : 'Excel'}
+            </button>
+          </SectionHeader>
           <SectionBody>
-            <KV items={closing.map(([ccy, bal]) => [ccy, fmtMoney(bal, ccy), Number(bal) > 0])} />
+            <KV items={closing.flatMap(([ccy, bal]) => {
+              const t = totals[ccy] || {};
+              return [
+                [`Total invoiced (${ccy})`, fmtMoney(t.debit, ccy)],
+                [`Paid and credited (${ccy})`, fmtMoney(t.credit, ccy)],
+                [`Balance owed (${ccy})`, fmtMoney(bal, ccy), Number(bal) > 0],
+              ];
+            })} />
           </SectionBody>
         </section>
       )}
 
       <section className="page-card">
-        <SectionHeader first icon="bi-file-text" title="Statement" subtitle={`${rows.length} transaction${rows.length !== 1 ? 's' : ''}`} />
+        <SectionHeader first icon="bi-file-text" title={`Statement: ${customer.name}`}
+                       subtitle={`${rows.length} transaction${rows.length !== 1 ? 's' : ''}`} />
         {!rows.length ? (
           <EmptyState icon="bi-file-text" title="No transactions" />
         ) : (
@@ -240,8 +374,8 @@ function StatementTab({ id }) {
                 <thead>
                   <tr>
                     <th>Date</th><th>Type</th><th>Reference</th><th>Ccy</th>
-                    <th className="text-right">Debit</th>
-                    <th className="text-right">Credit</th>
+                    <th className="text-right">Debit (customer owes)</th>
+                    <th className="text-right">Credit (customer paid)</th>
                     <th className="text-right">Balance</th>
                   </tr>
                 </thead>
@@ -249,12 +383,12 @@ function StatementTab({ id }) {
                   {rows.map((r, i) => (
                     <tr key={i}>
                       <td>{r.date}</td>
-                      <td>{r.type}</td>
+                      <td><span className={`status-pill status-pill--${TYPE_TONE[r.type] || 'neutral'}`}>{r.type}</span></td>
                       <td className="cell-mono">{r.reference}</td>
                       <td>{r.currency}</td>
-                      <td className="cell-num">{fmtMoney(r.debit)}</td>
-                      <td className="cell-num">{fmtMoney(r.credit)}</td>
-                      <td className="cell-num">{fmtMoney(r.balance)}</td>
+                      <td className="cell-num">{num(r.debit) ? fmtMoney(r.debit) : '—'}</td>
+                      <td className="cell-num">{num(r.credit) ? fmtMoney(r.credit) : '—'}</td>
+                      <td className="cell-num fw-600">{fmtMoney(r.balance)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -267,6 +401,7 @@ function StatementTab({ id }) {
   );
 }
 
+/* ------------------------------------------------------------------ contacts */
 function ContactsTab({ customer, canEdit }) {
   const { notify } = useApp();
   const [rows, setRows] = useState([]);
@@ -364,7 +499,7 @@ function ContactModal({ customer, row, onClose, onSaved }) {
     e.preventDefault(); setBusy(true); setError(''); setFieldErr({});
     try {
       isNew ? await api.customerContacts.create({ ...form, customer: customer.id })
-            : await api.customerContacts.update(row.id, form);
+            : await api.customerContacts.update(row.id, { ...form, customer: customer.id });
       onSaved();
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
     finally { setBusy(false); }
@@ -405,6 +540,7 @@ function ContactModal({ customer, row, onClose, onSaved }) {
   );
 }
 
+/* ------------------------------------------------------------------ set credit limit */
 function SetCreditModal({ customer, onClose, onSaved }) {
   const [form, setForm] = useState({ limit: customer.credit_limit ?? '', reason: '' });
   const [busy, setBusy] = useState(false);
@@ -437,7 +573,7 @@ function SetCreditModal({ customer, onClose, onSaved }) {
       <form id="creditForm" onSubmit={submit}>
         <div className="form-grid">
           <Field label="New limit" required>
-            <input type="number" step="0.01" className="form-control num" value={form.limit}
+            <input type="number" step="0.01" min="0" className="form-control num" value={form.limit}
                    onChange={(e) => setForm({ ...form, limit: e.target.value })} required />
           </Field>
           <Field label="Reason" span>
@@ -446,7 +582,7 @@ function SetCreditModal({ customer, onClose, onSaved }) {
           </Field>
         </div>
         <p className="text-muted-soft mt-3" style={{ fontSize: '0.8125rem' }}>
-          This creates an approved credit-limit history row.
+          This creates an approved credit-limit history row. The limit is in the company currency.
         </p>
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
       </form>

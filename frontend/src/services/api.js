@@ -281,10 +281,14 @@ const accountingPeriods = {
 // ------------------------------------------------------------------ suppliers & procurement
 const suppliers = {
   ...crud('suppliers'),
-  statement: (id) => get(`/suppliers/${id}/statement/`),
+  statement: (id, params) => get(`/suppliers/${id}/statement/`, params),
+  exportStatement: (id, params, fmt = 'pdf') => download(`/suppliers/${id}/statement/`, { ...params, export: fmt }),
+  sendStatement: (id, body) => post(`/suppliers/${id}/send-statement/`, body),
   priceHistory: (id) => get(`/suppliers/${id}/price-history/`),
   performance: (id) => get(`/suppliers/${id}/performance/`),
 };
+
+
 const supplierContacts = crud('supplier-contacts');
 const supplierContracts = withStatus('supplier-contracts', crud('supplier-contracts'));
 const supplierPrices = crud('supplier-prices');
@@ -350,13 +354,20 @@ const stock = {
 };
 
 // ------------------------------------------------------------------ customers & sales
+
 const customers = {
   ...crud('customers'),
+  /** Ledger rows, closing balance and totals per currency: { rows, closing, totals }. */
   statement: (id) => get(`/customers/${id}/statement/`),
+  /** Download the same statement as 'pdf' or 'xlsx'. */
+  exportStatement: (id, fmt = 'pdf') => download(`/customers/${id}/statement/`, { export: fmt }),
+  /** { currency, credit_limit, exposure, available, utilisation_pct, ageing, overdue_total, invoices, overdue_invoices } */
   creditStatus: (id) => get(`/customers/${id}/credit-status/`),
   /** Needs credit.override. */
   setCreditLimit: (id, limit, reason = '') => post(`/customers/${id}/set-credit-limit/`, { limit, reason }),
 };
+
+
 const customerContacts = crud('customer-contacts');
 const customerCreditLimits = readOnly('customer-credit-limits');
 const customerContracts = withStatus('customer-contracts', crud('customer-contracts'));

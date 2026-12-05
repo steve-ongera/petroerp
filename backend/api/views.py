@@ -10,6 +10,8 @@ Security model (server-side):
   * posted / immutable records (journals, stock movements, audit logs, shipment history) expose no write verbs
 """
 from datetime import date
+from django.conf import settings
+from django.core.mail import EmailMessage
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError
@@ -457,16 +459,111 @@ def _statement(rows):
 
 
 
+
+def _statement_period(rows, date_from=None, date_to=None):
+    """Same as _statement, plus an opening balance brought forward for the chosen period.
+    With no dates it returns the same rows/closing/totals as before (extra keys are empty)."""
+    full = _statement(rows)
+    opening, out = {}, []
+    for r in full['rows']:
+        if date_from and r['date'] < date_from:
+            opening[r['currency']] = r['balance']
+        elif date_to and r['date'] > date_to:
+            continue
+        else:
+            out.append(r)
+    closing, totals = dict(opening), {}
+    for r in out:
+        t = totals.setdefault(r['currency'], {'debit': D0, 'credit': D0})
+        t['debit'] += r['debit']
+        t['credit'] += r['credit']
+        closing[r['currency']] = r['balance']
+    return {'rows': out, 'opening': opening, 'closing': closing, 'totals': totals,
+            'date_from': date_from, 'date_to': date_to}
+
+
+def _parse_dates(data):
+    """Reads date_from / date_to from a request body (YYYY-MM-DD, blank allowed)."""
+    out = []
+    for key in ('date_from', 'date_to'):
+        v = data.get(key) or None
+        if v:
+            try:
+                v = date.fromisoformat(v)
+            except ValueError:
+                raise DRFValidationError({key: 'Use the format YYYY-MM-DD.'})
+        out.append(v)
+    return out
+
 @route('suppliers')
 class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('country',))):
+
+    # ---- fix "company is required" (suppliers only)
+    def create(self, request, *a, **kw):
+        data = self._fill_company(request.data)
+        if not data.get('company'):
+            raise DRFValidationError({'company': 'Select the active company (top bar) before adding a supplier.'})
+        return super().create(request, *a, **kw)
+
+    def update(self, request, *a, **kw):
+        kw['partial'] = True        # the edit form does not resend `company`; keep the existing one
+        return super().update(request, *a, **kw)
+
+    # ---- statement
+    def _statement_rows(self, s):
+        rows = [(i.invoice_date, 'Invoice', i.supplier_invoice_no, i.currency_id, D0, i.total)
+                for i in m.PurchaseInvoice.objects.filter(supplier=s).exclude(status__in=('DRAFT', 'CANCELLED'))]
+        rows += [(c.note_date, 'Credit note', c.reference, c.currency_id, c.amount + c.tax_amount, D0)
+                 for c in m.SupplierCreditNote.objects.filter(supplier=s, status='POSTED')]
+        rows += [(p.payment_date, 'Payment', p.reference, p.currency_id, p.amount, D0)
+                 for p in m.Payment.objects.filter(supplier=s, status='POSTED')]
+        return rows
+
+    def _statement_table(self, s, data):
+        cols = ['Date', 'Type', 'Reference', 'Ccy', 'Debit', 'Credit', 'Balance']
+        rows = [['', 'Balance brought forward', '', c, '', '', b] for c, b in data['opening'].items()]
+        rows += [[r['date'], r['type'], r['reference'], r['currency'], r['debit'], r['credit'], r['balance']]
+                 for r in data['rows']]
+        for c, b in data['closing'].items():
+            t = data['totals'].get(c, {'debit': D0, 'credit': D0})
+            rows.append(['', 'CLOSING', '', c, t['debit'], t['credit'], b])
+        period = f"{data['date_from'] or 'start'} to {data['date_to'] or 'today'}"
+        return {'title': f'Supplier statement {s.code} {s.name} ({period})', 'columns': cols, 'rows': rows}
+
     @action(detail=True, methods=['get'])
     def statement(self, request, pk=None):
         s = self.get_object()
-        rows = [(i.invoice_date, 'Invoice', i.supplier_invoice_no, i.currency_id, D0, i.total) for i in m.PurchaseInvoice.objects.filter(supplier=s).exclude(status__in=('DRAFT', 'CANCELLED'))]
-        rows += [(c.note_date, 'Credit note', c.reference, c.currency_id, c.amount + c.tax_amount, D0) for c in m.SupplierCreditNote.objects.filter(supplier=s, status='POSTED')]
-        rows += [(p.payment_date, 'Payment', p.reference, p.currency_id, p.amount, D0) for p in m.Payment.objects.filter(supplier=s, status='POSTED')]
-        return Response(_statement(rows))
+        d_from, d_to = checked_dates(request)
+        data = _statement_period(self._statement_rows(s), d_from, d_to)
+        if request.query_params.get('export') in ('xlsx', 'pdf'):
+            return table_response(request, self._statement_table(s, data))
+        return Response(data)
 
+    @action(detail=True, methods=['post'], url_path='send-statement')
+    def send_statement(self, request, pk=None):
+        s = self.get_object()
+        to = (request.data.get('to') or s.email or '').strip()
+        if not to:
+            raise DRFValidationError({'detail': 'This supplier has no email address. Add one or type a recipient.'})
+        d_from, d_to = _parse_dates(request.data)
+        data = _statement_period(self._statement_rows(s), d_from, d_to)
+        table = self._statement_table(s, data)
+        body, ctype, ext = svc.export_table(table['title'], table['columns'], table['rows'], 'pdf')
+        msg = EmailMessage(
+            subject=table['title'],
+            body=(request.data.get('message')
+                  or f'Dear {s.name},\n\nPlease find attached your account statement.\n\nRegards,\n{s.company.name}'),
+            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', None), to=[to])
+        msg.attach(f'Statement_{s.code}.{ext}', body, ctype)
+        try:
+            msg.send()
+        except Exception as ex:
+            raise DRFValidationError({'detail': f'Email could not be sent: {ex}'})
+        svc.audit(request.user, 'SEND_STATEMENT', s,
+                  {'to': to, 'date_from': d_from, 'date_to': d_to})
+        return Response({'sent_to': to})
+
+    # ---- unchanged
     @action(detail=True, methods=['get'], url_path='price-history')
     def price_history(self, request, pk=None):
         qs = m.SupplierPrice.objects.filter(supplier=self.get_object()).select_related('product').order_by('-effective_date')[:200]
@@ -483,6 +580,7 @@ class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('c
                          'fill_rate_pct': m.q3(recvd / ordered * 100) if ordered else None, 'invoice_match_exceptions': bad})
 
 
+    
 reg('supplier-contacts', m.SupplierContact, scope='supplier__company')
 reg('supplier-contracts', m.SupplierContract, simple_status=('ACTIVE', 'EXPIRED', 'CANCELLED'), editable=None)
 reg('supplier-prices', m.SupplierPrice, date_field='effective_date', filters_=('supplier', 'product'))

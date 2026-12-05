@@ -1919,7 +1919,7 @@ legend { padding: 0; margin-bottom: 0.5rem; font-size: var(--fs-sm); font-weight
 .page-tab:hover { color: var(--ink-900); background: var(--surface); }
 .page-tab.is-active { background: var(--surface); color: var(--blue-600); font-weight: 600; box-shadow: inset 0 -2px 0 var(--blue-600); border-bottom-color: transparent; }
 
-.page-card { background: var(--surface); border: 1px solid var(--border-color); border-radius: var(--radius-lg); box-shadow: var(--shadow-xs); overflow: hidden; }
+.page-card { background: var(--surface); border: 1px solid var(--border-color); margin-top: 5px; margin-bottom: 8px; border-radius: var(--radius-lg); box-shadow: var(--shadow-xs); overflow: hidden; }
 .page-tabs + .page-card { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .page-card__body { padding: 1.1rem; }
 .page-card__section { padding: 1.1rem; border-top: 1px solid var(--border-color); }

@@ -48,7 +48,7 @@ export default function GoodsReceiptDetail() {
   const { activeCompanyObj, notify } = useApp();
   const [grn, setGrn] = useState(null);
   const [row, setRow] = useState(null);
-  const [currency, setCurrency] = useState('');
+  const [currency, setCurrency] = useState('USD');
   const [error, setError] = useState('');
   const [adding, setAdding] = useState(false);
   const [returning, setReturning] = useState(false);
