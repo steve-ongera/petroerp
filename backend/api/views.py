@@ -445,12 +445,16 @@ ROUTES.append(('accounting-periods', PeriodViewSet))
 
 # ====================================================================== suppliers
 def _statement(rows):
-    """rows: (date, type, ref, currency, debit, credit); running balance per currency."""
-    run, out = {}, []
+    """rows: (date, type, ref, currency, debit, credit); running balance and totals per currency."""
+    run, out, totals = {}, [], {}
     for d, t, r, c, dr, cr in sorted(rows, key=lambda x: (x[0], x[2])):
         run[c] = run.get(c, D0) + dr - cr
+        tt = totals.setdefault(c, {'debit': D0, 'credit': D0})
+        tt['debit'] += dr
+        tt['credit'] += cr
         out.append({'date': d, 'type': t, 'reference': r, 'currency': c, 'debit': dr, 'credit': cr, 'balance': run[c]})
-    return {'rows': out, 'closing': run}
+    return {'rows': out, 'closing': run, 'totals': totals}
+
 
 
 @route('suppliers')
@@ -687,33 +691,70 @@ class StockOps(APIView):
 # ====================================================================== customers & sales
 @route('customers')
 class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), filters_=('country',))):
+    """
+    Customers CRUD (from make_viewset) plus:
+      GET  /customers/:id/statement/            ledger rows, closing balance and totals per currency
+      GET  /customers/:id/statement/?export=    same as an Excel or PDF file (xlsx | pdf)
+      GET  /customers/:id/credit-status/        limit, exposure, available, utilisation, ageing, open invoices
+      POST /customers/:id/set-credit-limit/     new limit (+ history row)
+    """
+
     @action(detail=True, methods=['get'])
     def statement(self, request, pk=None):
         c = self.get_object()
-        rows = [(i.invoice_date, 'Invoice', i.reference, i.currency_id, i.total, D0) for i in m.SalesInvoice.objects.filter(customer=c).exclude(status__in=('DRAFT', 'CANCELLED'))]
-        rows += [(n.note_date, 'Credit note', n.reference, n.currency_id, D0, n.total) for n in m.SalesCreditNote.objects.filter(invoice__customer=c, status='POSTED')]
-        rows += [(p.payment_date, 'Receipt', p.reference, p.currency_id, D0, p.amount) for p in m.Payment.objects.filter(customer=c, status='POSTED')]
-        return Response(_statement(rows))
+        rows = [(i.invoice_date, 'Invoice', i.reference, i.currency_id, i.total, D0)
+                for i in m.SalesInvoice.objects.filter(customer=c).exclude(status__in=('DRAFT', 'CANCELLED'))]
+        rows += [(n.note_date, 'Credit note', n.reference, n.currency_id, D0, n.total)
+                 for n in m.SalesCreditNote.objects.filter(invoice__customer=c, status='POSTED')]
+        rows += [(p.payment_date, 'Receipt', p.reference, p.currency_id, D0, p.amount)
+                 for p in m.Payment.objects.filter(customer=c, status='POSTED')]
+        data = _statement(rows)
+
+        if request.query_params.get('export') in ('xlsx', 'pdf'):
+            table = [[r['date'], r['type'], r['reference'], r['currency'], r['debit'], r['credit'], r['balance']]
+                     for r in data['rows']]
+            for ccy, balance in data['closing'].items():
+                t = data['totals'][ccy]
+                table.append(['', 'TOTAL', '', ccy, t['debit'], t['credit'], balance])
+            return table_response(request, {
+                'title': f'Customer statement {c.code} {c.name}',
+                'columns': ['Date', 'Type', 'Reference', 'Ccy', 'Debit', 'Credit', 'Balance'],
+                'rows': table,
+            })
+        return Response(data)
 
     @action(detail=True, methods=['get'], url_path='credit-status')
     def credit_status(self, request, pk=None):
         c = self.get_object()
-        exp = svc.customer_exposure(c)
-        od = [i for i in m.SalesInvoice.objects.filter(customer=c, status__in=('POSTED', 'PART_PAID')) if i.due_date and i.due_date < svc.today()]
-        return Response({'credit_limit': c.credit_limit, 'exposure': exp, 'available': c.credit_limit - exp if c.credit_limit else None,
-                         'overdue_invoices': [{'reference': i.reference, 'due': i.due_date, 'outstanding': i.outstanding} for i in od]})
+        exposure = svc.customer_exposure(c)
+        buckets, invoices = svc.customer_ageing(c)
+        limit = c.credit_limit
+        return Response({
+            'currency': c.company.functional_currency_id,       # limit, exposure and ageing are in this currency
+            'credit_period_days': c.credit_period_days,
+            'credit_limit': limit,
+            'exposure': exposure,
+            'available': limit - exposure if limit else None,
+            'utilisation_pct': m.q3(exposure / limit * 100) if limit else None,
+            'ageing': buckets,
+            'overdue_total': sum((v for k, v in buckets.items() if k != 'current'), D0),
+            'invoices': invoices,                                # every unpaid invoice, with days_overdue
+            'overdue_invoices': [i for i in invoices if i['days_overdue'] > 0],
+        })
 
     @action(detail=True, methods=['post'], url_path='set-credit-limit')
     def set_credit_limit(self, request, pk=None):
         c = self.get_object()
         new = m.dec(request.data.get('limit'))
+        if new < 0:
+            raise DRFValidationError({'detail': 'The credit limit cannot be negative.'})
         m.CustomerCreditLimit.objects.create(customer=c, limit=new, effective_date=svc.today(), approved_by=request.user,
                                              reason=request.data.get('reason', ''), created_by=request.user)
         c.credit_limit = new
         c.save(update_fields=['credit_limit'])
         svc.audit(request.user, 'CREDIT_LIMIT', c, {'limit': new})
         return Response({'credit_limit': new})
-
+    
 
 reg('customer-contacts', m.CustomerContact, scope='customer__company')
 reg('customer-credit-limits', m.CustomerCreditLimit, scope='customer__company', readonly=True)

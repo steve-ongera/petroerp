@@ -888,10 +888,58 @@ def apply_line_pricing(company, line, contract, order_date, user, currency=None)
     return line
 
 
+
 def customer_exposure(customer):
     """Open receivable in the entity functional currency."""
     rows = SalesInvoice.objects.filter(customer=customer, status__in=('POSTED', 'PART_PAID'))
     return sum((q2((i.total - i.amount_paid - i.amount_credited) * i.exchange_rate) for i in rows), D0)
+
+
+AGEING_BUCKETS = ('current', 'd1_30', 'd31_60', 'd61_90', 'd90_plus')
+
+
+def _ageing_bucket(days_late):
+    """days_late <= 0 means the invoice is not yet due."""
+    if days_late <= 0:
+        return 'current'
+    if days_late <= 30:
+        return 'd1_30'
+    if days_late <= 60:
+        return 'd31_60'
+    if days_late <= 90:
+        return 'd61_90'
+    return 'd90_plus'
+
+
+def customer_ageing(customer, as_of=None):
+    """
+    Open invoices of one customer, aged from each invoice's DUE date (never from the customer's payment terms:
+    terms only decide the due date when the invoice is posted).
+
+    Returns (buckets, invoices):
+      buckets  = {current, d1_30, d31_60, d61_90, d90_plus} in the entity functional currency
+                 (same basis as customer_exposure, so the buckets add up to the exposure)
+      invoices = one row per unpaid invoice, oldest due date first:
+                 {reference, due, days_overdue, currency, outstanding, outstanding_functional}
+                 outstanding is in the invoice currency; days_overdue is negative while the invoice is not yet due.
+    """
+    as_of = as_of or today()
+    buckets = {key: D0 for key in AGEING_BUCKETS}
+    invoices = []
+    qs = SalesInvoice.objects.filter(customer=customer, status__in=('POSTED', 'PART_PAID')).order_by('due_date', 'id')
+    for inv in qs:
+        outstanding = inv.outstanding
+        if outstanding <= 0:
+            continue
+        functional = q2(outstanding * inv.exchange_rate)
+        due = inv.due_date or inv.invoice_date
+        days_late = (as_of - due).days
+        buckets[_ageing_bucket(days_late)] += functional
+        invoices.append({'reference': inv.reference, 'due': due, 'days_overdue': days_late,
+                         'currency': inv.currency_id, 'outstanding': outstanding,
+                         'outstanding_functional': functional})
+    return buckets, invoices
+
 
 
 @transaction.atomic
