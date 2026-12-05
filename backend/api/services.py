@@ -250,16 +250,52 @@ def reverse_journal(journal, user, reason='', on_date=None):
     return rev
 
 
-def post_manual_journal(company, on_date, description, raw_lines, user):
+def post_manual_journal(company, on_date, description, raw_lines, user, currency=None, exchange_rate=None):
+    """
+    Amounts are entered in `currency` (default: company currency) and converted to the entity currency at
+    `exchange_rate` (blank = the stored rate for that date). Each line keeps its original currency and amount.
+    Lines on the AR / AP control accounts must name the customer / supplier, so sub-ledgers match the GL.
+    """
+    fc = company.functional_currency_id
+    ccy = str(getattr(currency, 'pk', currency) or fc)
+    if ccy == fc:
+        rate = Decimal(1)
+    else:
+        rate = dec(exchange_rate) if exchange_rate else get_rate(ccy, fc, on_date)[0]
+    ctrl = {m.account_id: m.key for m in AccountMapping.objects.filter(company=company, key__in=('AR', 'AP'))}
+    party_models = {'CUSTOMER': Customer, 'SUPPLIER': Supplier, 'TRANSPORTER': Transporter}
     lines = []
     for r in raw_lines:
         a = Account.objects.filter(company=company, pk=r['account']).first()
         if not a:
             err('Unknown account in journal line.')
-        lines.append({'account': a, 'debit': r.get('debit', 0), 'credit': r.get('credit', 0),
-                      'narration': r.get('narration', '')})
+        d, c = q2(r.get('debit', 0)), q2(r.get('credit', 0))
+        ln = {'account': a, 'debit': q2(d * rate), 'credit': q2(c * rate), 'narration': r.get('narration', ''),
+              'currency': ccy, 'foreign_amount': d or c, 'exchange_rate': rate}
+        ptype, pid = r.get('party_type') or '', r.get('party_id')
+        if ptype:
+            if not pid or not party_models[ptype].objects.filter(pk=pid, company=company).exists():
+                err(f'Choose a valid {ptype.lower()} for account {a.code}.')
+            ln.update(party_type=ptype, party_id=pid)
+        kind = ctrl.get(a.id)
+        if kind == 'AR' and ptype != 'CUSTOMER':
+            err(f'Account {a.code} is Accounts Receivable: choose the customer.')
+        if kind == 'AP' and ptype not in ('SUPPLIER', 'TRANSPORTER'):
+            err(f'Account {a.code} is Accounts Payable: choose the supplier or transporter.')
         if r.get('shipment'):
-            lines[-1]['shipment'] = Shipment.objects.filter(pk=r['shipment'], company=company).first()
+            ln['shipment'] = Shipment.objects.filter(pk=r['shipment'], company=company).first()
+        lines.append(ln)
+    # debits and credits balance in the entered currency; fix any rounding left after conversion
+    if sum((q2(r.get('debit', 0)) for r in raw_lines), D0) != sum((q2(r.get('credit', 0)) for r in raw_lines), D0):
+        err('Total debits must equal total credits.')
+    diff = sum((l['debit'] for l in lines), D0) - sum((l['credit'] for l in lines), D0)
+    if diff:
+        if abs(diff) > Decimal('0.05'):
+            err('Journal does not balance after currency conversion.')
+        side = 'credit' if diff > 0 else 'debit'
+        target = next((l for l in reversed(lines) if l[side]), None)
+        if target:
+            target[side] += abs(diff)
     return post_journal(company, on_date, description, lines, user=user)
 
 

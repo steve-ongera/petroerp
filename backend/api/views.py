@@ -459,6 +459,23 @@ def _statement(rows):
 
 
 
+def _manual_journal_rows(company, party_type, party_id, control_key):
+    """Manual journals (and reversals of manual journals) that hit this party's AR/AP account.
+    Journals created by invoices/payments are excluded: those already appear as invoices/payments."""
+    ctrl = m.AccountMapping.objects.filter(company=company, key=control_key).values_list('account_id', flat=True)
+    qs = (m.JournalLine.objects
+          .filter(party_type=party_type, party_id=party_id, account_id__in=list(ctrl), journal__company=company,
+                  journal__source_type='')
+          .filter(Q(journal__reverses__isnull=True) | Q(journal__reverses__source_type=''))
+          .select_related('journal'))
+    out = []
+    for l in qs:
+        ccy = l.currency_id or company.functional_currency_id
+        amt = l.foreign_amount if (l.currency_id and l.foreign_amount) else None
+        out.append((l.journal.date, 'Journal', l.journal.reference, ccy,
+                    (amt if (amt and l.debit) else l.debit), (amt if (amt and l.credit) else l.credit)))
+    return out
+
 
 def _statement_period(rows, date_from=None, date_to=None):
     """Same as _statement, plus an opening balance brought forward for the chosen period.
@@ -495,10 +512,19 @@ def _parse_dates(data):
         out.append(v)
     return out
 
+
 @route('suppliers')
 class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('country',))):
+    """
+    Suppliers CRUD (from make_viewset) plus:
+      GET  /suppliers/:id/statement/            rows, opening, closing, totals; optional ?date_from=&date_to=
+      GET  /suppliers/:id/statement/?export=    xlsx | pdf
+      POST /suppliers/:id/send-statement/       email the statement as a PDF {to?, date_from?, date_to?, message?}
+      GET  /suppliers/:id/price-history/
+      GET  /suppliers/:id/performance/
+    """
 
-    # ---- fix "company is required" (suppliers only)
+    # ---------------------------------------------------------------- "company is required" fix (suppliers only)
     def create(self, request, *a, **kw):
         data = self._fill_company(request.data)
         if not data.get('company'):
@@ -509,7 +535,7 @@ class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('c
         kw['partial'] = True        # the edit form does not resend `company`; keep the existing one
         return super().update(request, *a, **kw)
 
-    # ---- statement
+    # ---------------------------------------------------------------- statement
     def _statement_rows(self, s):
         rows = [(i.invoice_date, 'Invoice', i.supplier_invoice_no, i.currency_id, D0, i.total)
                 for i in m.PurchaseInvoice.objects.filter(supplier=s).exclude(status__in=('DRAFT', 'CANCELLED'))]
@@ -517,6 +543,7 @@ class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('c
                  for c in m.SupplierCreditNote.objects.filter(supplier=s, status='POSTED')]
         rows += [(p.payment_date, 'Payment', p.reference, p.currency_id, p.amount, D0)
                  for p in m.Payment.objects.filter(supplier=s, status='POSTED')]
+        rows += _manual_journal_rows(s.company, 'SUPPLIER', s.id, 'AP')     # e.g. customer paid this supplier
         return rows
 
     def _statement_table(self, s, data):
@@ -559,11 +586,10 @@ class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('c
             msg.send()
         except Exception as ex:
             raise DRFValidationError({'detail': f'Email could not be sent: {ex}'})
-        svc.audit(request.user, 'SEND_STATEMENT', s,
-                  {'to': to, 'date_from': d_from, 'date_to': d_to})
+        svc.audit(request.user, 'SEND_STATEMENT', s, {'to': to, 'date_from': d_from, 'date_to': d_to})
         return Response({'sent_to': to})
 
-    # ---- unchanged
+    # ---------------------------------------------------------------- unchanged
     @action(detail=True, methods=['get'], url_path='price-history')
     def price_history(self, request, pk=None):
         qs = m.SupplierPrice.objects.filter(supplier=self.get_object()).select_related('product').order_by('-effective_date')[:200]
@@ -579,7 +605,7 @@ class SupplierViewSet(make_viewset(m.Supplier, search=('tax_pin',), filters_=('c
         return Response({'orders': lines.values('order').distinct().count(), 'litres_ordered': ordered, 'litres_received': recvd,
                          'fill_rate_pct': m.q3(recvd / ordered * 100) if ordered else None, 'invoice_match_exceptions': bad})
 
-
+    
     
 reg('supplier-contacts', m.SupplierContact, scope='supplier__company')
 reg('supplier-contracts', m.SupplierContract, simple_status=('ACTIVE', 'EXPIRED', 'CANCELLED'), editable=None)
@@ -791,9 +817,8 @@ class StockOps(APIView):
 class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), filters_=('country',))):
     """
     Customers CRUD (from make_viewset) plus:
-      GET  /customers/:id/statement/              ledger rows, opening balance, closing balance and totals per currency
-                                                  optional ?date_from=&date_to= (YYYY-MM-DD)
-      GET  /customers/:id/statement/?export=      same as an Excel or PDF file (xlsx | pdf)
+      GET  /customers/:id/statement/              rows, opening, closing, totals; optional ?date_from=&date_to=
+      GET  /customers/:id/statement/?export=      xlsx | pdf
       POST /customers/:id/send-statement/         email the statement as a PDF {to?, date_from?, date_to?, message?}
       GET  /customers/:id/credit-status/          limit, exposure, available, utilisation, ageing, open invoices
       POST /customers/:id/set-credit-limit/       new limit (+ history row)
@@ -807,6 +832,7 @@ class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), fil
                  for n in m.SalesCreditNote.objects.filter(invoice__customer=c, status='POSTED')]
         rows += [(p.payment_date, 'Receipt', p.reference, p.currency_id, D0, p.amount)
                  for p in m.Payment.objects.filter(customer=c, status='POSTED')]
+        rows += _manual_journal_rows(c.company, 'CUSTOMER', c.id, 'AR')     # e.g. customer paid a supplier for us
         return rows
 
     def _statement_table(self, c, data):
@@ -860,7 +886,7 @@ class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), fil
         buckets, invoices = svc.customer_ageing(c)
         limit = c.credit_limit
         return Response({
-            'currency': c.company.functional_currency_id,       # limit, exposure and ageing are in this currency
+            'currency': c.company.functional_currency_id,
             'credit_period_days': c.credit_period_days,
             'credit_limit': limit,
             'exposure': exposure,
@@ -868,7 +894,7 @@ class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), fil
             'utilisation_pct': m.q3(exposure / limit * 100) if limit else None,
             'ageing': buckets,
             'overdue_total': sum((v for k, v in buckets.items() if k != 'current'), D0),
-            'invoices': invoices,                                # every unpaid invoice, with days_overdue
+            'invoices': invoices,
             'overdue_invoices': [i for i in invoices if i['days_overdue'] > 0],
         })
 
@@ -1604,7 +1630,8 @@ class JournalViewSet(viewsets.ReadOnlyModelViewSet):
         d.is_valid(raise_exception=True)
         v = d.validated_data
         check_company(request.user, v['company'])
-        j = svc.post_manual_journal(v['company'], v['date'], v['description'], [dict(l) for l in v['lines']], request.user)
+        j = svc.post_manual_journal(v['company'], v['date'], v['description'], [dict(l) for l in v['lines']],
+                                    request.user, currency=v.get('currency'), exchange_rate=v.get('exchange_rate'))
         return Response(sz.JournalSerializer(j).data, status=201)
 
     @action(detail=True, methods=['post'])

@@ -327,9 +327,18 @@ EmployeeSerializer = make_serializer(m.Employee, read_only=('user',))
 
 
 class JournalLineSerializer(BaseSerializer):
+    party_name = serializers.SerializerMethodField()
+
     class Meta:
         model = m.JournalLine
         exclude = ('journal',)
+
+    def get_party_name(self, obj):
+        model = {'CUSTOMER': m.Customer, 'SUPPLIER': m.Supplier, 'TRANSPORTER': m.Transporter}.get(obj.party_type)
+        if not model or not obj.party_id:
+            return ''
+        p = model.objects.filter(pk=obj.party_id).first()
+        return p.name if p else ''
 
 
 class JournalSerializer(BaseSerializer):
@@ -663,12 +672,16 @@ class JournalLineIn(serializers.Serializer):
     credit = serializers.DecimalField(max_digits=18, decimal_places=2, required=False, default=0)
     narration = serializers.CharField(required=False, allow_blank=True)
     shipment = serializers.IntegerField(required=False, allow_null=True)
+    party_type = serializers.ChoiceField(choices=['CUSTOMER', 'SUPPLIER', 'TRANSPORTER'], required=False, allow_blank=True)
+    party_id = serializers.IntegerField(required=False, allow_null=True)
 
 
 class ManualJournalIn(serializers.Serializer):
     company = serializers.PrimaryKeyRelatedField(queryset=m.Company.objects.all())
     date = serializers.DateField()
     description = serializers.CharField()
+    currency = serializers.PrimaryKeyRelatedField(queryset=m.Currency.objects.all(), required=False, allow_null=True)
+    exchange_rate = serializers.DecimalField(max_digits=18, decimal_places=8, required=False, allow_null=True)
     lines = JournalLineIn(many=True)
 
 
