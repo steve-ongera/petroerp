@@ -109,11 +109,17 @@ def shipment_settlement(sh):
         b = inv.booking
         taken = sum((e.deducted_amount for e in m.Expense.objects.filter(haulier_booking=b, status='PAID')), D0)
         j = inv.expense.journal if inv.expense_id else None
+        items = [{'description': f'Truck hire {b.reference} ({b.rate_basis.replace("_", " ").lower()})',
+                  'quantity': b.quantity, 'unit_price': b.contracted_rate, 'amount': inv.subtotal}]
+        if taken:
+            items.append({'description': 'Less: trip costs we paid for this truck', 'quantity': 1,
+                          'unit_price': -taken, 'amount': -taken})
+            notes.append(f'{inv.invoice_no}: total {inv.currency_id} {inv.total:,.2f}, less trip costs we paid for the '
+                         f'truck {taken:,.2f}, paid to the haulier {inv.amount_paid:,.2f}, still owing '
+                         f'{inv.total - inv.amount_paid - inv.amount_credited:,.2f}.')
         docs.append(_doc('TRANSPORTER_INVOICE', 'Haulier invoice', inv, inv.invoice_no, inv.invoice_no,
                          inv.transporter.name, inv.invoice_date, inv.due_date, inv.subtotal, inv.tax_total, inv.total, j,
-                         [{'description': f'Truck hire {b.reference} ({b.rate_basis.replace("_", " ").lower()})',
-                           'quantity': b.quantity, 'unit_price': b.contracted_rate, 'amount': inv.subtotal}],
-                         booking=b.reference, deducted=taken))
+                         items, booking=b.reference, deducted=taken))
         names[('TransporterInvoice', str(inv.id))] = inv.invoice_no
         if j:
             jids.add(j.id)
@@ -121,6 +127,7 @@ def shipment_settlement(sh):
     # ------------------------------------------------------------ expenses on the shipment
     carried = set(m.TransporterInvoice.objects.filter(booking__shipment=sh, expense__isnull=False)
                   .values_list('expense_id', flat=True))
+    deductions = set()                                    # expense ids taken out of a hire charge
     exp_rows, exps = [], list(m.Expense.objects.filter(shipment=sh).exclude(status='REJECTED')
                               .select_related('category', 'journal').order_by('expense_date', 'id'))
     for e in exps:
@@ -131,6 +138,8 @@ def shipment_settlement(sh):
             'status': e.status, 'method': e.payment_method, 'internal_charge': e.internal_charge,
             'via_invoice': e.id in carried, 'journal': _jref(e.journal)})
         names[('Expense', str(e.id))] = e.reference
+        if e.haulier_booking_id:
+            deductions.add(str(e.id))
         if e.journal_id:
             jids.add(e.journal_id)
 
@@ -211,6 +220,10 @@ def shipment_settlement(sh):
     for j in (m.Journal.objects.filter(company=co).filter(q).distinct().select_related('reverses')
               .prefetch_related('lines__account').order_by('date', 'id')):
         title, why = EXPLAIN.get(j.source_type, ('Journal entry', ''))
+        if j.source_type == 'Expense' and j.source_id in deductions:
+            title, why = ('Paid for the haulier', 'Accounts payable to the haulier goes down (debit); cash/bank goes '
+                          'down (credit). It is not a second cost.')
+        title = f'{title} ({fc})'
         lines = []
         for l in sorted(j.lines.all(), key=lambda x: x.id):
             a = l.account
@@ -231,6 +244,7 @@ def shipment_settlement(sh):
         r['side'] = 'Dr' if r['balance'] >= 0 else 'Cr'
         accounts.append(r)
     if journals:
+        notes.append(f'Ledger entries and account balances are in {fc}, the company currency.')
         notes.append('Journals are shown in full. A payment that also settles other documents shows its whole entry.')
 
     # ------------------------------------------------------------ computation
@@ -412,7 +426,8 @@ def settlement_xlsx(d):
 
     # ---- Journals
     wj = wb.create_sheet('Journals')
-    wj.append(['Journal', 'Date', 'Status', 'Source', 'Description', 'Account code', 'Account', 'Debit', 'Credit', 'Narration'])
+    wj.append(['Journal', 'Date', 'Status', 'Source', 'Description', 'Account code', 'Account',
+               f"Debit ({sh['functional_currency']})", f"Credit ({sh['functional_currency']})", 'Narration'])
     head(wj, 1)
     for j in d['journals']:
         for l in j['lines']:
@@ -429,7 +444,8 @@ def settlement_xlsx(d):
 
     # ---- Accounts (T-account summary built with SUMIF over the Journals sheet)
     wa = wb.create_sheet('Accounts')
-    wa.append(['Code', 'Account', 'Type', 'System role', 'Debit', 'Credit', 'Balance (Dr - Cr)'])
+    home = sh['functional_currency']
+    wa.append(['Code', 'Account', 'Type', 'System role', f'Debit ({home})', f'Credit ({home})', f'Balance Dr - Cr ({home})'])
     head(wa, 1)
     for a in d['accounts']:
         n = wa.max_row + 1

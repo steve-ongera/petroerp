@@ -12,6 +12,9 @@ import { HaulierFigures, money, useHaulier } from './HaulierStatement';
 const NOT_AGREED = ['DRAFT', 'AWAITING_APPROVAL', 'CANCELLED'];
 const BEFORE_DISPATCH = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'];
 const todayISO = () => new Date().toISOString().slice(0, 10);
+// the payment method follows the account the money came from
+const METHOD_FOR = { BANK: 'BANK', CASH: 'CASH', PETTY: 'CASH', MPESA: 'MPESA' };
+const METHOD_LABEL = { BANK: 'Bank transfer', CASH: 'Cash', MPESA: 'M-Pesa' };
 
 const KV = ({ items }) => (
   <div className="kv">
@@ -147,7 +150,7 @@ function TripCostEntry({ shipment, data, onSaved }) {
   const [cats, setCats] = useState({ standard: [], others: [] });
   const [accounts, setAccounts] = useState([]);
   const [rows, setRows] = useState([]);
-  const [pay, setPay] = useState({ expense_date: todayISO(), payment_method: 'CASH', bank_account: '' });
+  const [pay, setPay] = useState({ expense_date: todayISO(), bank_account: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const setP = (k) => (e) => setPay((p) => ({ ...p, [k]: e.target.value }));
@@ -164,6 +167,7 @@ function TripCostEntry({ shipment, data, onSaved }) {
   }, [shipment.company]);
 
   const account = accounts.find((a) => String(a.id) === pay.bank_account);
+  const method = account ? METHOD_FOR[account.account_type] : '';
   const used = rows.filter((r) => r.amount !== '');
   const entered = used.reduce((total, r) => total + Number(r.amount || 0), 0);
   // a preview only, and only without currency conversion; the saved figures come from the server
@@ -181,6 +185,7 @@ function TripCostEntry({ shipment, data, onSaved }) {
     try {
       const saved = await api.shipments.addHaulierCosts(shipment.id, {
         ...pay,
+        payment_method: method,
         currency: account.currency,
         items: used.map((r) => ({
           category: r.category, amount: r.amount, receipt_no: r.receipt_no,
@@ -207,18 +212,14 @@ function TripCostEntry({ shipment, data, onSaved }) {
             <Field label="Date paid" required>
               <input type="date" className="form-control" value={pay.expense_date} onChange={setP('expense_date')} required />
             </Field>
-            <Field label="Paid by" required>
-              <select className="form-select" value={pay.payment_method} onChange={setP('payment_method')}>
-                <option value="CASH">Cash</option>
-                <option value="MPESA">M-Pesa</option>
-                <option value="BANK">Bank transfer</option>
-              </select>
-            </Field>
             <Field label="From account" required>
               <select className="form-select" value={pay.bank_account} onChange={setP('bank_account')}>
                 <option value="">—</option>
                 {accounts.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
               </select>
+            </Field>
+            <Field label="Paid by">
+              <input className="form-control" value={METHOD_LABEL[method] || ''} placeholder="Follows the account" readOnly />
             </Field>
           </div>
         </div>
