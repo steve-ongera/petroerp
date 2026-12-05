@@ -791,36 +791,68 @@ class StockOps(APIView):
 class CustomerViewSet(make_viewset(m.Customer, search=('tax_registration',), filters_=('country',))):
     """
     Customers CRUD (from make_viewset) plus:
-      GET  /customers/:id/statement/            ledger rows, closing balance and totals per currency
-      GET  /customers/:id/statement/?export=    same as an Excel or PDF file (xlsx | pdf)
-      GET  /customers/:id/credit-status/        limit, exposure, available, utilisation, ageing, open invoices
-      POST /customers/:id/set-credit-limit/     new limit (+ history row)
+      GET  /customers/:id/statement/              ledger rows, opening balance, closing balance and totals per currency
+                                                  optional ?date_from=&date_to= (YYYY-MM-DD)
+      GET  /customers/:id/statement/?export=      same as an Excel or PDF file (xlsx | pdf)
+      POST /customers/:id/send-statement/         email the statement as a PDF {to?, date_from?, date_to?, message?}
+      GET  /customers/:id/credit-status/          limit, exposure, available, utilisation, ageing, open invoices
+      POST /customers/:id/set-credit-limit/       new limit (+ history row)
     """
 
-    @action(detail=True, methods=['get'])
-    def statement(self, request, pk=None):
-        c = self.get_object()
+    # ---------------------------------------------------------------- statement
+    def _statement_rows(self, c):
         rows = [(i.invoice_date, 'Invoice', i.reference, i.currency_id, i.total, D0)
                 for i in m.SalesInvoice.objects.filter(customer=c).exclude(status__in=('DRAFT', 'CANCELLED'))]
         rows += [(n.note_date, 'Credit note', n.reference, n.currency_id, D0, n.total)
                  for n in m.SalesCreditNote.objects.filter(invoice__customer=c, status='POSTED')]
         rows += [(p.payment_date, 'Receipt', p.reference, p.currency_id, D0, p.amount)
                  for p in m.Payment.objects.filter(customer=c, status='POSTED')]
-        data = _statement(rows)
+        return rows
 
+    def _statement_table(self, c, data):
+        cols = ['Date', 'Type', 'Reference', 'Ccy', 'Debit', 'Credit', 'Balance']
+        rows = [['', 'Balance brought forward', '', ccy, '', '', b] for ccy, b in data['opening'].items()]
+        rows += [[r['date'], r['type'], r['reference'], r['currency'], r['debit'], r['credit'], r['balance']]
+                 for r in data['rows']]
+        for ccy, b in data['closing'].items():
+            t = data['totals'].get(ccy, {'debit': D0, 'credit': D0})
+            rows.append(['', 'TOTAL', '', ccy, t['debit'], t['credit'], b])
+        period = f"{data['date_from'] or 'start'} to {data['date_to'] or 'today'}"
+        return {'title': f'Customer statement {c.code} {c.name} ({period})', 'columns': cols, 'rows': rows}
+
+    @action(detail=True, methods=['get'])
+    def statement(self, request, pk=None):
+        c = self.get_object()
+        d_from, d_to = checked_dates(request)
+        data = _statement_period(self._statement_rows(c), d_from, d_to)
         if request.query_params.get('export') in ('xlsx', 'pdf'):
-            table = [[r['date'], r['type'], r['reference'], r['currency'], r['debit'], r['credit'], r['balance']]
-                     for r in data['rows']]
-            for ccy, balance in data['closing'].items():
-                t = data['totals'][ccy]
-                table.append(['', 'TOTAL', '', ccy, t['debit'], t['credit'], balance])
-            return table_response(request, {
-                'title': f'Customer statement {c.code} {c.name}',
-                'columns': ['Date', 'Type', 'Reference', 'Ccy', 'Debit', 'Credit', 'Balance'],
-                'rows': table,
-            })
+            return table_response(request, self._statement_table(c, data))
         return Response(data)
 
+    @action(detail=True, methods=['post'], url_path='send-statement')
+    def send_statement(self, request, pk=None):
+        c = self.get_object()
+        to = (request.data.get('to') or c.email or '').strip()
+        if not to:
+            raise DRFValidationError({'detail': 'This customer has no email address. Add one or type a recipient.'})
+        d_from, d_to = _parse_dates(request.data)
+        data = _statement_period(self._statement_rows(c), d_from, d_to)
+        table = self._statement_table(c, data)
+        body, ctype, ext = svc.export_table(table['title'], table['columns'], table['rows'], 'pdf')
+        msg = EmailMessage(
+            subject=table['title'],
+            body=(request.data.get('message')
+                  or f'Dear {c.name},\n\nPlease find attached your account statement.\n\nRegards,\n{c.company.name}'),
+            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', None), to=[to])
+        msg.attach(f'Statement_{c.code}.{ext}', body, ctype)
+        try:
+            msg.send()
+        except Exception as ex:
+            raise DRFValidationError({'detail': f'Email could not be sent: {ex}'})
+        svc.audit(request.user, 'SEND_STATEMENT', c, {'to': to, 'date_from': d_from, 'date_to': d_to})
+        return Response({'sent_to': to})
+
+    # ---------------------------------------------------------------- credit (unchanged)
     @action(detail=True, methods=['get'], url_path='credit-status')
     def credit_status(self, request, pk=None):
         c = self.get_object()

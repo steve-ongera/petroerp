@@ -357,13 +357,15 @@ const stock = {
 
 const customers = {
   ...crud('customers'),
-  /** Ledger rows, closing balance and totals per currency: { rows, closing, totals }. */
-  statement: (id) => get(`/customers/${id}/statement/`),
+  /** Ledger rows, closing balance and totals per currency: { rows, opening, closing, totals }. params: { date_from, date_to } */
+  statement: (id, params) => get(`/customers/${id}/statement/`, params),
   /** Download the same statement as 'pdf' or 'xlsx'. */
   exportStatement: (id, fmt = 'pdf') => download(`/customers/${id}/statement/`, { export: fmt }),
-  /** { currency, credit_limit, exposure, available, utilisation_pct, ageing, overdue_total, invoices, overdue_invoices } */
+  /** Same, for a chosen period. */
+  exportStatementPeriod: (id, params, fmt = 'pdf') => download(`/customers/${id}/statement/`, { ...params, export: fmt }),
+  /** body: { to?, date_from?, date_to?, message? } */
+  sendStatement: (id, body) => post(`/customers/${id}/send-statement/`, body),
   creditStatus: (id) => get(`/customers/${id}/credit-status/`),
-  /** Needs credit.override. */
   setCreditLimit: (id, limit, reason = '') => post(`/customers/${id}/set-credit-limit/`, { limit, reason }),
 };
 

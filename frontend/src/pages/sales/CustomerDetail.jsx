@@ -2,12 +2,13 @@
  * Customer detail (customer account / receivables ledger).   src/pages/sales/CustomerDetail.jsx
  *   GET  /customers/:id/                 the customer
  *   GET  /customers/:id/credit-status/   limit, exposure, available, utilisation, ageing, open invoices
- *   GET  /customers/:id/statement/       ledger rows, closing balance and totals per currency
- *   GET  /customers/:id/statement/?export=pdf|xlsx
+ *   GET  /customers/:id/statement/?date_from&date_to[&export=pdf|xlsx]
+ *   POST /customers/:id/send-statement/
+ *   GET  /customers/:id/history/         issued statements = audit rows with action SEND_STATEMENT
  *
  * - Header: name, status, credit limit + edit / set credit limit
  * - Credit summary always visible: limit, owed now, available, utilisation bar
- * - Tabs: Overview / Credit (ageing + open invoices) / Statement (ledger + export) / Contacts
+ * - Tabs: Overview / Credit / Statement (generate, email, PDF, Excel, print, re-send) / Contacts
  * - Nothing is calculated here: every figure comes from the server.
  */
 import { useCallback, useEffect, useState } from 'react';
@@ -47,6 +48,52 @@ const fmtMoney = (n, c = '') => {
   return Number.isNaN(x) ? String(n) : `${c ? `${c} ` : ''}${x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 const meterColor = (pct) => (pct > 100 ? '#ef4444' : pct >= 80 ? '#f59e0b' : '#10b981');
+
+/** Statement balance = debits - credits: Dr = the customer owes us, Cr = we owe the customer (overpaid / advance). */
+const fmtBal = (n, c = '') => {
+  if (n == null || n === '') return '—';
+  const x = Number(n);
+  if (Number.isNaN(x)) return String(n);
+  return `${fmtMoney(Math.abs(x), c)} ${x > 0 ? 'Dr' : x < 0 ? 'Cr' : ''}`.trim();
+};
+
+const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+const periodLabel = (from, to) => (from || to ? `${from || 'start'} to ${to || 'today'}` : 'All transactions');
+
+/** Opens a clean printable statement in a new window. Returns false if the browser blocked the window. */
+function printStatement(customer, data, from, to) {
+  const w = window.open('', '_blank', 'width=900,height=700');
+  if (!w) return false;
+  const rows = [
+    ...Object.entries(data.opening || {}).map(([c, b]) =>
+      `<tr><td></td><td colspan="2"><em>Balance brought forward</em></td><td>${esc(c)}</td><td></td><td></td><td class="n">${esc(fmtBal(b))}</td></tr>`),
+    ...(data.rows || []).map((r) =>
+      `<tr><td>${esc(r.date)}</td><td>${esc(r.type)}</td><td>${esc(r.reference)}</td><td>${esc(r.currency)}</td>
+       <td class="n">${esc(num(r.debit) ? fmtMoney(r.debit) : '')}</td><td class="n">${esc(num(r.credit) ? fmtMoney(r.credit) : '')}</td><td class="n">${esc(fmtBal(r.balance))}</td></tr>`),
+  ].join('');
+  const closing = Object.entries(data.closing || {})
+    .map(([c, b]) => `<tr><td colspan="6"><strong>Balance owed (${esc(c)})</strong></td><td class="n"><strong>${esc(fmtBal(b))}</strong></td></tr>`).join('');
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Statement ${esc(customer.code)}</title>
+    <style>
+      body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#111;margin:24px}
+      h1{font-size:18px;margin:0 0 4px} p{margin:2px 0;color:#444}
+      table{width:100%;border-collapse:collapse;margin-top:16px}
+      th{background:#0B1F3A;color:#fff;text-align:left;padding:6px;font-size:11px}
+      td{padding:5px 6px;border-bottom:1px solid #ddd} .n{text-align:right;font-variant-numeric:tabular-nums}
+      th.n{text-align:right}
+    </style></head><body>
+    <h1>Customer Statement</h1>
+    <p><strong>${esc(customer.name)}</strong> (${esc(customer.code)})</p>
+    <p>${esc(customer.email || '')} ${esc(customer.phone || '')}</p>
+    <p>Period: ${esc(periodLabel(from, to))}</p>
+    <table><thead><tr><th>Date</th><th>Type</th><th>Reference</th><th>Ccy</th><th class="n">Debit</th><th class="n">Credit</th><th class="n">Balance</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7">No transactions in this period.</td></tr>'}${closing}</tbody></table>
+    </body></html>`);
+  w.document.close();
+  w.focus();
+  setTimeout(() => w.print(), 250);
+  return true;
+}
 
 export default function CustomerDetail() {
   const { id } = useParams();
@@ -138,7 +185,7 @@ export default function CustomerDetail() {
 
       {tab === 'overview' && <Overview c={c} />}
       {tab === 'credit' && <CreditTab data={credit} />}
-      {tab === 'statement' && <StatementTab id={id} customer={c} />}
+      {tab === 'statement' && <StatementTab customer={c} canSend={can('customers.edit')} />}
       {tab === 'contacts' && <ContactsTab customer={c} canEdit={can('customers.edit')} />}
 
       {editing && (
@@ -312,92 +359,286 @@ function CreditTab({ data }) {
 }
 
 /* ------------------------------------------------------------------ statement tab */
-function StatementTab({ id, customer }) {
+function StatementTab({ customer, canSend }) {
   const { notify } = useApp();
+  const id = customer.id;
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [data, setData] = useState(null);
+  const [shown, setShown] = useState({ from: '', to: '' });   // period of the statement on screen
   const [loading, setLoading] = useState(true);
-  const [exporting, setExporting] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');                        // 'pdf' | 'xlsx' | 'resend:<id>'
+  const [emailing, setEmailing] = useState(false);
+  const [issued, setIssued] = useState([]);
 
-  useEffect(() => {
-    setLoading(true);
-    api.customers.statement(id).then(setData).catch(() => {}).finally(() => setLoading(false));
+  const generate = useCallback(async (f, t) => {
+    setLoading(true); setError('');
+    try {
+      setData(await api.customers.statement(id, { date_from: f, date_to: t }));
+      setShown({ from: f, to: t });
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setLoading(false); }
   }, [id]);
 
-  const exportAs = async (fmt) => {
-    setExporting(fmt);
-    try { await api.customers.exportStatement(id, fmt); }
-    catch (err) { notify(errorMessage(err), 'error'); }
-    finally { setExporting(''); }
+  const loadIssued = useCallback(async () => {
+    try {
+      const log = await api.customers.history(id);
+      setIssued((log.results || log).filter((a) => a.action === 'SEND_STATEMENT'));
+    } catch { /* non-fatal */ }
+  }, [id]);
+
+  useEffect(() => { generate('', ''); loadIssued(); }, [generate, loadIssued]);
+
+  const submitPeriod = (e) => {
+    e.preventDefault();
+    if (from && to && from > to) { notify('"From" date must be before "To" date.', 'error'); return; }
+    generate(from, to);
   };
 
-  if (loading) return <section className="page-card"><TableSkeleton rows={6} columns={7} /></section>;
-  if (!data) return <section className="page-card"><EmptyState icon="bi-file-text" title="Statement unavailable" /></section>;
+  const exportAs = async (fmt) => {
+    setBusy(fmt);
+    try { await api.customers.exportStatementPeriod(id, { date_from: shown.from, date_to: shown.to }, fmt); }
+    catch (e) { notify(errorMessage(e), 'error'); }
+    finally { setBusy(''); }
+  };
 
-  const rows = data.rows || [];
-  const closing = Object.entries(data.closing || {});
-  const totals = data.totals || {};
+  const print = () => {
+    if (!data || !printStatement(customer, data, shown.from, shown.to)) {
+      notify('Allow pop-ups for this site to print the statement.', 'error');
+    }
+  };
+
+  const resend = async (a) => {
+    const ch = a.changes || {};
+    if (!window.confirm(`Re-send the statement (${periodLabel(ch.date_from, ch.date_to)}) to ${ch.to}?`)) return;
+    setBusy(`resend:${a.id}`);
+    try {
+      await api.customers.sendStatement(id, { to: ch.to, date_from: ch.date_from || '', date_to: ch.date_to || '' });
+      notify(`Statement re-sent to ${ch.to}.`, 'success');
+      loadIssued();
+    } catch (e) { notify(errorMessage(e), 'error'); }
+    finally { setBusy(''); }
+  };
+
+  const rows = data?.rows || [];
+  const opening = Object.entries(data?.opening || {});
+  const closing = Object.entries(data?.closing || {});
+  const totals = data?.totals || {};
 
   return (
     <>
-      {closing.length > 0 && (
-        <section className="page-card">
-          <SectionHeader first icon="bi-cash-stack" title="Account summary" subtitle="what this customer owes us">
-            <button className="btn btn-sm btn-secondary" onClick={() => exportAs('pdf')} disabled={!!exporting}>
-              <i className="bi bi-file-earmark-pdf"></i> {exporting === 'pdf' ? 'Preparing...' : 'PDF'}
+      <section className="page-card">
+        <SectionHeader first icon="bi-calendar-range" title="Generate Statement" subtitle={periodLabel(shown.from, shown.to)} />
+        <SectionBody>
+          <form onSubmit={submitPeriod} className="form-grid" style={{ alignItems: 'end' }}>
+            <Field label="From">
+              <input type="date" className="form-control" value={from} onChange={(e) => setFrom(e.target.value)} />
+            </Field>
+            <Field label="To">
+              <input type="date" className="form-control" value={to} onChange={(e) => setTo(e.target.value)} />
+            </Field>
+            <div>
+              <button className="btn btn-primary" type="submit" disabled={loading}>
+                <i className="bi bi-arrow-repeat"></i> {loading ? 'Generating...' : 'Generate'}
+              </button>
+            </div>
+          </form>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem', marginTop: '1rem' }}>
+            {canSend && (
+              <button className="btn btn-secondary" onClick={() => setEmailing(true)} disabled={!data}>
+                <i className="bi bi-envelope"></i> Send email
+              </button>
+            )}
+            <button className="btn btn-secondary" onClick={() => exportAs('pdf')} disabled={!data || busy === 'pdf'}>
+              <i className="bi bi-file-earmark-pdf"></i> {busy === 'pdf' ? 'Preparing...' : 'Export PDF'}
             </button>
-            <button className="btn btn-sm btn-secondary" onClick={() => exportAs('xlsx')} disabled={!!exporting} style={{ marginLeft: 8 }}>
-              <i className="bi bi-file-earmark-excel"></i> {exporting === 'xlsx' ? 'Preparing...' : 'Excel'}
+            <button className="btn btn-secondary" onClick={() => exportAs('xlsx')} disabled={!data || busy === 'xlsx'}>
+              <i className="bi bi-file-earmark-excel"></i> {busy === 'xlsx' ? 'Preparing...' : 'Export Excel'}
             </button>
-          </SectionHeader>
-          <SectionBody>
-            <KV items={closing.flatMap(([ccy, bal]) => {
-              const t = totals[ccy] || {};
-              return [
-                [`Total invoiced (${ccy})`, fmtMoney(t.debit, ccy)],
-                [`Paid and credited (${ccy})`, fmtMoney(t.credit, ccy)],
-                [`Balance owed (${ccy})`, fmtMoney(bal, ccy), Number(bal) > 0],
-              ];
-            })} />
-          </SectionBody>
-        </section>
+            <button className="btn btn-secondary" onClick={print} disabled={!data}>
+              <i className="bi bi-printer"></i> Print
+            </button>
+          </div>
+        </SectionBody>
+      </section>
+
+      {error && <div className="alert alert-danger" role="alert">{error}</div>}
+
+      {loading && !data ? (
+        <section className="page-card"><TableSkeleton rows={6} columns={7} /></section>
+      ) : data && (
+        <>
+          {closing.length > 0 && (
+            <section className="page-card">
+              <SectionHeader first icon="bi-cash-stack" title="Account summary" subtitle="Dr = the customer owes us, Cr = we owe the customer" />
+              <SectionBody>
+                <KV items={[
+                  ...opening.map(([ccy, bal]) => [`Brought forward (${ccy})`, fmtBal(bal, ccy)]),
+                  ...closing.flatMap(([ccy, bal]) => {
+                    const t = totals[ccy] || {};
+                    return [
+                      [`Invoiced in period (${ccy})`, fmtMoney(t.debit, ccy)],
+                      [`Paid and credited in period (${ccy})`, fmtMoney(t.credit, ccy)],
+                      [`Balance owed (${ccy})`, fmtBal(bal, ccy), Number(bal) > 0],
+                    ];
+                  }),
+                ]} />
+              </SectionBody>
+            </section>
+          )}
+
+          <section className="page-card">
+            <SectionHeader first icon="bi-file-text" title={`Statement: ${customer.name}`}
+                           subtitle={`${rows.length} transaction${rows.length !== 1 ? 's' : ''}`} />
+            {!rows.length && !opening.length ? (
+              <EmptyState icon="bi-file-text" title="No transactions in this period" />
+            ) : (
+              <div className="table-wrap">
+                <div className="table-responsive">
+                  <table className="table table-hover mb-0">
+                    <thead>
+                      <tr>
+                        <th>Date</th><th>Type</th><th>Reference</th><th>Ccy</th>
+                        <th className="text-right">Debit (customer owes)</th>
+                        <th className="text-right">Credit (customer paid)</th>
+                        <th className="text-right">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {opening.map(([ccy, bal]) => (
+                        <tr key={`o-${ccy}`}>
+                          <td></td><td colSpan={2}><em>Balance brought forward</em></td><td>{ccy}</td>
+                          <td></td><td></td><td className="cell-num fw-600">{fmtBal(bal)}</td>
+                        </tr>
+                      ))}
+                      {rows.map((r, i) => (
+                        <tr key={i}>
+                          <td>{r.date}</td>
+                          <td><span className={`status-pill status-pill--${TYPE_TONE[r.type] || 'neutral'}`}>{r.type}</span></td>
+                          <td className="cell-mono">{r.reference}</td>
+                          <td>{r.currency}</td>
+                          <td className="cell-num">{num(r.debit) ? fmtMoney(r.debit) : '—'}</td>
+                          <td className="cell-num">{num(r.credit) ? fmtMoney(r.credit) : '—'}</td>
+                          <td className="cell-num fw-600">{fmtBal(r.balance)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       <section className="page-card">
-        <SectionHeader first icon="bi-file-text" title={`Statement: ${customer.name}`}
-                       subtitle={`${rows.length} transaction${rows.length !== 1 ? 's' : ''}`} />
-        {!rows.length ? (
-          <EmptyState icon="bi-file-text" title="No transactions" />
+        <SectionHeader first icon="bi-send-check" title="Issued Statements" subtitle={`${issued.length} sent`} />
+        {!issued.length ? (
+          <EmptyState icon="bi-send-check" title="No statements emailed yet" />
         ) : (
           <div className="table-wrap">
             <div className="table-responsive">
               <table className="table table-hover mb-0">
                 <thead>
                   <tr>
-                    <th>Date</th><th>Type</th><th>Reference</th><th>Ccy</th>
-                    <th className="text-right">Debit (customer owes)</th>
-                    <th className="text-right">Credit (customer paid)</th>
-                    <th className="text-right">Balance</th>
+                    <th>Sent</th><th>Period</th><th>Sent to</th><th>By</th>
+                    <th className="text-center" style={{ width: '9rem' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r, i) => (
-                    <tr key={i}>
-                      <td>{r.date}</td>
-                      <td><span className={`status-pill status-pill--${TYPE_TONE[r.type] || 'neutral'}`}>{r.type}</span></td>
-                      <td className="cell-mono">{r.reference}</td>
-                      <td>{r.currency}</td>
-                      <td className="cell-num">{num(r.debit) ? fmtMoney(r.debit) : '—'}</td>
-                      <td className="cell-num">{num(r.credit) ? fmtMoney(r.credit) : '—'}</td>
-                      <td className="cell-num fw-600">{fmtMoney(r.balance)}</td>
-                    </tr>
-                  ))}
+                  {issued.map((a) => {
+                    const ch = a.changes || {};
+                    return (
+                      <tr key={a.id}>
+                        <td>{a.created_at ? new Date(a.created_at).toLocaleString() : '—'}</td>
+                        <td>{periodLabel(ch.date_from, ch.date_to)}</td>
+                        <td>{ch.to || '—'}</td>
+                        <td>{a.user_label || '—'}</td>
+                        <td>
+                          {canSend && (
+                            <div className="row-actions">
+                              <button className="btn btn-sm btn-secondary" onClick={() => resend(a)}
+                                disabled={busy === `resend:${a.id}`}>
+                                <i className="bi bi-envelope-arrow-up"></i> {busy === `resend:${a.id}` ? 'Sending...' : 'Re-send'}
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
         )}
       </section>
+
+      {emailing && (
+        <EmailStatementModal
+          customer={customer}
+          from={shown.from}
+          to={shown.to}
+          onClose={() => setEmailing(false)}
+          onSent={(addr) => { setEmailing(false); notify(`Statement sent to ${addr}.`, 'success'); loadIssued(); }}
+        />
+      )}
     </>
+  );
+}
+
+function EmailStatementModal({ customer, from, to, onClose, onSent }) {
+  const [email, setEmail] = useState(customer.email || '');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setError('');
+    try {
+      await api.customers.sendStatement(customer.id, { to: email.trim(), date_from: from, date_to: to, message });
+      onSent(email.trim());
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Modal
+      show
+      onClose={onClose}
+      title="Email statement"
+      subtitle={`${customer.name} · ${periodLabel(from, to)}`}
+      icon="bi-envelope"
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" type="submit" form="customerStatementEmailForm" disabled={busy || !email.trim()}>
+            <i className="bi bi-send"></i>
+            {busy ? 'Sending...' : 'Send'}
+          </button>
+        </>
+      }
+    >
+      <form id="customerStatementEmailForm" onSubmit={submit}>
+        <div className="form-grid">
+          <Field label="Send to" required>
+            <input type="email" className="form-control" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          </Field>
+        </div>
+        {!customer.email && (
+          <p className="text-muted-soft" style={{ marginTop: '.5rem' }}>
+            This customer has no registered email, so type a recipient above.
+          </p>
+        )}
+        <Field label="Message (optional)">
+          <textarea className="form-control" rows={4} value={message} onChange={(e) => setMessage(e.target.value)}
+            placeholder="Leave blank to use the standard message. The statement is attached as a PDF." />
+        </Field>
+        {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}
+      </form>
+    </Modal>
   );
 }
 
