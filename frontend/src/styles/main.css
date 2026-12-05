@@ -3020,3 +3020,300 @@ a.app-navbar__icon-btn, a.app-navbar__profile-menu-item { text-decoration: none;
   .journey:not(.is-floating) { position: static; }
 }
 @media print { .journey { display: none !important; } }
+
+
+/* ==========================================================================
+   26. THEMES — light (default, your existing tokens) + dark
+   PASTE THIS AT THE VERY END of main.css (it must come after everything else).
+   How it works: <html data-theme="dark"> re-declares the colour tokens from
+   section 1, so almost every component recolours itself. The rest of this
+   block patches the few places main.css hard-codes colours (#fff, #15803d ...).
+   ========================================================================== */
+
+/* ---------- 26a. theme-independent bits (work in BOTH themes) ---------- */
+
+/* short colour fade when the user switches theme (class added/removed by ThemeContext) */
+.theme-transition,
+.theme-transition *,
+.theme-transition *::before,
+.theme-transition *::after {
+  transition-property: background-color, border-color, color, fill, stroke, box-shadow !important;
+  transition-duration: 0.25s !important;
+  transition-timing-function: ease !important;
+}
+
+/* Light / Dark / Auto segmented control inside the profile menu */
+.theme-switch__label {
+  padding: 0.35rem 0.7rem 0.1rem;
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-500);
+}
+.theme-switch {
+  display: flex;
+  gap: 2px;
+  margin: 0.25rem 0.35rem 0.35rem;
+  padding: 3px;
+  background: var(--ink-100);
+  border-radius: var(--radius-md);
+}
+.theme-switch button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  padding: 0.35rem 0.3rem;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink-600);
+  border-radius: var(--radius-sm);
+  transition: background var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+.theme-switch button:hover { color: var(--ink-900); }
+.theme-switch button.is-active {
+  background: var(--surface);
+  color: var(--blue-600);
+  box-shadow: var(--shadow-xs);
+}
+
+/* ---------- 26b. DARK THEME: tokens ---------- */
+:root[data-theme='dark'] {
+  color-scheme: dark; /* native scrollbars, date pickers, select popups, autofill */
+
+  /* brand blues. NOTE: 50-300 become dark tints (used as soft backgrounds),
+     600-800 become LIGHTER so text/links in those colours stay readable */
+  --blue-900: #141a4d;
+  --blue-800: #bcc3ff;
+  --blue-700: #aab4ff;
+  --blue-600: #5667f4;
+  --blue-500: #7584fa;
+  --blue-400: #8f9bfb;
+  --blue-300: #3d49b8;
+  --blue-200: #2c3590;
+  --blue-100: #212a66;
+  --blue-50:  #1a2050;
+
+  --gold-600: #f0b04a;
+  --gold-500: #f5a524;
+  --gold-100: #3a2d12;
+
+  --success-600: #2fbf71;
+  --success-100: #10301f;
+  --danger-600:  #f06469;
+  --danger-100:  #3b1b1f;
+  --warning-600: #e6a23c;
+  --warning-100: #3a2c12;
+  --info-600:    #5aa3f0;
+  --info-100:    #13294a;
+
+  /* ink scale is FLIPPED: 900 = brightest text, 100 = subtle fill */
+  --ink-900: #eceef9;
+  --ink-800: #dfe2f2;
+  --ink-700: #c5c9e0;
+  --ink-600: #a9aecb;
+  --ink-500: #8f95b5;
+  --ink-400: #7a80a3;
+  --ink-200: #3a4168;
+  --ink-100: #232948;
+
+  --surface:   #151932;
+  --surface-2: #1a1f3b;
+  --bg-app:    #0d1020;
+  --bg-shell:  #151932;
+  --sidebar-bg: #121630;
+  --border-color:        #262c4d;
+  --border-color-strong: #333a63;
+
+  --sidebar-line: #2e3558;
+  --sidebar-active-bg: rgba(86, 103, 244, 0.2);
+  --sidebar-active-text: #c9cffe;
+
+  /* legacy aliases that were hard-coded hex in section 1 */
+  --success: #4ade80;
+  --success-border: #1f5a3a;
+  --warning: #f2b25a;
+  --warning-border: #5a4418;
+  --danger: #ff8a8f;
+  --danger-border: #6a2a2f;
+  --accent-ring: rgba(117, 132, 250, 0.3);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.45), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 14px 32px rgba(0, 0, 0, 0.55), 0 4px 8px rgba(0, 0, 0, 0.35);
+  --shadow-xl: 0 24px 48px rgba(0, 0, 0, 0.65);
+  --shadow-focus: 0 0 0 3px rgba(117, 132, 250, 0.32);
+
+  /* ======================= FONT KNOBS (dark only) =======================
+     Light text on a dark background looks bolder and "blooms", so dark mode
+     usually wants: slightly more letter-spacing, slightly lighter headings,
+     and never pure-white text (ink-900 above is #eceef9 on purpose).
+     Change these 4 numbers to tune it; the same names exist for light below. */
+  --font-tracking: 0.006em;   /* body letter-spacing */
+  --font-weight-heading: 600; /* h1-h6, .page-title (light theme uses 700) */
+  --font-smoothing: antialiased;
+  /* want a different typeface in dark mode? override the family here, e.g.
+     --font-body: 'Inter', system-ui, sans-serif;  --font-display: 'Inter', sans-serif; */
+}
+
+/* light defaults for the same font knobs (so light stays exactly as before) */
+:root {
+  --font-tracking: 0;
+  --font-weight-heading: 700;
+}
+
+/* ---------- 26c. font behaviour per theme ---------- */
+body { letter-spacing: var(--font-tracking); }
+:root[data-theme='dark'] body {
+  -webkit-font-smoothing: var(--font-smoothing);
+  -moz-osx-font-smoothing: grayscale;
+}
+:root[data-theme='dark'] h1,
+:root[data-theme='dark'] h2,
+:root[data-theme='dark'] h3,
+:root[data-theme='dark'] .page-title,
+:root[data-theme='dark'] .page-header__title,
+:root[data-theme='dark'] .dx .page-title {
+  font-weight: var(--font-weight-heading);
+}
+:root[data-theme='dark'] .dm-card__num,
+:root[data-theme='dark'] .stat-card__value {
+  font-weight: 650; /* big KPI numbers look heavy on dark; 700 -> 650 (Inter supports it only if you load the variable font; otherwise it renders as 700) */
+}
+:root[data-theme='dark'] .table thead th,
+:root[data-theme='dark'] .badge,
+:root[data-theme='dark'] .status,
+:root[data-theme='dark'] .status-pill {
+  letter-spacing: 0.012em; /* tiny text needs more air on dark */
+}
+
+/* ---------- 26d. DARK THEME: patches for hard-coded colours ---------- */
+:root[data-theme='dark'] ::selection { background: #3340c9; color: #fff; }
+:root[data-theme='dark'] mark { background: #5c4a0a; color: #ffe9a3; }
+
+:root[data-theme='dark'] .app-navbar { background: rgba(21, 25, 50, 0.9); }
+:root[data-theme='dark'] .app-navbar__avatar { background: linear-gradient(135deg, #3d4fef, #5667f4); }
+:root[data-theme='dark'] .app-navbar__theme-btn { color: var(--gold-600); }
+
+:root[data-theme='dark'] .form-actions--sticky { background: rgba(21, 25, 50, 0.95); }
+:root[data-theme='dark'] .loading-overlay,
+:root[data-theme='dark'] .table-card.is-loading::after { background: rgba(13, 16, 32, 0.72); }
+:root[data-theme='dark'] .table tbody tr.is-danger td { background: rgba(240, 100, 105, 0.08); }
+
+/* select arrow (the SVG colour is baked into the data-URI) */
+:root[data-theme='dark'] select,
+:root[data-theme='dark'] .form-select,
+:root[data-theme='dark'] .select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%23a9aecb' stroke-width='2' viewBox='0 0 24 24'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+:root[data-theme='dark'] select[multiple],
+:root[data-theme='dark'] .select[multiple] { background-image: none; }
+
+:root[data-theme='dark'] input:-webkit-autofill {
+  -webkit-text-fill-color: var(--ink-900);
+  box-shadow: 0 0 0 100px var(--surface) inset;
+}
+
+/* solid buttons: keep the strong colour + white text (tokens above became light) */
+:root[data-theme='dark'] .btn-primary:hover,
+:root[data-theme='dark'] .btn--primary:hover,
+:root[data-theme='dark'] .btn-accent:hover,
+:root[data-theme='dark'] .page-item.active .page-link:hover,
+:root[data-theme='dark'] .pagination__btn.active:hover { background: #4656ea; border-color: #4656ea; color: #fff; }
+:root[data-theme='dark'] .btn-success,
+:root[data-theme='dark'] .btn-success:hover { background: #17a05d; border-color: #17a05d; color: #fff; }
+:root[data-theme='dark'] .btn-danger,
+:root[data-theme='dark'] .btn-danger:hover { background: #dc3d43; border-color: #dc3d43; color: #fff; }
+:root[data-theme='dark'] .btn-outline-primary { border-color: var(--blue-300); }
+:root[data-theme='dark'] .btn-pdf { border-color: var(--danger-border); }
+
+/* success text on tinted backgrounds */
+:root[data-theme='dark'] .badge-success, :root[data-theme='dark'] .badge--success,
+:root[data-theme='dark'] .status-pill--success, :root[data-theme='dark'] .status-approved,
+:root[data-theme='dark'] .status-paid, :root[data-theme='dark'] .status-posted,
+:root[data-theme='dark'] .status-delivered, :root[data-theme='dark'] .status-active,
+:root[data-theme='dark'] .status-running, :root[data-theme='dark'] .status-completed,
+:root[data-theme='dark'] .status-received, :root[data-theme='dark'] .status-open,
+:root[data-theme='dark'] .chip--success, :root[data-theme='dark'] .icon-box--success,
+:root[data-theme='dark'] .alert-success, :root[data-theme='dark'] .alert--success,
+:root[data-theme='dark'] .journey-chip[data-state='done'] { color: #4ade80; }
+
+/* danger */
+:root[data-theme='dark'] .badge-danger, :root[data-theme='dark'] .badge--danger,
+:root[data-theme='dark'] .status-pill--danger, :root[data-theme='dark'] .status-rejected,
+:root[data-theme='dark'] .status-cancelled, :root[data-theme='dark'] .status-overdue,
+:root[data-theme='dark'] .status-failed, :root[data-theme='dark'] .status-blocked,
+:root[data-theme='dark'] .status-expired, :root[data-theme='dark'] .status-closed-lost,
+:root[data-theme='dark'] .icon-box--danger, :root[data-theme='dark'] .alert-danger,
+:root[data-theme='dark'] .alert--danger, :root[data-theme='dark'] .auth__error { color: #ff8a8f; }
+
+/* warning */
+:root[data-theme='dark'] .badge-warning, :root[data-theme='dark'] .badge--warning,
+:root[data-theme='dark'] .status-pill--warning, :root[data-theme='dark'] .status-pending,
+:root[data-theme='dark'] .status-submitted, :root[data-theme='dark'] .status-partial,
+:root[data-theme='dark'] .status-in_transit, :root[data-theme='dark'] .status-in-transit,
+:root[data-theme='dark'] .icon-box--warning, :root[data-theme='dark'] .alert-warning,
+:root[data-theme='dark'] .alert--warning { color: #f2b25a; }
+
+/* alert borders that were hard-coded */
+:root[data-theme='dark'] .alert-success, :root[data-theme='dark'] .alert--success { border-color: #1f5a3a; }
+:root[data-theme='dark'] .alert-danger, :root[data-theme='dark'] .alert--danger,
+:root[data-theme='dark'] .auth__error, :root[data-theme='dark'] .confirm-check { border-color: #6a2a2f; }
+:root[data-theme='dark'] .alert-warning, :root[data-theme='dark'] .alert--warning { border-color: #5a4418; }
+:root[data-theme='dark'] .journey-chip[data-state='done'] { border-color: #1f5a3a; }
+
+/* coloured KPI icon tiles */
+:root[data-theme='dark'] .dm-card--success .dm-card__icon,
+:root[data-theme='dark'] .stat-card--success > i { background: rgba(47, 191, 113, 0.16); color: #4ade80; }
+:root[data-theme='dark'] .dm-card--warning .dm-card__icon,
+:root[data-theme='dark'] .stat-card--gold > i,
+:root[data-theme='dark'] .stat-card--warning > i { background: rgba(245, 165, 36, 0.16); color: #f2b25a; }
+:root[data-theme='dark'] .dm-card--danger .dm-card__icon,
+:root[data-theme='dark'] .stat-card--danger > i { background: rgba(240, 100, 105, 0.16); color: #ff8a8f; }
+:root[data-theme='dark'] .dm-card--info .dm-card__icon,
+:root[data-theme='dark'] .stat-card--info > i { background: rgba(90, 163, 240, 0.16); color: #7ab8f5; }
+
+/* documents are "paper": keep PDF previews light so they look like the real PDF */
+:root[data-theme='dark'] .pdf-sheet,
+:root[data-theme='dark'] .pdf-doc,
+:root[data-theme='dark'] .pdf-preview {
+  --blue-900: #141a4d; --blue-800: #1f2a8f; --blue-600: #3d4fef;
+  --ink-900: #111633; --ink-700: #2d3350; --ink-500: #565d7a;
+  color: #111;
+}
+
+/* old split-panel auth page (if still used) */
+:root[data-theme='dark'] .auth__aside { background: linear-gradient(160deg, #3d4fef 0%, #1f2a8f 55%, #141a4d 100%); }
+:root[data-theme='dark'] .auth__submit { background: linear-gradient(100deg, #5d6cf5 0%, #3140d8 50%, #1f2a8f 100%); color: #fff; }
+
+/* ---------- 26e. LOGIN PAGE in dark ---------- */
+:root[data-theme='dark'] .login-screen {
+  --login-navy: #eceef9;       /* text colour */
+  --login-navy-hover: #4656ea;
+  --login-muted: #9aa3c7;
+  --login-icon: #8f98bf;
+  --login-border: #333a63;
+  background: #0b0e1f;
+}
+:root[data-theme='dark'] .login-screen::before,
+:root[data-theme='dark'] .login-screen::after { opacity: 0.1; } /* decorative corner waves */
+:root[data-theme='dark'] .login-card {
+  background: var(--surface);
+  border-color: var(--border-color-strong);
+  box-shadow: 0 calc(10 * var(--u)) calc(40 * var(--u)) rgba(0, 0, 0, 0.5);
+}
+:root[data-theme='dark'] .login-input { background: var(--surface-2); }
+:root[data-theme='dark'] .login-input:hover:not(:focus) { border-color: #4a5280; }
+:root[data-theme='dark'] .login-input:focus,
+:root[data-theme='dark'] .login-input:focus-visible { border-color: var(--blue-500); box-shadow: 0 0 0 3px rgba(117, 132, 250, 0.25); }
+:root[data-theme='dark'] .login-input:-webkit-autofill { box-shadow: 0 0 0 100px var(--surface-2) inset; }
+:root[data-theme='dark'] .login-eye:hover { background: var(--ink-100); }
+:root[data-theme='dark'] .login-btn { background: var(--blue-600); color: #fff; }
+:root[data-theme='dark'] .login-btn:hover:not(:disabled) { background: #4656ea; }
+:root[data-theme='dark'] .login-note::before,
+:root[data-theme='dark'] .login-note::after { background: var(--border-color-strong); }
+/* dark logo on dark card? put it on a light chip (or swap to a white logo file) */
+:root[data-theme='dark'] .login-logo { background: #fff; border-radius: 14px; padding: 10px; box-sizing: border-box; }

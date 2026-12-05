@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import { useApp, useAuth } from '../context/AppContext';
+import { useTheme } from '../context/ThemeContext';
 import { flatNav } from '../navigation';
 import { initials } from './Sidebar';
 
@@ -11,9 +12,16 @@ const isMac =
 const titleCase = (s) => s.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 const segLabel = (seg) => (/^\d+$/.test(seg) || seg.length > 20 ? `#${seg.slice(0, 8)}` : titleCase(seg));
 
+const THEME_OPTIONS = [
+  { value: 'light', label: 'Light', icon: 'bi-sun' },
+  { value: 'dark', label: 'Dark', icon: 'bi-moon-stars' },
+  { value: 'system', label: 'Auto', icon: 'bi-circle-half' },
+];
+
 export default function Navbar({ onToggleSidebar, unread = 0 }) {
   const { can, user, logout } = useAuth();
   const { companies, activeCompanyObj, setActiveCompany } = useApp();
+  const { theme, isDark, setTheme, toggle } = useTheme();
   const navigate = useNavigate();
   const { pathname } = useLocation();
 
@@ -185,6 +193,19 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
           <i className={`bi ${mobileSearchOpen ? 'bi-x-lg' : 'bi-search'}`} aria-hidden="true" />
         </button>
 
+        {/* quick light <-> dark switch (shows the mode you will switch TO) */}
+        <button
+          type="button"
+          className="app-navbar__icon-btn app-navbar__theme-btn"
+          onClick={toggle}
+          aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+          aria-pressed={isDark}
+          data-tip={isDark ? 'Light theme' : 'Dark theme'}
+          data-tip-pos="bottom"
+        >
+          <i className={`bi ${isDark ? 'bi-sun' : 'bi-moon-stars'}`} aria-hidden="true" />
+        </button>
+
         <Link to="/approvals" className="app-navbar__icon-btn" aria-label="Approvals" data-tip="Approvals" data-tip-pos="bottom">
           <i className="bi bi-check2-square" aria-hidden="true" />
         </Link>
@@ -214,7 +235,7 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
           </button>
 
           {menuOpen && (
-            <div className="app-navbar__dropdown app-navbar__profile-menu" style={{ width: '14.5rem' }} role="menu">
+            <div className="app-navbar__dropdown app-navbar__profile-menu" style={{ width: '15.5rem' }} role="menu">
               <div className="app-navbar__profile-menu-head">
                 <strong>{displayName}</strong>
                 {companies.length > 1 ? (
@@ -232,6 +253,24 @@ export default function Navbar({ onToggleSidebar, unread = 0 }) {
                 )}
               </div>
               <div className="app-navbar__profile-menu-divider" />
+
+              <div className="theme-switch__label">Appearance</div>
+              <div className="theme-switch" role="radiogroup" aria-label="Theme">
+                {THEME_OPTIONS.map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={theme === o.value}
+                    className={theme === o.value ? 'is-active' : ''}
+                    onClick={() => setTheme(o.value)}
+                  >
+                    <i className={`bi ${o.icon}`} aria-hidden="true" /> {o.label}
+                  </button>
+                ))}
+              </div>
+              <div className="app-navbar__profile-menu-divider" />
+
               <Link to="/profile" className="app-navbar__profile-menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>
                 <i className="bi bi-person" /> My profile &amp; security
               </Link>
