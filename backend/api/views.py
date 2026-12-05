@@ -32,6 +32,7 @@ from . import models as m
 from . import serializers as sz
 from . import services as svc
 from . import shipment_payments as spay
+from . import shipment_haulier as shl
 
 from . import landed
 from . import shipment_extras as sx
@@ -998,6 +999,12 @@ class TransportBookingViewSet(make_viewset(m.TransportBooking, filters_=('transp
     def after_save(self, obj):
         svc.prepare_booking(obj)
         m.TransportBooking.objects.filter(pk=obj.pk).update(total_charge=obj.total_charge)
+        shl.sync_shipment(obj, self.request.user)
+
+    @action(detail=True, methods=['post'])
+    def cancel(self, request, pk=None):
+        b = shl.cancel_booking(self.get_object(), request.user)
+        return Response(sz.serializer_for(m.TransportBooking)(b).data)
 
     @action(detail=False, methods=['get'], url_path='suggest-rate')
     def suggest_rate(self, request):
@@ -1117,6 +1124,21 @@ class ShipmentViewSet(make_viewset(m.Shipment,
     @action(detail=True, methods=['get'])
     def fuel(self, request, pk=None):
         return Response(svc.fuel_variance(self.get_object()) or {})
+
+    @action(detail=True, methods=['get'])
+    def haulier(self, request, pk=None):
+        """Hire charge, trip costs taken out of it and what we still pay the haulier."""
+        return Response(shl.haulier_statement(self.get_object()))
+
+    @action(detail=False, methods=['get'], url_path='trip-cost-categories')
+    def trip_cost_categories(self, request):
+        return Response(shl.trip_cost_categories())
+
+    @action(detail=True, methods=['post'], url_path='haulier-costs')
+    def haulier_costs(self, request, pk=None):
+        context = self.get_serializer_context()
+        saved = shl.add_haulier_costs(self.get_object(), request.user, request.data, context)
+        return Response(sz.ExpenseSerializer(saved, many=True, context=context).data, status=201)
 
     @action(detail=True, methods=['get'])
     def compliance(self, request, pk=None):

@@ -424,6 +424,8 @@ const transportBookings = {
   suggestRate: (params) => get('/transport-bookings/suggest-rate/', params),
   /** Inbound haul: attach the received load (goods receipt) to this booking. */
   linkLoad: (id, goodsReceipt) => post(`/transport-bookings/${id}/link-load/`, { goods_receipt: goodsReceipt }),
+  /** Cancel a wrong booking (refused once costs, payments or an invoice depend on it). */
+  cancel: (id) => post(`/transport-bookings/${id}/cancel/`),
 };
 const transporterInvoices = { ...crud('transporter-invoices'), post: (id) => post(`/transporter-invoices/${id}/post/`) };
 
@@ -462,6 +464,12 @@ const shipments = {
   exportSettlement: (id) => download(`/shipments/${id}/settlement/`, { export: 'xlsx' }),
   /** Creates DRAFT expenses from the linked purchase order's estimated costs (once each). */
   importPoCosts: (id) => post(`/shipments/${id}/import-po-costs/`),
+  /** Hired truck: { booking, currency, hire_charge, taken_out, paid, pending, to_pay, items, warnings } */
+  haulier: (id) => get(`/shipments/${id}/haulier/`),
+  /** { standard: [Trip fuel, Mileage, Maintenance & repair, Other costs], others: [] } as { id, name } */
+  tripCostCategories: () => get('/shipments/trip-cost-categories/'),
+  /** body: { expense_date, currency, payment_method, bank_account, items: [{ category, amount, description, receipt_no? }] } */
+  addHaulierCosts: (id, body) => post(`/shipments/${id}/haulier-costs/`, body),
   /** Own-truck transport charge on a shipment. body: { amount, currency?, expense_date, description? } */
   ownTruckCharge: (id, b) => post(`/shipments/${id}/own-truck-charge/`, b),
   financialSummary: (params) => get('/shipments/financial-summary/', params),

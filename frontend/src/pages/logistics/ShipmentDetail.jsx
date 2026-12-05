@@ -1,7 +1,7 @@
 /**
  * Shipment detail - the operations cockpit.
  *
- * Tabs: Overview | Loading | Tracking | Documents | Trip Expenses | Delivery | Financial Summary | Invoices & Ledger | Activity Log
+ * Tabs: Overview | Truck & Expenses | Loading | Tracking | Documents | Delivery | Financial Summary | Invoices & Ledger | Activity Log
  * A tab can be opened from a link: /logistics/shipments/:id?tab=delivery  (the trip journey uses this).
  *
  * Endpoints used:
@@ -29,7 +29,8 @@
  * Estimated purchase order costs (customs, transport, road use) only become real shipment costs once they are posted
  * as expenses, approved and posted in Expenses.
  *
- * Hired truck: the Financial Summary starts with "what we pay the haulier" (hire charge less the costs taken out).
+ * Truck & Expenses tab: truck booking, trip costs and trip advances in one place (?tab=trip opens it too).
+ * Hired truck: hire charge less trip costs = what we pay the haulier (also shown on the Financial Summary).
  *
  * Invoices & Ledger tab (read only): the sales / supplier / haulier invoices, cash, journals (debit and credit) and
  * account totals behind the shipment, with PDF (QR code) and Excel downloads. See components/ShipmentSettlementTab.jsx.
@@ -45,16 +46,17 @@ import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import ShipmentTrackingTab from '../../components/ShipmentTrackingTab';
 import ShipmentSettlementTab from '../../components/ShipmentSettlementTab';
-import HiredTruckNet from '../../components/HiredTruckNet';
+import TruckBookingTab from '../../components/TruckBookingTab';
+import HaulierStatement from '../../components/HaulierStatement';
 import { setJourney } from '../../components/TripJourney';
 import { ChangeTankModal } from '../../components/TankSource';
 
 const TABS = [
   { key: 'overview', label: 'Overview', icon: 'bi-info-circle' },
+  { key: 'truck', label: 'Truck & Expenses', icon: 'bi-truck' },
   { key: 'loading', label: 'Loading', icon: 'bi-box-arrow-in-down' },
   { key: 'tracking', label: 'Tracking', icon: 'bi-pin-map' },
   { key: 'documents', label: 'Documents', icon: 'bi-paperclip' },
-  { key: 'trip', label: 'Trip Expenses', icon: 'bi-wallet2' },
   { key: 'delivery', label: 'Delivery', icon: 'bi-geo-alt' },
   { key: 'financial', label: 'Financial Summary', icon: 'bi-calculator' },
   { key: 'settlement', label: 'Invoices & Ledger', icon: 'bi-journal-text' },
@@ -221,7 +223,8 @@ export default function ShipmentDetail() {
 
   // open the tab named in the link (?tab=delivery), used by the trip journey
   useEffect(() => {
-    const t = searchParams.get('tab');
+    const asked = searchParams.get('tab');
+    const t = asked === 'trip' ? 'truck' : asked;   // trip expenses live on the truck tab
     if (t && TABS.some((x) => x.key === t)) setTab(t);
   }, [searchParams]);
 
@@ -309,7 +312,7 @@ export default function ShipmentDetail() {
     } catch (err) { notify(errorMessage(err), 'error'); }
   };
 
-  const tabCount = { documents: documents.length, trip: advances.length, delivery: deliveries.length };
+  const tabCount = { documents: documents.length, truck: advances.length, delivery: deliveries.length };
 
   return (
     <div>
@@ -400,14 +403,17 @@ export default function ShipmentDetail() {
       {tab === 'overview' && (
         <Overview s={s} directLoad={directLoad} lines={lines} fuel={fuel} order={order} deliveries={deliveries} compliance={compliance} maintenance={maintenance} />
       )}
+      {tab === 'truck' && (
+        <TruckBookingTab shipment={s} expenses={expenses} advances={advances} onChanged={load} canEdit={can('transport.edit')}
+                         canAddCost={canWork}>
+          <TripExpensesTab shipment={s} advances={advances} expenses={expenses} onChanged={load} canEdit={canWork} user={user} />
+        </TruckBookingTab>
+      )}
       {tab === 'loading' && <LoadingTab key={lines.map((l) => `${l.id}:${l.tank}:${l.loaded_quantity}`).join('|')} shipment={s} lines={lines} onChanged={load} canEdit={can('shipments.edit')} />}
       {tab === 'tracking' && (
         <ShipmentTrackingTab shipment={s} timeline={timeline} canEdit={can('shipments.edit')} onChanged={load} />
       )}
       {tab === 'documents' && <DocumentsTab shipment={s} documents={documents} onChanged={load} canEdit={canWork} />}
-      {tab === 'trip' && (
-        <TripExpensesTab shipment={s} advances={advances} expenses={expenses} onChanged={load} canEdit={canWork} user={user} />
-      )}
       {tab === 'delivery' && (
         <DeliveryTab shipment={s} order={order} deliveries={deliveries} onChanged={load} canEdit={can('shipments.edit')} />
       )}
@@ -1395,7 +1401,6 @@ function DocumentModal({ shipment, onClose, onDone }) {
  * ============================================================================================== */
 function TripExpensesTab({ shipment, advances, expenses, onChanged, canEdit, user }) {
   const hired = shipment.truck_ownership === 'HIRED';
-  const takenOut = expenses.filter((e) => e.haulier_booking && e.status !== 'REJECTED');
   const [editing, setEditing] = useState(null);   // 'new' or an advance
   const active = advances.filter((a) => a.status !== 'CANCELLED');
 
@@ -1427,28 +1432,6 @@ function TripExpensesTab({ shipment, advances, expenses, onChanged, canEdit, use
         </Body>
       </section>
 
-      {takenOut.length > 0 && (
-        <section className="page-card">
-          <SectionHeader first icon="bi-dash-circle" title="Taken out of the hire charge"
-                         subtitle={`${takenOut.length} cost${takenOut.length !== 1 ? 's' : ''}`} />
-          <div className="table-responsive">
-            <table className="table table-sm mb-0">
-              <thead><tr><th>Expense</th><th>Date</th><th>Description</th><th className="text-right">Amount</th><th>Status</th></tr></thead>
-              <tbody>
-                {takenOut.map((e) => (
-                  <tr key={e.id}>
-                    <td className="cell-mono">{e.reference}</td>
-                    <td>{e.expense_date}</td>
-                    <td>{e.category_label}: {e.description}</td>
-                    <td className="cell-num">{fmtMoney(e.total, e.currency)}</td>
-                    <td>{e.status.replace(/_/g, ' ')}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
 
       {advances.length === 0 && (
         <section className="page-card">
@@ -2577,7 +2560,7 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
         <OwnTruckSection shipment={shipment} expenses={expenses} onChanged={onChanged} canEdit={canEdit} />
       )}
 
-      {shipment.truck_ownership === 'HIRED' && <HiredTruckNet shipment={shipment} expenses={expenses} />}
+      {shipment.truck_ownership === 'HIRED' && <HaulierStatement shipment={shipment} expenses={expenses} advances={advances} />}
 
       <MoneyStatement shipment={shipment} expenses={expenses} advances={advances} onChanged={onChanged} canEdit={canEdit} />
 
