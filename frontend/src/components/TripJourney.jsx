@@ -1,6 +1,12 @@
 /**
- * Trip journey: PO -> Sales order -> Shipment -> Truck booking -> Load and move -> Deliver -> Invoices ->
- * Post costs -> Close -> Payments.
+ * Trip journey: PO -> Sales order -> Shipment -> Load and move -> Deliver -> Invoices -> Post costs -> Close ->
+ * Payments.
+ *
+ * - There is no separate truck booking step: a hired truck is booked on the shipment's "Truck & Expenses" tab. While a
+ *   hired shipment is not yet dispatched and has no approved booking, the "Load and move" step points there.
+ * - "To do" button: everything still open on the trip (customer money to receive, supplier / haulier / expenses to pay,
+ *   payments saved but not finished, invoices not posted). Picking a line opens Payments with it filled in.
+ *   buildRemaining() and RemainingList are also used by the Payments page.
  *
  * - Every step's state (done / current) is worked out from the real records, nothing extra is stored on the server.
  *   Only the ids of the trip being followed are kept in this browser (setJourney).
@@ -35,7 +41,6 @@ const ROUTES = {
   po: '/procurement/purchase-orders',
   salesOrders: '/sales/orders',                       // ?
   shipments: '/logistics/shipments',
-  bookings: '/logistics/bookings',
   salesInvoices: '/sales/invoices',                   // ?
   purchaseInvoices: '/procurement/invoices',          // ?
   transporterInvoices: '/logistics/transporter-invoices', // ?
@@ -85,7 +90,139 @@ const pretty = (s) => String(s || '').replace(/_/g, ' ').toLowerCase();
 
 const tab = (t) => ({ t, sel: '.tab' });
 
-function buildSteps(d) {
+/* ---------------------------------------------------------------- what is still open */
+const OPEN = ['POSTED', 'PART_PAID'];
+const PENDING = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED'];
+/** True when the narration names this reference (whole reference only). */
+const mentions = (text, ref) => !!ref && String(text || '').split(/[^A-Za-z0-9-]+/).includes(ref);
+const cents = (v) => Math.round(num(v) * 100);
+const amountText = (v, c) => `${c ? `${c} ` : ''}${num(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const nextAction = (p) => {
+  if (p.direction === 'RECEIPT') return { action: 'Post receipt', text: 'Receipt saved but not posted' };
+  if (p.status === 'DRAFT') return { action: 'Submit', text: 'Payment saved, not sent for approval' };
+  if (p.status === 'AWAITING_APPROVAL') return { action: 'Approve', text: 'Payment waiting for approval' };
+  return { action: 'Execute', text: 'Payment approved, not executed' };
+};
+
+/**
+ * Open items, from records already loaded. Give `shipment` (and its `bookings`) for one trip, leave it out for
+ * everything in the lists. The amounts are the server's outstanding balances; a part already inside an unfinished
+ * payment is not offered again (the server enforces the same rule when posting).
+ */
+export function buildRemaining({ sInv = [], pInv = [], tInv = [], expenses = [], payments = [], bookings = [], shipment = null }) {
+  const sh = shipment;
+  const tripBookings = sh ? bookings.filter((b) => same(b.shipment, sh.id) && b.status !== 'CANCELLED') : [];
+  const sales = sInv.filter((i) => i.status !== 'CANCELLED' && (!sh || same(i.sales_order, sh.sales_order)));
+  const purchase = pInv.filter((i) => i.status !== 'CANCELLED' && (!sh || same(i.purchase_order, sh.purchase_order)));
+  const haulage = tInv.filter((i) => i.status !== 'CANCELLED' && (!sh || tripBookings.some((b) => same(b.id, i.booking))));
+  const carried = new Set(tInv.filter((i) => i.status !== 'CANCELLED' && i.expense).map((i) => String(i.expense)));
+  const credit = expenses.filter((e) => e.payment_method === 'CREDIT' && e.status === 'POSTED' && !e.internal_charge
+    && !e.haulier_booking && !carried.has(String(e.id)) && (!sh || same(e.shipment, sh.id)));
+  const unfinished = payments.filter((p) => PENDING.includes(p.status));
+
+  const items = [];
+  const refs = [];
+  const addDocs = (list, cfg) => list.forEach((d) => {
+    refs.push(d.reference);
+    if (d.status === 'DRAFT') {
+      items.push({
+        key: `draft-${cfg.param}-${d.id}`, group: 'blocked', name: cfg.who(d), ref: d.reference,
+        text: `${cfg.label} not posted yet`, amount: d.total, currency: d.currency, action: 'Open', to: cfg.page,
+      });
+      return;
+    }
+    if (cfg.param !== 'expense' && !OPEN.includes(d.status)) return;
+    const busy = unfinished.filter((p) => mentions(p.narration, d.reference)).reduce((t, p) => t + cents(p.amount), 0);
+    const open = (cents(d.outstanding) - busy) / 100;
+    if (open <= 0) return;
+    items.push({
+      key: `${cfg.param}-${d.id}`, group: cfg.group, name: cfg.who(d), ref: d.reference,
+      text: num(d.amount_paid) > 0 ? cfg.part : cfg.none, amount: open, currency: d.currency,
+      action: cfg.action, to: `${ROUTES.payments}?${cfg.param}=${d.id}`,
+    });
+  });
+
+  addDocs(sales, {
+    param: 'receive', group: 'receive', label: 'Sales invoice', page: ROUTES.salesInvoices, action: 'Receive',
+    who: (d) => d.customer_label || 'Customer', none: 'Customer has not paid', part: 'Customer has part-paid',
+  });
+  addDocs(purchase, {
+    param: 'invoice', group: 'pay', label: 'Supplier invoice', page: ROUTES.purchaseInvoices, action: 'Pay',
+    who: (d) => d.supplier_label || 'Supplier', none: 'Supplier not paid', part: 'Supplier part-paid',
+  });
+  addDocs(haulage, {
+    param: 'haul', group: 'pay', label: 'Haulier invoice', page: ROUTES.transporterInvoices, action: 'Pay',
+    who: (d) => d.transporter_label || 'Haulier', none: 'Haulier not paid', part: 'Haulier part-paid',
+  });
+  addDocs(credit, {
+    param: 'expense', group: 'pay', label: 'Expense', page: ROUTES.expenses, action: 'Pay',
+    who: (d) => d.supplier_label || d.transporter_label || d.payee || d.category_label || 'Expense',
+    none: 'Expense not paid', part: 'Expense part-paid',
+  });
+
+  // payments already started but not finished
+  unfinished
+    .filter((p) => !sh || mentions(p.narration, sh.reference) || refs.some((r) => mentions(p.narration, r)))
+    .forEach((p) => {
+      const n = nextAction(p);
+      items.push({
+        key: `payment-${p.id}`, group: 'finish', ref: p.reference, text: n.text,
+        name: p.customer_label || p.supplier_label || p.transporter_label || p.payee || p.party_type,
+        amount: p.amount, currency: p.currency, action: n.action, to: `${ROUTES.payments}?open=${p.id}`,
+      });
+    });
+
+  // invoices this trip should have but does not
+  if (sh) {
+    const missing = (list, name, page) => {
+      if (!list.length) {
+        items.push({ key: `missing-${name}`, group: 'blocked', name, ref: '', text: 'Not created yet', action: 'Create', to: page });
+      }
+    };
+    if (sh.sales_order) missing(sales, 'Sales invoice', ROUTES.salesInvoices);
+    if (sh.purchase_order) missing(purchase, 'Supplier invoice', ROUTES.purchaseInvoices);
+    if (sh.truck_ownership === 'HIRED') missing(haulage, 'Haulier invoice', ROUTES.transporterInvoices);
+  }
+
+  const rank = { finish: 0, receive: 1, pay: 2, blocked: 3 };
+  return items.sort((a, b) => rank[a.group] - rank[b.group]);
+}
+
+const GROUP_TITLE = { finish: 'Finish these', receive: 'Money to receive', pay: 'To pay', blocked: 'Invoices first' };
+
+/** The dropdown contents. onPick(item) is called with the chosen line. */
+export function RemainingList({ items, onPick, empty = 'Nothing left to receive or pay.' }) {
+  if (!items.length) return <div className="text-muted-soft" style={{ padding: '10px 12px' }}>{empty}</div>;
+  return (
+    <div style={{ maxHeight: 'min(60vh, 420px)', overflowY: 'auto' }}>
+      {items.map((it, i) => (
+        <div key={it.key}>
+          {(i === 0 || items[i - 1].group !== it.group) && (
+            <div className="text-muted-soft" style={{ padding: '8px 12px 2px', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase' }}>
+              {GROUP_TITLE[it.group]}
+            </div>
+          )}
+          <button type="button" onClick={() => onPick(it)}
+                  style={{ display: 'flex', width: '100%', gap: 12, alignItems: 'center', justifyContent: 'space-between',
+                    padding: '8px 12px', background: 'transparent', color: 'inherit', textAlign: 'left',
+                    border: 0, borderBottom: '1px solid var(--border-color)', cursor: 'pointer' }}>
+            <span style={{ minWidth: 0 }}>
+              <strong style={{ display: 'block' }}>{it.name}</strong>
+              <span className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{it.text}{it.ref ? ` \u00b7 ${it.ref}` : ''}</span>
+            </span>
+            <span style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              {it.amount != null && <span className="cell-num" style={{ display: 'block' }}>{amountText(it.amount, it.currency)}</span>}
+              <span className="text-brand fw-600" style={{ fontSize: '0.75rem' }}>{it.action} <i className="bi bi-arrow-right" aria-hidden="true"></i></span>
+            </span>
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function buildSteps(d, remaining) {
   const { po, so, shipment: sh, bookings = [], deliveries = [], sInv = [], pInv = [], tInv = [], expenses = [], fin, sheets = [] } = d;
   const hired = sh?.truck_ownership === 'HIRED';
   const shHref = (t) => `${ROUTES.shipments}/${sh.id}${t ? `?tab=${t}` : ''}`;
@@ -121,29 +258,31 @@ function buildSteps(d) {
     hint: !sh ? ['Create shipment', 'Next', 'New shipment'] : sh.status === 'DRAFT' ? ['Submit'] : ['Approve'],
   };
 
-  /* 4 truck booking (hired trucks only) */
+  /* 4 load and move to the destination (a hired truck is booked on the shipment's Truck & Expenses tab) */
   const myBookings = bookings.filter((b) => sh && same(b.shipment, sh.id) && b.status !== 'CANCELLED');
   const bk = myBookings[0];
-  const bkOk = !!bk && !['DRAFT', 'AWAITING_APPROVAL'].includes(bk.status);
-  const s4 = {
-    key: 'booking', label: 'Truck booking', done: bkOk, skip: !!sh && !hired,
-    to: bk && bk.status === 'AWAITING_APPROVAL' ? ROUTES.approvals : ROUTES.bookings,
-    msg: !bk ? 'Book the hired truck: transporter, truck, quantity and rate.'
-      : bk.status === 'DRAFT' ? 'Press Submit on the booking.' : 'Approve the booking.',
-    hint: !bk ? ['Save', 'New booking'] : bk.status === 'DRAFT' ? ['Submit'] : ['Approve'],
-  };
-
-  /* 5 load and move to the destination */
+  const needBooking = hired && !reached(sh?.status, 'DISPATCHED') && (!bk || ['DRAFT', 'AWAITING_APPROVAL'].includes(bk.status));
   const loadedQty = (sh?.lines || []).reduce((t, l) => t + num(l.loaded_quantity), 0);
-  const s5 = {
-    key: 'move', label: 'Load and move', done: !!sh && reached(sh.status, 'ARRIVED'),
-    to: sh ? shHref(sh.status === 'LOADING' && !loadedQty ? 'loading' : '') : ROUTES.shipments,
-    msg: !sh ? '' : sh.status === 'LOADING' && !loadedQty
-      ? 'Record the litres loaded: Fill from allocated, then Save loading.'
-      : `Status is ${pretty(sh.status)}. Press Update status to move the trip forward until it has arrived.`,
-    hint: !sh ? [] : sh.status === 'LOADING' && !loadedQty
-      ? ['Save loading', tab('Loading')] : ['Update status'],
-  };
+  let move;
+  if (!sh) move = { to: ROUTES.shipments, msg: '', hint: [] };
+  else if (needBooking) {
+    move = {
+      to: bk?.status === 'AWAITING_APPROVAL' ? ROUTES.approvals : shHref('truck'),
+      msg: !bk ? 'Book the hired truck on the Truck & Expenses tab.'
+        : bk.status === 'DRAFT' ? 'Press Submit booking on the Truck & Expenses tab.' : 'Approve the truck booking.',
+      hint: bk?.status === 'AWAITING_APPROVAL' ? ['Approve']
+        : [bk ? 'Submit booking' : 'Book a truck', tab('Truck & Expenses')],
+    };
+  } else if (sh.status === 'LOADING' && !loadedQty) {
+    move = { to: shHref('loading'), msg: 'Record the litres loaded: Fill from allocated, then Save loading.', hint: ['Save loading', tab('Loading')] };
+  } else {
+    move = {
+      to: shHref(),
+      msg: `Status is ${pretty(sh.status)}. Press Update status to move the trip forward until it has arrived.`,
+      hint: ['Update status'],
+    };
+  }
+  const s5 = { key: 'move', label: 'Load and move', done: !!sh && reached(sh.status, 'ARRIVED'), ...move };
 
   /* 6 delivery */
   const finalIn = deliveries.some((x) => x.is_final && x.status === 'APPROVED');
@@ -151,14 +290,16 @@ function buildSteps(d) {
     key: 'deliver', label: 'Deliver', done: !!sh && reached(sh.status, 'DELIVERED'),
     to: sh ? shHref(finalIn ? '' : 'delivery') : ROUTES.shipments,
     msg: finalIn ? 'Delivery recorded. Press Update status and choose Delivered.'
-      : 'Record the delivery: quantity, receiver, signed note, and tick final delivery.',
+      : 'Record the delivery: received quantity, date and receiver.',
     hint: finalIn ? ['Update status'] : ['Record delivery', tab('Delivery')],
   };
 
   /* 7 invoices */
   const docs = [
     { name: 'sales invoice', list: sInv.filter((i) => sh && same(i.sales_order, sh.sales_order)), to: ROUTES.salesInvoices },
-    { name: 'supplier invoice', list: pInv.filter((i) => sh && same(i.purchase_order, sh.purchase_order)), to: ROUTES.purchaseInvoices },
+    ...(sh && !sh.purchase_order ? [] : [{     // a load from our own tank has no supplier invoice
+      name: 'supplier invoice', list: pInv.filter((i) => sh && same(i.purchase_order, sh.purchase_order)), to: ROUTES.purchaseInvoices,
+    }]),
     ...(hired ? [{
       name: 'haulier invoice', to: ROUTES.transporterInvoices,
       list: tInv.filter((i) => myBookings.some((b) => same(b.id, i.booking))),
@@ -198,13 +339,13 @@ function buildSteps(d) {
   /* 10 payments */
   const allPaid = docs.every((x) => x.list.length && x.list.every((i) => i.status === 'PAID' || i.status === 'CANCELLED'));
   const s10 = {
-    key: 'pay', label: 'Payments', done: !!sh && allPaid,
+    key: 'pay', label: 'Payments', done: !!sh && allPaid && !remaining.length,
     to: ROUTES.payments,
-    msg: 'Receive the customer payment, then pay the supplier and the haulier (the haulier is paid the invoice balance after deductions).',
-    hint: ['Execute', 'Approve', 'Submit', 'Post', 'Pay purchase invoice', 'New payment'],
+    msg: 'Press To do to see who still has to pay and who still has to be paid, then pick a line.',
+    hint: ['Execute', 'Approve', 'Submit', 'Post', 'To do'],
   };
 
-  return [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10];
+  return [s1, s2, s3, s5, s6, s7, s8, s9, s10];
 }
 
 /* ---------------------------------------------------------------- data hook */
@@ -232,7 +373,7 @@ export function useJourney() {
       let extra = {};
       if (shipment) {
         const company = shipment.company;
-        const [bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv] = await Promise.all([
+        const [bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv, payments] = await Promise.all([
           api.transportBookings.listAll({ shipment: shipment.id }).catch(() => []),
           api.shipmentDeliveries.listAll({ shipment: shipment.id }).catch(() => []),
           api.expenses.listAll({ shipment: shipment.id }).catch(() => []),
@@ -241,8 +382,9 @@ export function useJourney() {
           api.salesInvoices.listAll({ company }).catch(() => []),
           api.purchaseInvoices.listAll({ company }).catch(() => []),
           api.transporterInvoices.listAll({ company }).catch(() => []),
+          api.payments.listAll({ company }).catch(() => []),
         ]);
-        extra = { bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv };
+        extra = { bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv, payments };
       }
       setData({ po, so, shipment, ...extra });
     } finally {
@@ -269,14 +411,16 @@ export function useJourney() {
     };
   }, [refresh]);
 
-  const steps = buildSteps(data);
+  const remaining = data.shipment ? buildRemaining(data) : [];
+  const steps = buildSteps(data, remaining);
   const currentIndex = steps.findIndex((s) => !s.done && !s.skip);
-  return { steps, current: steps[currentIndex] || null, currentIndex, data, ctx, loading, refresh };
+  return { steps, current: steps[currentIndex] || null, currentIndex, data, ctx, loading, refresh, remaining };
 }
 
 /* ---------------------------------------------------------------- the bar */
 export default function TripJourney() {
-  const { steps, current, currentIndex, data, ctx } = useJourney();
+  const { steps, current, currentIndex, data, ctx, remaining } = useJourney();
+  const [todo, setTodo] = useState(false);         // the "To do" dropdown
   const navigate = useNavigate();
   const location = useLocation();
   const [tips, setTips] = useState(() => !coachIsOff());
@@ -316,7 +460,7 @@ export default function TripJourney() {
   // a step was finished: offer the next page, open it after 4 seconds
   useEffect(() => {
     const key = current?.key || (steps.length && currentIndex < 0 ? 'finished' : null);
-    if (key == null) return;
+    if (key == null || !Object.keys(data).length) return;
     const prevIdx = seen.current ? steps.findIndex((s) => s.key === seen.current) : -1;
     const nextIdx = steps.findIndex((s) => s.key === key);
     if (seen.current && seen.current !== key && nextIdx > prevIdx && current) {
@@ -324,7 +468,7 @@ export default function TripJourney() {
     }
     seen.current = key;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.key, currentIndex]);
+  }, [current?.key, currentIndex, data]);
 
   useEffect(() => {
     if (!auto) return undefined;
@@ -360,7 +504,7 @@ export default function TripJourney() {
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, [ui.pos, ui.mini, auto, currentIndex, updateUi]);
+  }, [ui.pos, ui.mini, auto, todo, currentIndex, updateUi]);
 
   /* dragging (pointer events: mouse, pen and touch) */
   const onGripDown = (e) => {
@@ -409,7 +553,12 @@ export default function TripJourney() {
   const prev = currentIndex > 0 ? [...steps.slice(0, currentIndex)].reverse().find((s) => !s.skip) : null;
   const next = current;
   const back = () => prev && go(prev.to);
-  const forward = () => next && go(next.to);
+  const forward = () => {
+    if (!next) return;
+    if (next.key === 'pay' && remaining.length) setTodo(true);   // choose which one first
+    go(next.to);
+  };
+  const pick = (item) => { setTodo(false); setAuto(null); go(item.to); };
   const toggleTips = () => { const on = !tips; setTips(on); setCoachOff(!on); };
   const shown = steps.filter((s) => !s.skip);
   const finished = currentIndex < 0 && !!data.shipment;
@@ -478,6 +627,12 @@ export default function TripJourney() {
             )}
 
             <div className="journey-actions">
+              {!!data.shipment && (remaining.length > 0 || todo) && (
+                <button type="button" className="btn btn-sm btn-secondary" onClick={() => { setAuto(null); setTodo((v) => !v); }}
+                        aria-expanded={todo} title="What is still to be received, paid or finished">
+                  To do ({remaining.length}) <i className={`bi ${todo ? 'bi-chevron-up' : 'bi-chevron-down'}`} aria-hidden="true"></i>
+                </button>
+              )}
               {!ui.mini && (
                 <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={back} disabled={!prev}
                         title={prev ? `Back to ${prev.label}` : 'Back'} aria-label="Back">
@@ -514,6 +669,13 @@ export default function TripJourney() {
             </div>
           </div>
 
+          {todo && !!data.shipment && (
+            <div style={{ borderTop: '1px solid var(--border-color)' }}
+                 onKeyDown={(e) => { if (e.key === 'Escape') setTodo(false); }}>
+              <RemainingList items={remaining} onPick={pick} />
+            </div>
+          )}
+
           {auto && (
             <div className="journey-auto" role="status">
               <span className="journey-auto__text">
@@ -536,7 +698,7 @@ export default function TripJourney() {
       </div>
 
       <HandCoach
-        enabled={tips && !!current && !auto}
+        enabled={tips && !!current && !auto && !todo}
         candidates={current?.hint}
         message={current?.msg}
         onSkip={toggleTips}

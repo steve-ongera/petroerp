@@ -471,7 +471,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
   const [form, setForm] = useState(() => ({
     shipment_type: shipment.shipment_type || 'CUSTOMER_DELIVERY',
     priority: shipment.priority || 'NORMAL',
-    remarks: shipment.remarks || '',
     customer: idStr(shipment.customer),
     supplier: idStr(shipment.supplier),
     product: idStr(shipment.product),
@@ -483,8 +482,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
     planned_dispatch_date: shipment.planned_dispatch_date || shipment.loading_date || '',
     origin: shipment.origin || '',
     destination: shipment.destination || '',
-    destination_county: shipment.destination_county || '',
-    delivery_address: shipment.delivery_address || '',
     destination_country: shipment.destination_country || '',
     consignee: shipment.consignee || '',
     border_crossing: idStr(shipment.border_crossing),
@@ -561,7 +558,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
         shipment_type: form.shipment_type,
         supply_source: shipment.supply_source || 'TANK',
         priority: form.priority,
-        remarks: form.remarks,
         customer: orNull(form.customer),
         supplier: orNull(form.supplier),
         product: form.product,
@@ -575,8 +571,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
         loading_date: orNull(form.planned_dispatch_date),
         origin: form.origin,
         destination: form.destination,
-        destination_county: form.destination_county,
-        delivery_address: form.delivery_address,
         destination_country: isExport ? form.destination_country : '',
         consignee: isExport ? form.consignee : '',
         border_crossing: orNull(form.border_crossing),
@@ -658,9 +652,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
               {opts(refs.suppliers, (c) => `${c.code} \u00b7 ${c.name}`)}
             </select>
           </Field>
-          <Field label="Remarks" span err={fieldErr.remarks}>
-            <textarea className="form-control" rows={2} value={form.remarks} onChange={set('remarks')} />
-          </Field>
         </div>
 
         <h6 className="modal-section-title"><i className="bi bi-droplet-half" aria-hidden="true"></i>Product and Quantity</h6>
@@ -709,12 +700,6 @@ function EditShipmentModal({ shipment, lines, onClose, onDone }) {
           </Field>
           <Field label="Destination" err={fieldErr.destination}>
             <input className="form-control" value={form.destination} onChange={set('destination')} />
-          </Field>
-          <Field label="Destination county" err={fieldErr.destination_county}>
-            <input className="form-control" value={form.destination_county} onChange={set('destination_county')} />
-          </Field>
-          <Field label="Delivery address" err={fieldErr.delivery_address}>
-            <input className="form-control" value={form.delivery_address} onChange={set('delivery_address')} />
           </Field>
           <Field label="Distance (km)" err={fieldErr.distance_km}>
             <input type="number" step="0.001" className="form-control num" value={form.distance_km} onChange={set('distance_km')} />
@@ -908,7 +893,6 @@ function Overview({ s, directLoad, lines, fuel, order, deliveries, compliance, m
             ['Customer', s.customer_label || DASH],
             ['Supplier', s.supplier_label || DASH],
             ['Created', fmtDT(s.created_at)],
-            ['Remarks', s.remarks || DASH],
           ]} />
         </Body>
       </section>
@@ -921,8 +905,6 @@ function Overview({ s, directLoad, lines, fuel, order, deliveries, compliance, m
             direct ? ['Loading depot', s.depot_label || DASH]
               : ['Origin depot / tank', `${s.depot_label || DASH} \u00b7 ${s.loading_tank_label || DASH}`],
             ['Destination', s.destination || DASH],
-            ['Destination county', s.destination_county || DASH],
-            ['Delivery address', s.delivery_address || DASH],
             ['Planned dispatch', s.planned_dispatch_date || s.loading_date || DASH],
             ['Expected delivery', fmtDT(s.expected_delivery)],
             ['Actual delivery', fmtDT(s.actual_delivery)],
@@ -2123,6 +2105,8 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
   const discrepancy = dispatched - received;
   const hasFinal = deliveries.some((d) => d.is_final && d.status === 'APPROVED');
   const pending = deliveries.some((d) => d.status === 'PENDING_APPROVAL');
+  const hasNoteNo = deliveries.some((d) => d.delivery_note_no);
+  const hasFiles = deliveries.some((d) => d.pod_file || d.receiver_signature);
 
   return (
     <>
@@ -2172,11 +2156,11 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
                     <th>Reference</th>
                     <th>Date</th>
                     <th>Received by</th>
-                    <th>Delivery note</th>
+                    {hasNoteNo && <th>Delivery note</th>}
                     <th className="text-right">Delivered</th>
                     <th className="text-right">Shortage</th>
                     <th className="text-right">Shortage %</th>
-                    <th>Documents</th>
+                    {hasFiles && <th>Documents</th>}
                     <th>Final</th>
                     <th>Status</th>
                   </tr>
@@ -2190,16 +2174,18 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
                         {d.received_by || DASH}
                         {d.receiver_contact && <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{d.receiver_contact}</div>}
                       </td>
-                      <td className="cell-mono">{d.delivery_note_no || DASH}</td>
+                      {hasNoteNo && <td className="cell-mono">{d.delivery_note_no || DASH}</td>}
                       <td className="cell-num">{num(d.delivered_quantity).toLocaleString()}</td>
                       <td className="cell-num">{num(d.shortage_litres).toLocaleString()}</td>
                       <td className="cell-num">{num(d.shortage_pct).toFixed(3)}%</td>
-                      <td>
-                        {d.pod_file && <a href={d.pod_file} target="_blank" rel="noreferrer" className="text-brand">Signed note</a>}
-                        {d.pod_file && d.receiver_signature && ' \u00b7 '}
-                        {d.receiver_signature && <a href={d.receiver_signature} target="_blank" rel="noreferrer" className="text-brand">Signature</a>}
-                        {!d.pod_file && !d.receiver_signature && DASH}
-                      </td>
+                      {hasFiles && (
+                        <td>
+                          {d.pod_file && <a href={d.pod_file} target="_blank" rel="noreferrer" className="text-brand">Signed note</a>}
+                          {d.pod_file && d.receiver_signature && ' \u00b7 '}
+                          {d.receiver_signature && <a href={d.receiver_signature} target="_blank" rel="noreferrer" className="text-brand">Signature</a>}
+                          {!d.pod_file && !d.receiver_signature && DASH}
+                        </td>
+                      )}
                       <td>{d.is_final ? <span className="status-pill status-pill--success">Final</span> : DASH}</td>
                       <td>
                         <span className={`status-pill ${d.status === 'APPROVED' ? 'status-pill--success' : d.status === 'REJECTED' ? 'status-pill--danger' : 'status-pill--warning'}`}>
@@ -2228,22 +2214,27 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
   );
 }
 
+/**
+ * Four entries: received quantity, actual delivery date, receiver name and contact.
+ * When the whole quantity in transit is received, it is the final delivery automatically. Only when less is received
+ * one tick appears: is the rest still coming (default), or is it lost / short (final delivery)?
+ */
 function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
   const { notify } = useApp();
   const [form, setForm] = useState({
-    delivered_quantity: '', delivery_date: todayISO(), is_final: false,
-    received_by: '', receiver_contact: '', delivery_note_no: '', notes: '',
-    pod_file: null, receiver_signature: null,
+    delivered_quantity: '', delivery_date: todayISO(), received_by: '', receiver_contact: '',
   });
+  const [noMore, setNoMore] = useState(false);     // only matters when less than the quantity in transit is received
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
-  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }));
-  const setFile = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.files?.[0] || null }));
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
   const remaining = dispatched - received;
   const entered = num(form.delivered_quantity);
-  const shortage = form.is_final ? Math.max(remaining - entered, 0) : 0;
+  const short = entered > 0 && remaining - entered > 0.0005;
+  const isFinal = entered > 0 && (!short || noMore);
+  const shortage = short && noMore ? remaining - entered : 0;
   const shortagePct = dispatched ? (shortage / dispatched) * 100 : 0;
 
   const submit = async (e) => {
@@ -2251,7 +2242,7 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
     if (!form.received_by.trim()) { setError('Enter the name of the customer representative who received the fuel.'); return; }
     setBusy(true);
     try {
-      const dv = await api.shipments.recordDelivery(shipment.id, form);
+      const dv = await api.shipments.recordDelivery(shipment.id, { ...form, is_final: isFinal });
       if (dv?.status === 'PENDING_APPROVAL') notify('Delivery recorded. The shortage needs approval before it is confirmed.', 'success');
       onDone();
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
@@ -2265,8 +2256,7 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
       title="Delivery confirmation"
       subtitle={shipment.reference}
       icon="bi-geo-alt"
-      size="xl"
-      wide
+      size="lg"
       footer={
         <>
           <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
@@ -2277,7 +2267,6 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
         </>
       }
     >
-      <WideModalStyle formId="deliveryForm" />
       <form id="deliveryForm" onSubmit={submit}>
         <KV items={[
           ['Dispatched quantity', fmtL(dispatched)],
@@ -2285,8 +2274,7 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
           ['Still in transit', fmtL(remaining)],
         ]} />
 
-        <h6 className="modal-section-title"><i className="bi bi-card-text" aria-hidden="true"></i>Delivery Details</h6>
-        <div className="form-grid">
+        <div className="form-grid mt-3">
           <Field label="Received quantity (L)" required err={fieldErr.delivered_quantity}>
             <input type="number" step="0.001" className="form-control num" value={form.delivered_quantity}
                    onChange={set('delivered_quantity')} required />
@@ -2295,38 +2283,27 @@ function NewDeliveryModal({ shipment, dispatched, received, onClose, onDone }) {
             <input type="date" className="form-control" value={form.delivery_date} onChange={set('delivery_date')} required />
           </Field>
           <Field label="Receiver name (customer representative)" required err={fieldErr.received_by}>
-            <input className="form-control" value={form.received_by} onChange={set('received_by')} />
+            <input className="form-control" value={form.received_by} onChange={set('received_by')} required />
           </Field>
           <Field label="Receiver contact" err={fieldErr.receiver_contact}>
             <input className="form-control" value={form.receiver_contact} onChange={set('receiver_contact')} />
           </Field>
-          <Field label="Delivery note number" err={fieldErr.delivery_note_no}>
-            <input className="form-control" value={form.delivery_note_no} onChange={set('delivery_note_no')} />
-          </Field>
-          <Field label="Signed delivery note" err={fieldErr.pod_file}>
-            <input type="file" className="form-control" onChange={setFile('pod_file')} />
-          </Field>
-          <Field label="Receiver signature (image)" err={fieldErr.receiver_signature}>
-            <input type="file" accept="image/*" className="form-control" onChange={setFile('receiver_signature')} />
-          </Field>
-          <Field label="Final delivery">
-            <label className="form-check">
-              <input type="checkbox" checked={!!form.is_final} onChange={set('is_final')} />{' '}
-              This is the final delivery for the shipment
-            </label>
-          </Field>
-          <Field label="Remarks" span>
-            <textarea className="form-control" rows={2} value={form.notes} onChange={set('notes')} />
-          </Field>
         </div>
 
-        {form.delivered_quantity !== '' && (
-          <div className={`alert ${shortage > 0 ? 'alert-warning' : 'alert-info'} mt-3 mb-0`} role="status">
-            {form.is_final
-              ? (shortage > 0
-                ? `Delivery discrepancy: ${fmtL(shortage)} (${shortagePct.toFixed(3)}%). A shortage above the company tolerance needs approval and the shipment will not be marked delivered until it is decided.`
-                : 'No discrepancy against the dispatched quantity.')
-              : `${fmtL(Math.max(remaining - entered, 0))} would still be in transit after this partial delivery.`}
+        {short && (
+          <div className="alert alert-warning mt-3 mb-0" role="status">
+            <div>
+              <div>{fmtL(remaining - entered)} less than the quantity in transit.</div>
+              <label className="form-check mt-2 mb-0">
+                <input type="checkbox" checked={noMore} onChange={(e) => setNoMore(e.target.checked)} />{' '}
+                No more fuel is coming: this is a shortage
+              </label>
+              <div className="mt-1">
+                {noMore
+                  ? `Shortage: ${fmtL(shortage)} (${shortagePct.toFixed(3)}%). Above the company tolerance it needs approval first.`
+                  : 'Left unticked, the rest stays in transit and you record it later.'}
+              </div>
+            </div>
           </div>
         )}
         {error && <div className="alert alert-danger mt-3" role="alert">{error}</div>}

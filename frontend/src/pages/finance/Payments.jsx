@@ -11,16 +11,19 @@
  * Segregation of duties is enforced server-side for ordinary users: approver != submitter, executor != approver.
  * The Group Administrator / superuser may submit, approve and execute a payment alone.
  *
- * Paying a purchase invoice: "Pay purchase invoice" here, or "Pay" on Purchase invoices
- * (/finance/payments?invoice=ID). Picking the invoice autofills the form. A payment has no invoice field:
- * the invoice reference is kept in the narration, and Execute uses it to pre-select the invoice.
+ * "To do" (header): money to receive, documents to pay and payments not finished. Picking a line fills everything in.
+ * The same links are used by the trip journey:
+ *   ?receive=<sales invoice>  ?invoice=<purchase invoice>  ?haul=<haulier invoice>  ?expense=<credit expense>
+ *   ?open=<payment>  (continue an unfinished one)
+ * A payment has no invoice field: the document reference is kept in the narration, and Post / Execute uses it to
+ * pre-select the document. A receipt created from an invoice goes straight on to Post.
  *
  * Paying for a shipment: "New payment", then pick the shipment. api.shipments.payables() returns what is
  * owed and api.shipments.createPayments() creates one payment per ticked line (with who is paid).
  * Paging is server-side (25 per page).
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
 import { useAccess } from '../../utils/access';
 import api, { errorMessage, fieldErrors } from '../../services/api';
@@ -28,6 +31,7 @@ import Modal from '../../components/Modal';
 import Field from '../../components/Field';
 import ServerPager from '../../components/ServerPager';
 import TableSkeleton from '../../components/TableSkeleton';
+import { buildRemaining, RemainingList } from '../../components/TripJourney';
 
 const DIRECTIONS = ['RECEIPT', 'PAYMENT'];
 const PARTY_TYPES = ['CUSTOMER', 'SUPPLIER', 'TRANSPORTER', 'OTHER'];
@@ -63,6 +67,43 @@ const mentions = (text, ref) => !!ref && String(text || '').split(/[^A-Za-z0-9-]
 const isOpen = (i) => OPEN_INVOICE.includes(i.status) && Number(i.outstanding) > 0;
 const money2 = (n) => Number(n || 0).toFixed(2);
 
+// what a payment can be made against (the query parameter has the same name as `param`)
+const DOC_KINDS = {
+  sales: { param: 'receive', direction: 'RECEIPT', label: 'Sales invoices (receive money)', resource: 'salesInvoices' },
+  purchase: { param: 'invoice', direction: 'PAYMENT', label: 'Supplier invoices', resource: 'purchaseInvoices' },
+  haulier: { param: 'haul', direction: 'PAYMENT', label: 'Haulier invoices', resource: 'transporterInvoices' },
+  expense: { param: 'expense', direction: 'PAYMENT', label: 'Expenses bought on credit', resource: 'expenses' },
+};
+
+/** One shape for every kind of document. */
+function toDoc(kind, r) {
+  const doc = {
+    key: `${kind}:${r.id}`, kind, id: r.id, ref: r.reference, company: r.company, currency: r.currency,
+    status: r.status, outstanding: r.outstanding, total: r.total, paid: r.amount_paid, due: r.due_date,
+    direction: DOC_KINDS[kind].direction, customer: '', supplier: '', transporter: '', payee: '',
+  };
+  if (kind === 'sales') {
+    return { ...doc, party_type: 'CUSTOMER', customer: r.customer, name: r.customer_label || r.customer,
+      number: '', narration: `Receipt for ${r.reference}` };
+  }
+  if (kind === 'purchase') {
+    return { ...doc, party_type: 'SUPPLIER', supplier: r.supplier, name: r.supplier_label || r.supplier,
+      number: r.supplier_invoice_no, narration: `Payment for ${r.reference} (supplier invoice ${r.supplier_invoice_no})` };
+  }
+  if (kind === 'haulier') {
+    return { ...doc, party_type: 'TRANSPORTER', transporter: r.transporter, name: r.transporter_label || r.transporter,
+      number: r.invoice_no, narration: `Payment for ${r.reference} (haulier invoice ${r.invoice_no})` };
+  }
+  const name = r.supplier_label || r.transporter_label || r.payee || r.category_label || 'Expense';
+  return { ...doc, party_type: r.transporter ? 'TRANSPORTER' : 'SUPPLIER', supplier: r.transporter ? '' : (r.supplier || ''),
+    transporter: r.transporter || '', payee: r.payee || (r.supplier || r.transporter ? '' : name), name, due: r.expense_date,
+    number: r.receipt_no || '', narration: `Payment for ${r.reference}` };
+}
+
+const isPayable = (kind, r, carried) => (kind !== 'expense' ? isOpen(r)
+  : r.status === 'POSTED' && r.payment_method === 'CREDIT' && Number(r.outstanding) > 0 && !r.internal_charge
+    && !r.haulier_booking && !carried.has(String(r.id)));
+
 export default function Payments() {
   const { can, user } = useAccess();
   const { companyParams, activeCompanyObj, notify } = useApp();
@@ -81,18 +122,51 @@ export default function Payments() {
   const [suggest, setSuggest] = useState(null);
   const [actionError, setActionError] = useState('');
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
 
-  // Arriving from the "Pay" button on Purchase invoices: open a prefilled payment once.
-  const invoiceParam = searchParams.get('invoice');
+  /* ---------- "To do": everything still open for the active company ---------- */
+  const [todo, setTodo] = useState([]);
+  const [todoOpen, setTodoOpen] = useState(false);
+  const loadTodo = useCallback(async () => {
+    const q = companyParams();
+    const get = (resource) => resource.listAll({ ...q }).catch(() => []);
+    const [sInv, pInv, tInv, expenses, payments] = await Promise.all(
+      [api.salesInvoices, api.purchaseInvoices, api.transporterInvoices, api.expenses, api.payments].map(get),
+    );
+    setTodo(buildRemaining({ sInv, pInv, tInv, expenses, payments }));
+  }, [companyParams]);
+
+  /** Continue a payment that was saved but not finished. */
+  const openExisting = async (id) => {
+    try {
+      const p = await api.payments.get(id);
+      const canPost = p.direction === 'RECEIPT' && ['DRAFT', 'APPROVED'].includes(p.status) && can('payments.edit');
+      const canExecute = p.direction === 'PAYMENT' && p.status === 'APPROVED'
+        && (isAdmin || (can('payments.execute') && p.approved_by !== user?.id));
+      if (canPost || canExecute) { setPosting(p); return; }
+      // otherwise show it in the list, where its Submit / Approve button is
+      setStatus(''); setDirection(''); setSearch(p.reference);
+      notify(p.status === 'DRAFT' ? `Press Submit on ${p.reference}.`
+        : p.status === 'AWAITING_APPROVAL' ? `${p.reference} is waiting for approval.`
+          : `${p.reference} is ${p.status.replace(/_/g, ' ')}.`, 'success');
+    } catch (err) { setActionError(errorMessage(err)); }
+  };
+
+  // Arriving from a link (To do, trip journey, "Pay" on Purchase invoices): act once, then clear the link.
+  const linkKey = searchParams.toString();
   useEffect(() => {
-    if (!invoiceParam) return;
-    if (can('payments.edit')) setEditing({ invoiceId: invoiceParam });
+    const kind = Object.keys(DOC_KINDS).find((k) => searchParams.get(DOC_KINDS[k].param));
+    const openId = searchParams.get('open');
+    if (!kind && !openId) return;
+    if (openId) openExisting(openId);
+    else if (can('payments.edit')) setEditing({ doc: { kind, id: searchParams.get(DOC_KINDS[kind].param) } });
     else setActionError('Your role cannot create payments.');
     const next = new URLSearchParams(searchParams);
-    next.delete('invoice');
+    Object.values(DOC_KINDS).forEach((d) => next.delete(d.param));
+    next.delete('open');
     setSearchParams(next, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [invoiceParam]);
+  }, [linkKey]);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -106,9 +180,10 @@ export default function Payments() {
       const items = res?.results || res || [];
       setRows(items);
       setCount(res?.count ?? items.length);
+      loadTodo();
     } catch (err) { setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [companyParams, page, status, direction, search]);
+  }, [companyParams, page, status, direction, search, loadTodo]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { setPage(1); }, [status, direction, search]);
@@ -136,6 +211,22 @@ export default function Payments() {
           </div>
         </div>
         <div className="page-header__actions">
+          <div style={{ position: 'relative' }} onKeyDown={(e) => { if (e.key === 'Escape') setTodoOpen(false); }}
+               onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setTodoOpen(false); }}>
+            <button type="button" className="btn btn-secondary" aria-expanded={todoOpen} onClick={() => setTodoOpen((v) => !v)}>
+              <i className="bi bi-list-check"></i>
+              To do ({todo.length})
+              <i className={`bi ${todoOpen ? 'bi-chevron-up' : 'bi-chevron-down'}`} aria-hidden="true"></i>
+            </button>
+            {todoOpen && (
+              <div tabIndex={-1}
+                   style={{ position: 'absolute', right: 0, top: 'calc(100% + 4px)', zIndex: 50, width: 'min(440px, 92vw)',
+                     background: 'var(--card-bg, var(--bs-body-bg, #fff))', border: '1px solid var(--border-color)',
+                     borderRadius: 8, boxShadow: '0 10px 30px rgba(0,0,0,.18)' }}>
+                <RemainingList items={todo} onPick={(item) => { setTodoOpen(false); navigate(item.to); }} />
+              </div>
+            )}
+          </div>
           {can('payments.edit') && (
             <button className="btn btn-secondary" onClick={() => setEditing({ payInvoice: true })}>
               <i className="bi bi-receipt-cutoff"></i>
@@ -322,18 +413,22 @@ export default function Payments() {
 
       {editing && (
         <PaymentModal
+          key={editing.doc ? `${editing.doc.kind}-${editing.doc.id}` : editing.id || 'new'}
           row={editing}
           companyParams={companyParams}
           onClose={() => setEditing(null)}
-          onSaved={(direction, message) => {
+          onSaved={(direction, message, receipt) => {
             setEditing(null); setActionError('');
-            notify(message || (direction === 'PAYMENT' ? 'Saved as draft. Next: press Submit to send it for approval.' : 'Saved.'), 'success');
+            notify(message || (direction === 'PAYMENT' ? 'Saved as draft. Next: press Submit to send it for approval.'
+              : receipt ? 'Receipt saved. Check the invoice below and press Post.' : 'Saved.'), 'success');
+            if (receipt) setPosting(receipt);
             load();
           }}
         />
       )}
       {posting && (
         <PostPaymentModal
+          key={posting.id}
           payment={posting}
           onClose={() => setPosting(null)}
           onSaved={() => { setPosting(null); notify('Posted.', 'success'); load(); }}
@@ -346,9 +441,10 @@ export default function Payments() {
 
 function PaymentModal({ row, companyParams, onClose, onSaved }) {
   const isNew = !row.id;
+  const startOut = !!row.payInvoice || (!!row.doc && DOC_KINDS[row.doc.kind].direction === 'PAYMENT');
   const [form, setForm] = useState({
-    direction: row.direction || (row.payInvoice || row.invoiceId ? 'PAYMENT' : 'RECEIPT'),
-    party_type: row.party_type || (row.payInvoice || row.invoiceId ? 'SUPPLIER' : 'CUSTOMER'),
+    direction: row.direction || (startOut ? 'PAYMENT' : 'RECEIPT'),
+    party_type: row.party_type || (startOut ? 'SUPPLIER' : 'CUSTOMER'),
     customer: row.customer || '', supplier: row.supplier || '', transporter: row.transporter || '',
     payee: row.payee || '', method: row.method || 'BANK', bank_account: row.bank_account || '',
     payment_date: row.payment_date || new Date().toISOString().slice(0, 10),
@@ -360,26 +456,30 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
   const [customers, setCustomers] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [transporters, setTransporters] = useState([]);
-  const [invoices, setInvoices] = useState([]);      // open purchase invoices
-  const [invoice, setInvoice] = useState(null);      // the one being paid
+  const [docs, setDocs] = useState([]);              // everything open (see DOC_KINDS)
+  const [doc, setDoc] = useState(null);              // the one being received / paid
   const [pending, setPending] = useState([]);        // unfinished payments already made for it
   const [loadingData, setLoadingData] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
-  const canPickShipment = isNew && !row.payInvoice && !row.invoiceId;
+  const canPickShipment = isNew && !row.payInvoice && !row.doc;
   const [shipments, setShipments] = useState([]);
   const [shipmentId, setShipmentId] = useState('');
   const [ps, setPs] = useState({ busy: false, count: 0 });  // state of the shipment panel, for the footer
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
-  const company = invoice?.company ?? row.company ?? companyParams().company;
+  const company = doc?.company ?? row.company ?? companyParams().company;
   const bank = bankAccounts.find((x) => String(x.id) === String(form.bank_account));
   const sameCompany = (x) => !company || String(x.company) === String(company);
   const bankChoices = bankAccounts.filter((x) => x.is_active !== false && sameCompany(x)
-    && (!invoice || x.currency === invoice.currency));
-  const outstanding = invoice ? Number(invoice.outstanding) : 0;
-  const tooMuch = !!invoice && Number(form.amount) > outstanding;
+    && (!doc || x.currency === doc.currency));
+  const outstanding = doc ? Number(doc.outstanding) : 0;
+  const tooMuch = !!doc && Number(form.amount) > outstanding;
+  const kinds = Object.keys(DOC_KINDS).filter((k) => (row.payInvoice ? k === 'purchase' : DOC_KINDS[k].direction === form.direction));
+  const choices = docs.filter((d) => kinds.includes(d.kind));
+  const payeeOnly = doc?.kind === 'expense' && !doc.supplier && !doc.transporter;   // expense with no supplier on file
+  const missingOption = (list, id) => doc && id && !list.some((x) => String(x.id) === String(id));
 
   useEffect(() => {
     Promise.all([
@@ -400,39 +500,43 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** Fill the form from a purchase invoice. keep = true leaves a saved draft's values alone. */
-  const chooseInvoice = (inv, keep = false) => {
-    setInvoice(inv);
-    if (!inv || keep) return;
+  /** Fill the form from a document. keep = true leaves a saved draft's values alone. */
+  const chooseDoc = (d, keep = false) => {
+    setDoc(d);
+    if (!d || keep) return;
     setForm((f) => ({
       ...f,
-      direction: 'PAYMENT', party_type: 'SUPPLIER', purpose: 'INVOICE',
-      supplier: inv.supplier, customer: '', transporter: '', payee: '',
-      amount: money2(inv.outstanding), bank_account: '',
-      narration: `Payment for ${inv.reference} (supplier invoice ${inv.supplier_invoice_no})`,
+      direction: d.direction, party_type: d.party_type, purpose: 'INVOICE',
+      customer: d.customer, supplier: d.supplier, transporter: d.transporter, payee: d.payee,
+      amount: money2(d.outstanding), bank_account: '', narration: d.narration,
     }));
   };
 
-  // Load open purchase invoices, then select the one asked for (or the one the draft names).
+  // Load what is open, then select the one asked for (or the one a draft names).
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const open = (await api.purchaseInvoices.listAll({ ...companyParams() })).filter(isOpen);
+        const q = companyParams();
+        const names = Object.keys(DOC_KINDS);
+        const lists = await Promise.all(names.map((k) => api[DOC_KINDS[k].resource].listAll({ ...q })));
+        const carried = new Set(lists[names.indexOf('haulier')]
+          .filter((i) => i.status !== 'CANCELLED' && i.expense).map((i) => String(i.expense)));
+        const open = names.flatMap((k, n) => lists[n].filter((r) => isPayable(k, r, carried)).map((r) => toDoc(k, r)));
         let wanted = null;
-        if (row.invoiceId) {
-          wanted = open.find((i) => String(i.id) === String(row.invoiceId));
+        if (row.doc) {
+          wanted = open.find((d) => d.kind === row.doc.kind && String(d.id) === String(row.doc.id));
           if (!wanted) {
-            const one = await api.purchaseInvoices.get(row.invoiceId);
-            if (isOpen(one)) { wanted = one; open.unshift(one); }
-            else if (alive) setError(`${one.reference} is ${one.status.replace(/_/g, ' ')} and has nothing open to pay.`);
+            const one = await api[DOC_KINDS[row.doc.kind].resource].get(row.doc.id);
+            if (isPayable(row.doc.kind, one, carried)) { wanted = toDoc(row.doc.kind, one); open.unshift(wanted); }
+            else if (alive) setError(`${one.reference} is ${one.status.replace(/_/g, ' ')} and has nothing open.`);
           }
-        } else if (row.id && row.direction === 'PAYMENT') {
-          wanted = open.find((i) => mentions(row.narration, i.reference));
+        } else if (row.id) {
+          wanted = open.find((d) => d.direction === row.direction && mentions(row.narration, d.ref));
         }
         if (!alive) return;
-        setInvoices(open);
-        if (wanted) chooseInvoice(wanted, !!row.id);
+        setDocs(open);
+        if (wanted) chooseDoc(wanted, !!row.id);
       } catch (err) { if (alive) setError(errorMessage(err)); }
       finally { if (alive) setLoadingData(false); }
     })();
@@ -440,25 +544,30 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Warn about other unfinished payments for the same invoice (avoids paying twice).
+  // Warn about other unfinished payments for the same document, and only offer what is left.
   useEffect(() => {
     setPending([]);
-    if (!invoice) return undefined;
+    if (!doc) return undefined;
     let alive = true;
-    api.payments.listAll({ company: invoice.company, supplier: invoice.supplier, direction: 'PAYMENT' })
+    api.payments.listAll({ company: doc.company, direction: doc.direction })
       .then((all) => {
-        if (alive) setPending(all.filter((p) => p.id !== row.id && PENDING_PAYMENT.includes(p.status)
-          && mentions(p.narration, invoice.reference)));
+        if (!alive) return;
+        const found = all.filter((p) => p.id !== row.id && PENDING_PAYMENT.includes(p.status) && mentions(p.narration, doc.ref));
+        setPending(found);
+        if (isNew && found.length) {
+          const left = Number(doc.outstanding) - found.reduce((t, p) => t + Number(p.amount), 0);
+          setForm((f) => ({ ...f, amount: left > 0 ? money2(left) : '' }));
+        }
       }).catch(() => {});
     return () => { alive = false; };
-  }, [invoice, row.id]);
+  }, [doc, row.id, isNew]);
 
-  // If only one account has the invoice currency, select it.
+  // If only one account has the document's currency, select it.
   useEffect(() => {
-    if (!invoice || form.bank_account || bankChoices.length !== 1) return;
+    if (!doc || form.bank_account || bankChoices.length !== 1) return;
     pickBank(String(bankChoices[0].id));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [invoice, bankAccounts, form.bank_account]);
+  }, [doc, bankAccounts, form.bank_account]);
 
   function pickBank(id) {
     const b = bankAccounts.find((x) => String(x.id) === String(id));
@@ -467,13 +576,13 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
 
   const submit = async (e) => {
     e.preventDefault(); setError(''); setFieldErr({});
-    if (row.payInvoice && !invoice) { setError('Select the purchase invoice to pay.'); return; }
-    if (tooMuch) { setError(`The amount is more than the ${money2(outstanding)} outstanding on ${invoice.reference}.`); return; }
-    if (invoice && bank && bank.currency !== invoice.currency) {
-      setError(`Pick an account in ${invoice.currency}, the invoice currency.`); return;
+    if (row.payInvoice && !doc) { setError('Select the purchase invoice to pay.'); return; }
+    if (tooMuch) { setError(`The amount is more than the ${money2(outstanding)} outstanding on ${doc.ref}.`); return; }
+    if (doc && bank && bank.currency !== doc.currency) {
+      setError(`Pick an account in ${doc.currency}, the currency of ${doc.ref}.`); return;
     }
     if (pending.length && !window.confirm(
-      `${pending.map((p) => p.reference).join(', ')} already pays ${invoice.reference} and is not finished. Save another payment anyway?`
+      `${pending.map((p) => p.reference).join(', ')} is already made for ${doc.ref} and is not finished. Save another one anyway?`
     )) return;
     setBusy(true);
     try {
@@ -483,14 +592,14 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
         body.currency = bank.currency;
         if (!isNew && row.currency !== bank.currency) Object.assign(body, { exchange_rate: null, rate_date: null, rate_source: '' });
       } else if (row.currency) body.currency = row.currency;
-      // Keep the invoice reference in the narration so Execute can find it.
-      if (invoice && !mentions(body.narration, invoice.reference)) {
-        body.narration = `${invoice.reference} ${body.narration}`.trim();
+      // Keep the document reference in the narration so Post / Execute can find it.
+      if (doc && !mentions(body.narration, doc.ref)) {
+        body.narration = `${doc.ref} ${body.narration}`.trim();
       }
       ['customer', 'supplier', 'transporter'].forEach((k) => { if (!body[k]) delete body[k]; });
-      if (isNew) await api.payments.create(body);
-      else await api.payments.update(row.id, body);
-      onSaved(body.direction);
+      const saved = isNew ? await api.payments.create(body) : await api.payments.update(row.id, body);
+      // a receipt for an invoice needs no approval: go straight on to Post
+      onSaved(body.direction, undefined, isNew && doc && body.direction === 'RECEIPT' ? saved : null);
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
     finally { setBusy(false); }
   };
@@ -514,7 +623,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
           ) : (
             <button className="btn btn-primary" type="submit" form="paymentForm" disabled={busy || loadingData}>
               <i className="bi bi-save"></i>
-              {busy ? 'Saving...' : 'Save'}
+              {busy ? 'Saving...' : isNew && doc && doc.direction === 'RECEIPT' ? 'Save and continue' : 'Save'}
             </button>
           )}
         </>
@@ -545,73 +654,79 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
         />
       ) : (
         <form id="paymentForm" onSubmit={submit}>
-          {(row.payInvoice || row.invoiceId || form.direction === 'PAYMENT') && (
-            <>
-              <h6 className="modal-section-title"><i className="bi bi-receipt-cutoff" aria-hidden="true"></i>Purchase Invoice</h6>
-              <div className="form-grid">
-                <Field label="Invoice to pay" required={!!row.payInvoice} span>
-                  <select
-                    className="form-select" value={invoice ? String(invoice.id) : ''} disabled={loadingData}
-                    onChange={(e) => chooseInvoice(invoices.find((i) => String(i.id) === e.target.value) || null)}
-                  >
-                    <option value="">{loadingData ? 'Loading...' : '— none —'}</option>
-                    {invoices.map((i) => (
-                      <option key={i.id} value={i.id}>
-                        {i.reference} · {i.supplier_label || i.supplier} · {i.supplier_invoice_no} · owes {fmtMoney(i.outstanding, i.currency)}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
+          <h6 className="modal-section-title">
+            <i className="bi bi-receipt-cutoff" aria-hidden="true"></i>
+            {form.direction === 'RECEIPT' ? 'Invoice being paid by the customer' : 'What you are paying'}
+          </h6>
+          <div className="form-grid">
+            <Field label={form.direction === 'RECEIPT' ? 'Sales invoice' : 'Document to pay'} required={!!row.payInvoice} span>
+              <select
+                className="form-select" value={doc ? doc.key : ''} disabled={loadingData}
+                onChange={(e) => chooseDoc(docs.find((d) => d.key === e.target.value) || null)}
+              >
+                <option value="">{loadingData ? 'Loading...' : '— none —'}</option>
+                {kinds.map((k) => {
+                  const list = choices.filter((d) => d.kind === k);
+                  return list.length ? (
+                    <optgroup key={k} label={DOC_KINDS[k].label}>
+                      {list.map((d) => (
+                        <option key={d.key} value={d.key}>
+                          {d.ref} · {d.name}{d.number ? ` · ${d.number}` : ''} · {d.direction === 'RECEIPT' ? 'not paid' : 'owes'}{' '}
+                          {fmtMoney(d.outstanding, d.currency)}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null;
+                })}
+              </select>
+            </Field>
+          </div>
+          {!loadingData && !choices.length && (
+            <p className="text-muted-soft">Nothing posted has a balance {form.direction === 'RECEIPT' ? 'to receive' : 'to pay'}.</p>
+          )}
+          {doc && (
+            <div className="alert alert-info mt-3 mb-0" role="status">
+              <div>
+                <strong>{doc.ref}</strong> · {doc.name} · due {doc.due || '—'} · total {fmtMoney(doc.total, doc.currency)} ·{' '}
+                paid {fmtMoney(doc.paid, doc.currency)} · outstanding <strong>{fmtMoney(doc.outstanding, doc.currency)}</strong>
               </div>
-              {!loadingData && !invoices.length && (
-                <p className="text-muted-soft">No posted purchase invoices have a balance to pay.</p>
-              )}
-              {invoice && (
-                <div className="alert alert-info mt-3 mb-0" role="status">
-                  <div>
-                    <strong>{invoice.reference}</strong> · due {invoice.due_date || '—'} · total {fmtMoney(invoice.total, invoice.currency)} ·{' '}
-                    paid {fmtMoney(invoice.amount_paid, invoice.currency)} · outstanding <strong>{fmtMoney(invoice.outstanding, invoice.currency)}</strong>
-                  </div>
-                </div>
-              )}
-              {pending.length > 0 && (
-                <div className="alert alert-danger mt-3 mb-0" role="alert">
-                  <span>
-                    Already being paid by {pending.map((p) => `${p.reference} (${fmtMoney(p.amount, p.currency)}, ${p.status.replace(/_/g, ' ')})`).join(', ')}.
-                    Check before saving so you do not pay twice.
-                  </span>
-                </div>
-              )}
-            </>
+            </div>
+          )}
+          {pending.length > 0 && (
+            <div className="alert alert-danger mt-3 mb-0" role="alert">
+              <span>
+                Already started in {pending.map((p) => `${p.reference} (${fmtMoney(p.amount, p.currency)}, ${p.status.replace(/_/g, ' ')})`).join(', ')}.
+                Finish that one, or check before saving so it is not recorded twice.
+              </span>
+            </div>
           )}
 
           <h6 className="modal-section-title"><i className="bi bi-person-lines-fill" aria-hidden="true"></i>Party</h6>
           <div className="form-grid">
             <Field label="Direction" required>
-              <select className="form-select" value={form.direction} disabled={!!invoice}
+              <select className="form-select" value={form.direction} disabled={!!doc}
                       onChange={(e) => { const v = e.target.value; setForm((f) => ({ ...f, direction: v })); }}>
                 {DIRECTIONS.map((d) => <option key={d} value={d}>{d}</option>)}
               </select>
             </Field>
             <Field label="Party type" required>
-              <select className="form-select" value={form.party_type} onChange={set('party_type')} disabled={!!invoice}>
+              <select className="form-select" value={form.party_type} onChange={set('party_type')} disabled={!!doc}>
                 {PARTY_TYPES.map((p) => <option key={p} value={p}>{p}</option>)}
               </select>
             </Field>
             {form.party_type === 'CUSTOMER' && (
               <Field label="Customer" required err={fieldErr.customer} span>
-                <select className="form-select" value={form.customer} onChange={set('customer')} required>
+                <select className="form-select" value={form.customer} onChange={set('customer')} required disabled={!!doc}>
+                  {missingOption(customers, doc?.customer) && <option value={doc.customer}>{doc.name}</option>}
                   <option value="">—</option>
                   {customers.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
                 </select>
               </Field>
             )}
-            {form.party_type === 'SUPPLIER' && (
+            {form.party_type === 'SUPPLIER' && !payeeOnly && (
               <Field label="Supplier" required err={fieldErr.supplier} span>
-                <select className="form-select" value={form.supplier} onChange={set('supplier')} required disabled={!!invoice}>
-                  {invoice && !suppliers.some((x) => String(x.id) === String(invoice.supplier)) && (
-                    <option value={invoice.supplier}>{invoice.supplier_label || invoice.supplier}</option>
-                  )}
+                <select className="form-select" value={form.supplier} onChange={set('supplier')} required disabled={!!doc}>
+                  {missingOption(suppliers, doc?.supplier) && <option value={doc.supplier}>{doc.name}</option>}
                   <option value="">—</option>
                   {suppliers.map((s) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}
                 </select>
@@ -619,13 +734,14 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
             )}
             {form.party_type === 'TRANSPORTER' && (
               <Field label="Transporter" required err={fieldErr.transporter} span>
-                <select className="form-select" value={form.transporter} onChange={set('transporter')} required>
+                <select className="form-select" value={form.transporter} onChange={set('transporter')} required disabled={!!doc}>
+                  {missingOption(transporters, doc?.transporter) && <option value={doc.transporter}>{doc.name}</option>}
                   <option value="">—</option>
                   {transporters.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}
                 </select>
               </Field>
             )}
-            {form.party_type === 'OTHER' && (
+            {(form.party_type === 'OTHER' || payeeOnly) && (
               <Field label="Payee" span>
                 <input className="form-control" value={form.payee} onChange={set('payee')} />
               </Field>
@@ -645,8 +761,8 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
                   <option value="">—</option>
                   {bankChoices.map((b) => <option key={b.id} value={b.id}>{b.name} · {b.currency}</option>)}
                 </select>
-                {invoice && !loadingData && !bankChoices.length && (
-                  <p className="text-muted-soft mt-2 mb-0">No {invoice.currency} account for this company. Add one under Bank.</p>
+                {doc && !loadingData && !bankChoices.length && (
+                  <p className="text-muted-soft mt-2 mb-0">No {doc.currency} account for this company. Add one under Bank.</p>
                 )}
               </>
             </Field>
@@ -656,7 +772,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
             <Field label="Amount" required err={fieldErr.amount}>
               <>
                 <input type="number" step="0.01" min="0.01" className="form-control num" value={form.amount} onChange={set('amount')} required />
-                {invoice && (
+                {doc && (
                   <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
                     {tooMuch ? 'More than the outstanding amount.' : 'You can enter less to part-pay.'}
                   </p>
@@ -664,7 +780,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
               </>
             </Field>
             <Field label="Purpose">
-              <select className="form-select" value={form.purpose} onChange={set('purpose')} disabled={!!invoice}>
+              <select className="form-select" value={form.purpose} onChange={set('purpose')} disabled={!!doc}>
                 {PURPOSES.map((p) => <option key={p} value={p}>{p}</option>)}
               </select>
             </Field>
