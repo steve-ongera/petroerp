@@ -135,7 +135,22 @@ class PurchaseOrderSerializer(_PurchaseOrderBase):
     
 PurchaseInvoiceSerializer = make_nested(m.PurchaseInvoice, m.PurchaseInvoiceLine, 'invoice',
                                         read_only=('amount_paid', 'amount_credited'), computed=('outstanding',))
-SalesOrderSerializer = make_nested(m.SalesOrder, m.SalesOrderLine, 'order')
+_SalesOrderBase = make_nested(m.SalesOrder, m.SalesOrderLine, 'order')
+
+
+class SalesOrderSerializer(_SalesOrderBase):
+    """The purchase order the fuel is bought against must belong to the same legal entity and still be usable."""
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        po = attrs.get('purchase_order')
+        company = attrs.get('company') or getattr(self.instance, 'company', None)
+        if po:
+            if company and po.company_id != company.id:
+                raise serializers.ValidationError({'purchase_order': f'{po} belongs to another legal entity.'})
+            if po.status in ('CANCELLED', 'CLOSED'):
+                raise serializers.ValidationError({'purchase_order': f'{po} is {po.status.lower()}.'})
+        return attrs
 SalesInvoiceSerializer = make_nested(m.SalesInvoice, m.SalesInvoiceLine, 'invoice', computed=('outstanding',))
 _ShipmentBase = make_nested(m.Shipment, m.ShipmentLine, 'shipment',
                             read_only=('loading_quantity', 'dispatched_at', 'actual_delivery'),

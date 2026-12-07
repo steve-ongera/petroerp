@@ -889,6 +889,7 @@ class SalesOrder(FXDoc, TotalsMixin):
     customer = FK('Customer')
     contract = OFK('CustomerContract')
     quotation = OFK('SalesQuotation')
+    purchase_order = OFK('PurchaseOrder')   # the supplier order this sale is bought against (fills the shipment form)
     order_date = Date()
     required_date = ODate()
     delivery_location = Char(200)

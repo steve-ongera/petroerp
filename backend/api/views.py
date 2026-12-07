@@ -1212,6 +1212,12 @@ class TransportBookingViewSet(make_viewset(m.TransportBooking, filters_=('transp
 
 @route('transporter-invoices')
 class TransporterInvoiceViewSet(make_viewset(m.TransporterInvoice, filters_=('transporter', 'booking'), date_field='invoice_date')):
+    # Always newest first (by the time the invoice was entered), whatever ordering the page asks for.
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter]
+
+    def get_queryset(self):
+        return super().get_queryset().order_by('-created_at', '-pk')
+
     def after_save(self, obj):
         obj.recalc()
 
