@@ -23,6 +23,11 @@
  * supplier, the purchase price and the dispatch location, and sets "Straight from supplier to customer".
  * (Choose "From our tank" to ship from stock instead.)
  *
+ * Hired truck: the form also asks for the hire charge (filled in from the transporter's rate for the route when there
+ * is one) and the trip costs we pay for the truck (trip fuel, mileage, maintenance and repair, other, and any other
+ * category). They come off the hire charge, and the form shows what we will pay the haulier. The server makes the
+ * transport booking from them, so there is no separate booking step.
+ *
  * A shipment can be linked to its purchase order: the supplier, currency, purchase price and depot are filled in,
  * and the landed cost per litre (product + customs + transport + road use) is shown before saving.
  *
@@ -79,6 +84,7 @@ const emptyForm = () => ({
   depot: '', loading_tank: '', origin: '', destination: '',
   planned_dispatch_date: todayISO(), expected_delivery: '', destination_country: '', consignee: '', border_crossing: '',
   truck_ownership: 'OWNED', vehicle: '', trailer: '', driver: '', transporter: '', hired_truck: '',
+  hire_charge: '', hire_currency: '',
 });
 
 const label = (s) => (s || '').replace(/_/g, ' ');
@@ -502,6 +508,10 @@ function NewShipmentModal({ preset, onClose, onDone }) {
   const [form, setForm] = useState(() => ({ ...emptyForm(), supply_source: preset?.supply || 'TANK' }));
   const [presetPO, setPresetPO] = useState(preset?.po || '');     // applied once the lists have loaded
   const [assignLater, setAssignLater] = useState(false);
+  const [cats, setCats] = useState({ standard: [], others: [] });   // trip cost categories
+  const [costs, setCosts] = useState({});                            // standard category id -> amount
+  const [moreCosts, setMoreCosts] = useState([]);                    // [{ category, amount, description }]
+  const hireTouched = useRef(false);                                 // once typed, the transporter's rate no longer overwrites it
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [fieldErr, setFieldErr] = useState({});
@@ -566,6 +576,12 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     setCompany(e.target.value); setForm(emptyForm()); dateTouched.current = false;
     setError(''); setFieldErr({});
   };
+
+  // The trip cost categories (only needed for a hired truck).
+  useEffect(() => {
+    if (form.truck_ownership !== 'HIRED' || cats.standard.length) return;
+    api.shipments.tripCostCategories().then(setCats).catch(() => {});
+  }, [form.truck_ownership, cats.standard.length]);
 
   /* ---------- derived values ---------- */
   const companyObj = companies.find((c) => String(c.id) === String(company));
@@ -635,6 +651,15 @@ function NewShipmentModal({ preset, onClose, onDone }) {
   const driver = data.drivers.find((d) => String(d.id) === String(form.driver));
   const hiredTruck = data.hiredTrucks.find((t) => String(t.id) === String(form.hired_truck));
   const truckChoices = data.hiredTrucks.filter((t) => !form.transporter || String(t.transporter) === String(form.transporter));
+  const transporterObj = data.transporters.find((t) => String(t.id) === String(form.transporter));
+  const hireCcy = form.hire_currency || transporterObj?.currency || ccy;
+  const hire = Number(form.hire_charge) || 0;
+  const costRows = [
+    ...cats.standard.map((c) => ({ category: String(c.id), amount: Number(costs[c.id]) || 0, description: '' })),
+    ...moreCosts.map((c) => ({ category: c.category, amount: Number(c.amount) || 0, description: c.description })),
+  ];
+  const costTotal = costRows.reduce((t, c) => t + c.amount, 0);
+  const toPayHaulier = hire - costTotal;
   const capacity = Number((owned ? vehicle?.tank_capacity : hiredTruck?.capacity) || 0);
   const overCapacity = capacity > 0 && total > capacity;
 
@@ -762,6 +787,22 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     setForm((f) => ({ ...f, hired_truck: id, transporter: t ? String(t.transporter) : f.transporter }));
   };
 
+  // The transporter's contracted rate for this route fills the hire charge (until someone types it).
+  const rateKey = `${form.transporter}|${form.origin}|${form.destination}|${form.planned_dispatch_date}`;
+  useEffect(() => {
+    if (owned || assignLater || !form.transporter || !form.origin || !form.destination || hireTouched.current) return undefined;
+    let alive = true;
+    api.transportBookings.suggestRate({
+      transporter: form.transporter, origin: form.origin, destination: form.destination, date: form.planned_dispatch_date,
+    }).then((r) => {
+      if (!alive || hireTouched.current) return;
+      const charge = r?.rate_per_trip ? Number(r.rate_per_trip) : r?.rate_per_litre ? Number(r.rate_per_litre) * total : 0;
+      if (charge > 0) setForm((f) => ({ ...f, hire_charge: String(Math.round(charge * 100) / 100), hire_currency: r.currency || f.hire_currency }));
+    }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rateKey, owned, assignLater]);
+
   /* ---------- what is still missing or wrong, in the order of the form ---------- */
   const findProblems = () => {
     const out = [];
@@ -809,6 +850,12 @@ function NewShipmentModal({ preset, onClose, onDone }) {
         need('fleet', dp.length > 0, `Driver ${driver?.full_name} cannot be assigned: ${dp.join(', ')}.`);
       } else {
         need('fleet', !form.hired_truck || !form.transporter, 'Select the hired truck, or tick "Assign the fleet later".');
+      }
+      if (!owned) {
+        need('fleet', !(hire > 0), 'Enter the hire charge agreed with the transporter.');
+        need('fleet', costTotal > hire + 0.0005, `The trip costs (${fmtMoney(costTotal)}) are more than the hire charge (${fmtMoney(hire)}).`);
+        need('fleet', moreCosts.some((c) => (Number(c.amount) > 0) !== !!c.category),
+          'Choose a category for each extra trip cost and enter its amount.');
       }
       need('fleet', overCapacity, `${fmtLitres(total)} L is more than the truck capacity of ${fmtLitres(capacity)} L.`);
     }
@@ -859,6 +906,13 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     optional.forEach((k) => { if (form[k]) body[k] = form[k]; });
     if (!assignLater) {
       (owned ? ['vehicle', 'trailer', 'driver'] : ['transporter', 'hired_truck']).forEach((k) => { if (form[k]) body[k] = form[k]; });
+      if (!owned && hire > 0) {
+        // the server makes the transport booking and keeps the trip costs as a plan that comes off the hire charge
+        body.hire_charge = hire.toFixed(2);
+        body.hire_currency = hireCcy;
+        body.trip_costs = costRows.filter((c) => c.amount > 0 && c.category)
+          .map((c) => ({ category: Number(c.category), amount: c.amount.toFixed(2), ...(c.description ? { description: c.description } : {}) }));
+      }
     }
     // a date only: "late" starts after the end of that day
     if (form.expected_delivery) body.expected_delivery = new Date(`${form.expected_delivery}T23:59:00`).toISOString();
@@ -1242,12 +1296,82 @@ function NewShipmentModal({ preset, onClose, onDone }) {
                 </Field>
               </Col>
             </div>
-            <p className="text-muted-soft mt-2 mb-0">
-              {hiredTruck
-                ? `Capacity ${fmtLitres(hiredTruck.capacity)} L · Driver ${hiredTruck.driver_name || DASH} · ${hiredTruck.driver_phone || DASH}. `
-                : ''}
-              A hired truck also needs an approved booking before loading.
+            {hiredTruck && (
+              <p className="text-muted-soft mt-2 mb-0">
+                Capacity {fmtLitres(hiredTruck.capacity)} L &middot; Driver {hiredTruck.driver_name || DASH} &middot; {hiredTruck.driver_phone || DASH}
+              </p>
+            )}
+
+            <div className="sf-grid mt-3">
+              <Col w={2}>
+                <Field label="Hire charge (per trip)" required err={fieldErr.hire_charge}>
+                  <input type="number" min="0" step="0.01" className="form-control num" value={form.hire_charge}
+                         onChange={(e) => { hireTouched.current = true; set('hire_charge')(e); }} />
+                </Field>
+              </Col>
+              <Col w={2}>
+                <Field label="Hire currency">
+                  <select className="form-select" value={hireCcy} onChange={set('hire_currency')}>
+                    {!data.currencies.some((c) => c.code === hireCcy) && hireCcy && <option value={hireCcy}>{hireCcy}</option>}
+                    {data.currencies.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
+                  </select>
+                </Field>
+              </Col>
+              <Col w={2}>
+                <Field label="We pay the haulier">
+                  <div className="form-control num" style={{ background: 'var(--bg-subtle, #f6f7f9)', fontWeight: 700,
+                         color: toPayHaulier < 0 ? '#b42318' : undefined }}>
+                    {hire > 0 ? fmtMoney(toPayHaulier, hireCcy) : DASH}
+                  </div>
+                </Field>
+              </Col>
+            </div>
+
+            <p className="mt-3 mb-2"><strong>Trip costs we pay for this truck</strong>
+              <span className="text-muted-soft"> &middot; taken off the hire charge, paid later in Payments (leave empty if none)</span>
             </p>
+            <div className="sf-grid">
+              {cats.standard.map((c) => (
+                <Col w={2} key={c.id}>
+                  <Field label={c.name}>
+                    <input type="number" min="0" step="0.01" className="form-control num" value={costs[c.id] || ''}
+                           onChange={(e) => { const v = e.target.value; setCosts((x) => ({ ...x, [c.id]: v })); }} />
+                  </Field>
+                </Col>
+              ))}
+            </div>
+            {moreCosts.map((c, i) => (
+              <div className="sf-grid mt-2" key={i}>
+                <Col w={2}>
+                  <select className="form-select" value={c.category} aria-label="Cost category"
+                          onChange={(e) => { const v = e.target.value; setMoreCosts((l) => l.map((x, j) => (j === i ? { ...x, category: v } : x))); }}>
+                    <option value="">Choose a cost...</option>
+                    {cats.others.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+                  </select>
+                </Col>
+                <Col w={2}>
+                  <input type="number" min="0" step="0.01" className="form-control num" placeholder="Amount" value={c.amount} aria-label="Amount"
+                         onChange={(e) => { const v = e.target.value; setMoreCosts((l) => l.map((x, j) => (j === i ? { ...x, amount: v } : x))); }} />
+                </Col>
+                <Col w={2}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setMoreCosts((l) => l.filter((_, j) => j !== i))}>
+                    <i className="bi bi-x-lg"></i> Remove
+                  </button>
+                </Col>
+              </div>
+            ))}
+            {cats.others.length > 0 && (
+              <button type="button" className="btn btn-secondary btn-sm mt-2"
+                      onClick={() => setMoreCosts((l) => [...l, { category: '', amount: '', description: '' }])}>
+                <i className="bi bi-plus-lg"></i> Add another cost
+              </button>
+            )}
+            {hire > 0 && costTotal > 0 && (
+              <p className="text-muted-soft mt-2 mb-0">
+                Hire {fmtMoney(hire, hireCcy)} &minus; trip costs {fmtMoney(costTotal)} = <strong>{fmtMoney(toPayHaulier, hireCcy)}</strong> to the haulier.
+                The transport booking is made automatically when you create the shipment.
+              </p>
+            )}
           </>
         )}
 

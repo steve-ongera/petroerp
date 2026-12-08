@@ -110,7 +110,8 @@ def shipment_settlement(sh):
         taken = sum((e.deducted_amount for e in m.Expense.objects.filter(haulier_booking=b, status='PAID')), D0)
         j = inv.expense.journal if inv.expense_id else None
         items = [{'description': f'Truck hire {b.reference} ({b.rate_basis.replace("_", " ").lower()})',
-                  'quantity': b.quantity, 'unit_price': b.contracted_rate, 'amount': inv.subtotal}]
+                  'quantity': 1 if b.rate_basis == 'PER_TRIP' else b.quantity,     # a per-trip rate is for one trip, not per litre
+                  'unit_price': b.contracted_rate, 'amount': inv.subtotal}]
         if taken:
             items.append({'description': 'Less: trip costs we paid for this truck', 'quantity': 1,
                           'unit_price': -taken, 'amount': -taken})
@@ -292,6 +293,13 @@ def shipment_settlement(sh):
                        'detail': f'Invoiced {billed} vs fuel cost {fin["fuel_cost"]}'})
     open_docs = [d['number'] for d in docs if d['status'] in POSTED and d['outstanding'] > TOL]
     drafts = [d['number'] for d in docs if d['status'] == 'DRAFT']
+    # The same amount on the same day for the same shipment, under different costs: often one cost entered twice.
+    seen = {}
+    for e in exps:
+        seen.setdefault((e.amount, e.currency_id, e.expense_date), []).append(e)
+    twins = [' = '.join(x.reference for x in g) for g in seen.values() if len(g) > 1 and g[0].amount]
+    checks.append({'label': 'No cost entered twice (same amount, same day)', 'ok': not twins,
+                   'detail': ('Check: ' + '; '.join(twins)) if twins else 'No repeated amounts'})
     checks.append({'label': 'Every posted document is fully paid', 'ok': not open_docs,
                    'detail': ('Still owing: ' + ', '.join(open_docs)) if open_docs else 'Nothing outstanding'})
     if drafts:
