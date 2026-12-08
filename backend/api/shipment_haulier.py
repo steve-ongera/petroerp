@@ -125,6 +125,12 @@ def haulier_statement(shipment):
             in_booking_ccy(e.amount, e.currency_id, e.expense_date), e.amount, e.currency_id,
             e.status == 'PAID', e.status)
 
+    # 1b. trip costs planned when the shipment was created and not paid yet
+    for pc in (m.ShipmentTripCost.objects.filter(shipment=shipment, expense__isnull=True)
+               .select_related('category').order_by('id')):
+        add(f'p{pc.id}', pc.created_at.date(), 'Planned', pc.category.name, pc.description or 'Planned trip cost',
+            q2(pc.amount), pc.amount, ccy, False, 'PLANNED')
+
     # 2. trip advance money that has not become an expense yet
     advances = (m.TripAdvance.objects.filter(shipment=shipment, status__in=ADVANCE_COUNTS)
                 .prefetch_related('lines__category'))
@@ -186,7 +192,7 @@ def add_haulier_cost(shipment, user, data, context):
     from . import serializers as sz                        # imported here to avoid a circular import
     haulier.booking_for(shipment)
     fields = ('category', 'expense_date', 'amount', 'currency', 'payment_method', 'bank_account', 'receipt_no',
-              'description')
+              'description')   # (an optional `plan` id names the planned cost this payment settles)
     body = {k: data.get(k) for k in fields if data.get(k) not in (None, '')}
     body.update(company=shipment.company_id, shipment=shipment.id, from_hire=True)
     ser = sz.ExpenseSerializer(data=body, context=context)
@@ -198,11 +204,22 @@ def add_haulier_cost(shipment, user, data, context):
         err('Enter an amount above zero.')
     exp = ser.save(created_by=user)
     svc.audit(user, 'CREATE', exp)
+    _settle_plan(shipment, exp, data.get('plan'))
     svc.submit_document(exp, user)
     exp.refresh_from_db()
     if exp.status == 'APPROVED':
         exp = svc.post_expense(exp, user)
     return exp
+
+
+def _settle_plan(shipment, exp, plan_id=None):
+    """The cost being paid replaces its planned line (the one named, else the oldest of the same category),
+    so the same money is never counted as planned and as paid."""
+    plans = m.ShipmentTripCost.objects.select_for_update().filter(shipment=shipment, expense__isnull=True)
+    line = (plans.filter(pk=plan_id).first() if plan_id else None) or plans.filter(category_id=exp.category_id).order_by('id').first()
+    if line:
+        line.expense = exp
+        line.save(update_fields=['expense'])
 
 
 @transaction.atomic
@@ -258,3 +275,52 @@ def add_haulier_costs(shipment, user, data, context):
         err('Enter at least one cost.')
     shared = {k: data.get(k) for k in ('expense_date', 'currency', 'payment_method', 'bank_account')}
     return [add_haulier_cost(shipment, user, {**shared, **item}, context) for item in items]
+
+
+# =========================================================== hire charge and trip costs entered with the shipment
+def check_hire_plan(hire_charge, trip_costs):
+    """Shape and amounts only (no database writes). Raises a ValidationError message."""
+    if hire_charge is None or hire_charge <= 0:
+        err('Enter the hire charge agreed with the transporter.')
+    total = D0
+    for c in trip_costs or []:
+        if not c.get('category'):
+            err('Choose a category for every trip cost.')
+        if q2(c.get('amount') or 0) <= 0:
+            err('Enter an amount above zero for every trip cost.')
+        total += q2(c['amount'])
+    if total > hire_charge:
+        err(f'The trip costs ({total:,.2f}) are more than the hire charge ({hire_charge:,.2f}).')
+
+
+@transaction.atomic
+def plan_hire(shipment, user, hire_charge, currency, trip_costs):
+    """
+    A shipment created on a hired truck: make its transport booking (per trip, at the hire charge) and approve it
+    when no approval policy applies, then keep the trip costs as a plan that comes off the hire charge.
+    Nothing is paid here: paying stays in Payments.
+    """
+    if shipment.truck_ownership != 'HIRED' or not shipment.hired_truck_id or not shipment.transporter_id:
+        err('Choose the hired truck before entering the hire charge.')
+    check_hire_plan(hire_charge, trip_costs)
+    truck, transporter = shipment.hired_truck, shipment.transporter
+    check_truck(transporter, truck)
+    check_booking(shipment, transporter, truck)
+    booking = m.TransportBooking.objects.create(
+        company=shipment.company, shipment=shipment, transporter=transporter, truck=truck,
+        driver_name=truck.driver_name or '', product=shipment.product, quantity=shipment.quantity,
+        booking_date=svc.today(), origin=shipment.origin, destination=shipment.destination,
+        rate_basis='PER_TRIP', contracted_rate=hire_charge,
+        currency_id=currency or shipment.currency_id or None, created_by=user,
+        expected_delivery=shipment.expected_delivery.date() if shipment.expected_delivery else None)
+    svc.prepare_booking(booking)
+    m.TransportBooking.objects.filter(pk=booking.pk).update(total_charge=booking.total_charge)
+    svc.audit(user, 'CREATE', booking)
+    svc.submit_document(booking, user)
+    for c in trip_costs or []:
+        cat = m.ExpenseCategory.objects.get(pk=c['category'])
+        if cat.cost_component == 'DRIVER':
+            err(haulier.NO_DRIVER)
+        m.ShipmentTripCost.objects.create(shipment=shipment, category=cat, amount=q2(c['amount']),
+                                          description=(c.get('description') or '')[:160], created_by=user)
+    return booking
