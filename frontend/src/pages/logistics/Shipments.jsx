@@ -19,6 +19,10 @@
  *   - dispatch date defaults to today; source tank is picked automatically; own truck brings its trailer and last
  *     driver; hired truck brings its transporter
  *
+ * The sales order carries its purchase order. Choosing the sales order here also fills the purchase order, the
+ * supplier, the purchase price and the dispatch location, and sets "Straight from supplier to customer".
+ * (Choose "From our tank" to ship from stock instead.)
+ *
  * A shipment can be linked to its purchase order: the supplier, currency, purchase price and depot are filled in,
  * and the landed cost per litre (product + customs + transport + road use) is shown before saving.
  *
@@ -655,29 +659,42 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     const line = (o.lines || []).find((l) => litresLeft(o, l) > 0) || o.lines?.[0];
     if (line) applyOrderLine(o, line);
     else setForm((f) => ({ ...f, sales_order: String(o.id), customer: String(o.customer) }));
+    // The order already knows its purchase order: take it (straight from supplier to customer).
+    const po = o.purchase_order && data.purchaseOrders.find((p) => String(p.id) === String(o.purchase_order));
+    if (po && !isTransfer && PO_USABLE.includes(po.status)) {
+      fillFromPO(po, { asDirect: true, productId: line ? String(line.product) : form.product, switchToDirect: true });
+    }
   };
-  /** Picking the purchase order fills supplier, currency, price, quantity, depot, route and date from it. */
-  const pickPO = (id) => {
-    const po = data.purchaseOrders.find((x) => String(x.id) === String(id));
-    if (!po) { setForm((f) => ({ ...f, purchase_order: '', supplier: '', purchase_price: '' })); return; }
-    const line = (po.lines || []).find((l) => !form.product || String(l.product) === String(form.product)) || po.lines?.[0];
+  /**
+   * Fill supplier, currency, price, quantity, depot, route and date from a purchase order.
+   * `asDirect` and `productId` are passed in because the form state may not have updated yet.
+   */
+  const fillFromPO = (po, { asDirect = direct, productId = form.product, switchToDirect = false } = {}) => {
+    const line = (po.lines || []).find((l) => !productId || String(l.product) === String(productId)) || po.lines?.[0];
     const depot = data.depots.find((d) => String(d.id) === String(po.loading_depot));
     const toCollect = line ? Number(line.quantity || 0) - Number(line.received_quantity || 0) : 0;
     setForm((f) => ({
       ...f,
+      ...(switchToDirect ? { supply_source: 'DIRECT', loading_tank: '' } : {}),
       purchase_order: String(po.id),
       supplier: String(po.supplier),
       currency: f.sales_order ? f.currency : (po.currency || f.currency),
       product: f.product || (line ? String(line.product) : ''),
       purchase_price: line ? String(line.unit_price) : f.purchase_price,
-      quantity: f.quantity || (direct && toCollect > 0 ? String(toCollect) : ''),
-      depot: direct ? (po.loading_depot ? String(po.loading_depot) : '') : (f.depot || (po.loading_depot ? String(po.loading_depot) : '')),
-      origin: direct
+      quantity: f.quantity || (asDirect && toCollect > 0 ? String(toCollect) : ''),
+      depot: asDirect ? (po.loading_depot ? String(po.loading_depot) : '') : (f.depot || (po.loading_depot ? String(po.loading_depot) : '')),
+      origin: asDirect
         ? (po.collection_location || depotLabel(depot) || po.supplier_label || '').slice(0, 120)
         : (f.origin || depotLabel(depot)),
       destination: f.destination || po.delivery_location || '',
       planned_dispatch_date: dateTouched.current ? f.planned_dispatch_date : (po.expected_loading_date || f.planned_dispatch_date),
     }));
+  };
+  /** Picking the purchase order fills supplier, currency, price, quantity, depot, route and date from it. */
+  const pickPO = (id) => {
+    const po = data.purchaseOrders.find((x) => String(x.id) === String(id));
+    if (!po) { setForm((f) => ({ ...f, purchase_order: '', supplier: '', purchase_price: '' })); return; }
+    fillFromPO(po);
   };
   // Apply the purchase order passed in the link, then the sales order of the trip being followed.
   useEffect(() => {
@@ -702,6 +719,8 @@ function NewShipmentModal({ preset, onClose, onDone }) {
       purchase_order: '', supplier: '', purchase_price: '',
     }));
     setError('');
+    const po = value === 'DIRECT' && order?.purchase_order && data.purchaseOrders.find((p) => String(p.id) === String(order.purchase_order));
+    if (po) fillFromPO(po, { asDirect: true, productId: form.product });
   };
   const pickType = (e) => {
     const v = e.target.value;
@@ -950,6 +969,11 @@ function NewShipmentModal({ preset, onClose, onDone }) {
             </Col>
           )}
         </div>
+        {order && !order.purchase_order && !isTransfer && (
+          <div className="alert alert-warning mt-3 mb-0" role="status">
+            {order.reference} has no purchase order yet. Choose one below, or add it to the sales order so it fills in by itself.
+          </div>
+        )}
         {(order || purchaseOrder) && (
           <div className="alert alert-info mt-3 mb-0" role="status">
             {order && (
@@ -962,6 +986,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
             {purchaseOrder && (
               <div>
                 Supplier <strong>{purchaseOrder.supplier_label || purchaseOrder.supplier}</strong> from {purchaseOrder.reference}
+                {order && String(order.purchase_order) === String(purchaseOrder.id) ? ` (the purchase order of ${order.reference})` : ''}
                 {form.purchase_price ? `, purchase price ${purchaseOrder.currency || ''} ${form.purchase_price} per litre` : ''}.
               </div>
             )}

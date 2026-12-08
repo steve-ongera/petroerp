@@ -17,10 +17,15 @@
  * - customer contract picker (fills pricing method and fixed price)
  * - customer credit status (limit, exposure, available)
  *
+ * Purchase order: every sales order carries the purchase order its fuel is bought against, so the shipment form
+ * fills the supplier, price and dispatch location by itself. It is chosen automatically (the order of the trip
+ * being followed, or the only open purchase order) and can be changed; it also fills currency, delivery location
+ * and lines when those are still empty. The server refuses an order from another legal entity.
+ *
  * Open the create form from a purchase order with  /sales/orders/new?po=<purchaseOrderId>  to pre-fill the
  * legal entity, currency, delivery location, products and quantities.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth, useApp } from '../../context/AppContext';
 import api, { errorMessage, fieldErrors } from '../../services/api';
@@ -29,8 +34,11 @@ import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import { SectionHeader, SectionBody, KV, EmptyState } from '../../components/PageSection';
 import { orderStatusPill } from './SalesOrders';
+import { getJourney } from '../../components/TripJourney';
 
 const PRICING = ['FIXED', 'MARKET', 'COST_PLUS'];
+// Purchase orders a sales order can be bought against.
+const PO_USABLE = ['APPROVED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED'];
 const INCOTERMS = ['EXW', 'FCA', 'FOB', 'CFR', 'CIF', 'DAP', 'DDP'];
 const fmtMoney = (n, c = '') => {
   if (n == null || n === '') return '\u2014';
@@ -122,6 +130,11 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
   const [credit, setCredit] = useState(null);
   const [costMap, setCostMap] = useState({});          // { productId: { cost, ccy, source } }
   const [poSource, setPoSource] = useState(null);
+  const [purchaseOrder, setPurchaseOrder] = useState(() => (isEdit && initial.purchase_order ? String(initial.purchase_order) : ''));
+  const [poList, setPoList] = useState([]);
+  const [poLoaded, setPoLoaded] = useState(false);
+  const [poAuto, setPoAuto] = useState(false);          // chosen by the page, not by the user
+  const poTouched = useRef(false);
   const [form, setForm] = useState(() => (isEdit ? {
     customer: initial.customer != null ? String(initial.customer) : '',
     order_date: initial.order_date || todayISO(),
@@ -148,27 +161,75 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
       .catch((err) => setError(errorMessage(err)));
   }, []);
 
-  // Pre-fill from a purchase order (create only).
+  /** Take currency, delivery location and (when no line is filled in yet) the lines from a purchase order. */
+  const fillFromPO = (p) => {
+    setPoSource(p);
+    setForm((f) => ({
+      ...f,
+      currency: f.currency || p.currency || '',
+      delivery_location: f.delivery_location || p.delivery_location || '',
+    }));
+    if ((p.lines || []).length) {
+      setLines((ls) => (ls.every((l) => !l.product && !l.quantity)
+        ? p.lines.map((l) => ({ ...emptyLine(), product: String(l.product), quantity: String(l.quantity) }))
+        : ls));
+    }
+  };
+
+  // Opened from a purchase order (?po=): choose its legal entity and fill the form from it.
   useEffect(() => {
     if (isEdit || !poId) return undefined;
     let alive = true;
     api.purchaseOrders.get(poId)
       .then((p) => {
         if (!alive) return;
-        setPoSource(p);
+        poTouched.current = true;
         setCompany(String(p.company));
-        setForm((f) => ({
-          ...f,
-          currency: p.currency || f.currency,
-          delivery_location: f.delivery_location || p.delivery_location || '',
-        }));
-        if ((p.lines || []).length) {
-          setLines(p.lines.map((l) => ({ ...emptyLine(), product: String(l.product), quantity: String(l.quantity) })));
-        }
+        setPurchaseOrder(String(p.id));
+        fillFromPO(p);
       })
       .catch((err) => { if (alive) setError(`Could not load purchase order ${poId}: ${errorMessage(err)}`); });
     return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEdit, poId]);
+
+  // Editing: load the saved purchase order for its landed cost.
+  useEffect(() => {
+    if (!isEdit || !initial.purchase_order) return;
+    api.purchaseOrders.get(initial.purchase_order).then(setPoSource).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The purchase orders of this legal entity.
+  useEffect(() => {
+    setPoList([]); setPoLoaded(false);
+    if (!company) return undefined;
+    let alive = true;
+    api.purchaseOrders.listAll({ company })
+      .then((r) => { if (alive) { setPoList(r); setPoLoaded(true); } })
+      .catch(() => { if (alive) setPoLoaded(true); });
+    return () => { alive = false; };
+  }, [company]);
+  const poChoices = poList.filter((p) => PO_USABLE.includes(p.status) || String(p.id) === String(purchaseOrder));
+
+  // New order and none chosen yet: the trip's purchase order, otherwise the only open one.
+  useEffect(() => {
+    if (isEdit || poId || !poLoaded || poTouched.current || purchaseOrder) return;
+    const trip = getJourney();
+    const open = poList.filter((p) => PO_USABLE.includes(p.status));
+    const pick = open.find((p) => String(p.id) === String(trip?.po)) || (open.length === 1 ? open[0] : null);
+    if (!pick) return;
+    poTouched.current = true;
+    setPurchaseOrder(String(pick.id)); setPoAuto(true); fillFromPO(pick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEdit, poId, poLoaded, poList, purchaseOrder]);
+
+  const pickPO = (value) => {
+    poTouched.current = true; setPoAuto(false);
+    setPurchaseOrder(value);
+    const p = poList.find((x) => String(x.id) === String(value));
+    if (p) fillFromPO(p); else setPoSource(null);
+  };
 
   // Customers and tax codes belong to one legal entity.
   useEffect(() => {
@@ -249,7 +310,7 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
 
   const changeCompany = (e) => {
     setCompany(e.target.value);
-    setContract('');
+    setContract(''); setPurchaseOrder(''); setPoSource(null); setPoAuto(false); poTouched.current = false;
     setForm((f) => ({ ...f, customer: '', currency: '' }));
   };
 
@@ -352,6 +413,7 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
         body.required_date = form.required_date || null;
         body.currency = newCurrency;
         body.contract = contract ? Number(contract) : null;
+        body.purchase_order = purchaseOrder ? Number(purchaseOrder) : null;
         // The booked exchange rate belongs to the old currency; clear it so the server fetches the new one.
         if (newCurrency !== (initial.currency || null)) body.exchange_rate = null;
         so = await api.salesOrders.update(initial.id, body);
@@ -359,6 +421,7 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
       } else {
         ['required_date', 'currency'].forEach((k) => { if (!body[k]) delete body[k]; });
         if (contract) body.contract = Number(contract);
+        if (purchaseOrder) body.purchase_order = Number(purchaseOrder);
         so = await api.salesOrders.create(body);
         notify('Sales order created.', 'success');
       }
@@ -410,6 +473,22 @@ function OrderForm({ initial, poId, onSaved, onCancel }) {
                   </select>
                   {form.customer && !contracts.length && (
                     <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>This customer has no active contract on the order date.</p>
+                  )}
+                </>
+              </Field>
+              <Field label="Purchase order (where the fuel comes from)" err={fieldErr.purchase_order}>
+                <>
+                  <select className="form-select" value={purchaseOrder} onChange={(e) => pickPO(e.target.value)} disabled={!company}>
+                    <option value="">{company ? 'None' : 'Select the legal entity first'}</option>
+                    {poChoices.map((p) => (
+                      <option key={p.id} value={p.id}>{p.reference} &middot; {p.supplier_label || p.supplier}</option>
+                    ))}
+                  </select>
+                  {purchaseOrder && (
+                    <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
+                      {poAuto ? 'Chosen automatically. Change it if it is the wrong one. ' : ''}
+                      The shipment form will fill in the supplier, price and dispatch location from it.
+                    </p>
                   )}
                 </>
               </Field>
@@ -863,6 +942,7 @@ function EditSO({ id }) {
             ['Legal entity', so.company_label || so.company],
             ['Customer', so.customer_label || so.customer],
             ['Customer contract', so.contract_label || '\u2014'],
+            ['Purchase order', so.purchase_order_label || '\u2014'],
             ['Order date', so.order_date],
             ['Required date', so.required_date || '\u2014'],
             ['Delivery location', so.delivery_location || '\u2014'],
