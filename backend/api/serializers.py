@@ -172,17 +172,39 @@ class ShipmentSerializer(_ShipmentBase):
     """
     From our tank: saved only when the source tanks have enough free stock.
     Direct supply: saved only when the purchase order still has enough litres to supply.
+    A hired truck can come with its hire charge and trip costs (write only): the booking is made for it.
     """
+    hire_charge = serializers.DecimalField(max_digits=18, decimal_places=2, required=False, write_only=True)
+    hire_currency = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    trip_costs = serializers.ListField(child=serializers.DictField(), required=False, write_only=True)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if attrs.get('hire_charge') is not None or attrs.get('trip_costs'):
+            try:
+                shipment_haulier.check_hire_plan(attrs.get('hire_charge'), attrs.get('trip_costs'))
+            except DjangoValidationError as ex:
+                raise serializers.ValidationError({'hire_charge': ' '.join(ex.messages)})
+            if attrs.get('truck_ownership') != 'HIRED':
+                raise serializers.ValidationError({'hire_charge': 'A hire charge applies to a hired truck only.'})
+        return attrs
 
     @transaction.atomic
     def create(self, vd):
+        hire = vd.pop('hire_charge', None)
+        currency = vd.pop('hire_currency', '') or None
+        trip_costs = vd.pop('trip_costs', None)
         sh = super().create(vd)
         _apply_supply_source(sh)
         tank_stock.check_shipment_stock(sh)
+        if hire is not None:
+            shipment_haulier.plan_hire(sh, self.context['request'].user, hire, currency, trip_costs)
         return sh
 
     @transaction.atomic
     def update(self, instance, vd):
+        for k in ('hire_charge', 'hire_currency', 'trip_costs'):
+            vd.pop(k, None)                           # the hire plan is entered when the shipment is created
         sh = super().update(instance, vd)
         _apply_supply_source(sh)
         shipment_haulier.check_shipment_matches_booking(sh)
