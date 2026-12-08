@@ -1138,6 +1138,19 @@ class TransporterInvoice(FXDoc, TotalsMixin):
         models.Model.save(self, update_fields=['total'])
 
 
+class ShipmentTripCost(Stamped):
+    """A trip cost we expect to pay for a hired truck (fuel, mileage, repair ...). It is entered when the shipment is
+    created and comes off the hire charge. Once it is paid it is linked to the expense and no longer counts as planned."""
+    shipment = FK('Shipment')
+    category = FK('ExpenseCategory')
+    amount = Money()
+    description = Char(160)
+    expense = OFK('Expense', editable=False)
+
+    class Meta:
+        ordering = ['id']
+
+
 # ================================================================ SHIPMENTS
 SHIPMENT_STATUSES = ('DRAFT AWAITING_APPROVAL APPROVED AWAITING_LOADING LOADING LOADED DISPATCHED IN_TRANSIT '
                      'AT_BORDER UNDER_CUSTOMS CLEARED ARRIVED DELIVERED RECONCILIATION_PENDING CLOSED CANCELLED')
