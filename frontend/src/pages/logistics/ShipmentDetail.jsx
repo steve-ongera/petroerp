@@ -2409,7 +2409,7 @@ function MoneyStatement({ shipment, expenses, advances, onChanged, canEdit }) {
   if (error) return <div className="alert alert-danger" role="alert">{error}</div>;
   if (!f) return <section className="page-card"><TableSkeleton rows={6} columns={5} /></section>;
 
-  const same = f.currency === f.functional_currency;
+  const same = true;   // amounts are shown in the shipment's own currency (USD) only; no company-currency column
 
   return (
     <section className="page-card">
@@ -2571,6 +2571,9 @@ function OwnTruckSection({ shipment, expenses, onChanged, canEdit }) {
 }
 
 function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFinalize, canEdit }) {
+  // The cost sheet is kept in the company currency; it is shown here in the shipment's own currency (USD).
+  const ownRate = Number(shipment.exchange_rate) || 1;
+  const usd = (v) => fmtMoney(num(v) / ownRate, shipment.currency);
   const latest = sheets[0];
   const homeCcy = useCompanyCurrency(shipment.company);
   const live = advances.filter((a) => a.status !== 'CANCELLED');
@@ -2603,10 +2606,10 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
         <Body>
           <KV items={[
             ['Expected sales value', fmtMoney(shipment.total_sales_value, shipment.currency)],
-            ['Revenue (invoiced)', latest ? fmtMoney(latest.revenue) : DASH],
-            ['Total shipment cost', latest ? fmtMoney(latest.total_shipment_cost) : DASH],
-            ['Gross profit', latest ? fmtMoney(latest.gross_profit) : DASH],
-            ['Contribution', latest ? fmtMoney(latest.contribution) : DASH],
+            ['Revenue (invoiced)', latest ? usd(latest.revenue) : DASH],
+            ['Total shipment cost', latest ? usd(latest.total_shipment_cost) : DASH],
+            ['Gross profit', latest ? usd(latest.gross_profit) : DASH],
+            ['Contribution', latest ? usd(latest.contribution) : DASH],
             ['Margin %', latest ? `${num(latest.margin_pct).toFixed(2)}%` : DASH],
           ]} />
         </Body>
@@ -2631,6 +2634,9 @@ function FinancialTab({ shipment, sheets, advances, expenses, onChanged, canFina
 }
 
 function CostingTab({ shipment, sheets, onChanged, canFinalize }) {
+  // The cost sheet is kept in the company currency; it is shown here in the shipment's own currency (USD).
+  const ownRate = Number(shipment.exchange_rate) || 1;
+  const usd = (v) => fmtMoney(num(v) / ownRate, shipment.currency);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -2688,16 +2694,16 @@ function CostingTab({ shipment, sheets, onChanged, canFinalize }) {
           <Body>
             <KV items={[
               ['Version', `v${latest.version}${latest.is_final ? ' \u00b7 final' : ''}`],
-              ['Purchase cost', fmtMoney(latest.purchase_cost)],
-              ['Direct expenses', fmtMoney(latest.total_direct_expenses)],
-              ['Total cost', fmtMoney(latest.total_shipment_cost)],
+              ['Purchase cost', usd(latest.purchase_cost)],
+              ['Direct expenses', usd(latest.total_direct_expenses)],
+              ['Total cost', usd(latest.total_shipment_cost)],
               ['Loaded', fmtL(latest.loaded_litres)],
               ['Delivered', fmtL(latest.delivered_litres)],
-              ['Delivered cost / L', num(latest.delivered_cost_per_litre).toFixed(6)],
-              ['Revenue', fmtMoney(latest.revenue)],
-              ['COGS', fmtMoney(latest.cogs)],
-              ['Gross profit', fmtMoney(latest.gross_profit)],
-              ['Contribution', fmtMoney(latest.contribution)],
+              ['Delivered cost / L', `${shipment.currency || ''} ${(num(latest.delivered_cost_per_litre) / ownRate).toFixed(4)}`.trim()],
+              ['Revenue', usd(latest.revenue)],
+              ['COGS', usd(latest.cogs)],
+              ['Gross profit', usd(latest.gross_profit)],
+              ['Contribution', usd(latest.contribution)],
               ['Margin %', `${num(latest.margin_pct).toFixed(2)}%`],
             ]} />
           </Body>
@@ -2714,7 +2720,7 @@ function CostingTab({ shipment, sheets, onChanged, canFinalize }) {
                   </thead>
                   <tbody>
                     {components.map(([k, v]) => (
-                      <tr key={k}><td className="cell-name">{label(k)}</td><td className="cell-num">{fmtMoney(v)}</td></tr>
+                      <tr key={k}><td className="cell-name">{label(k)}</td><td className="cell-num">{usd(v)}</td></tr>
                     ))}
                   </tbody>
                 </table>
@@ -2746,10 +2752,10 @@ function CostingTab({ shipment, sheets, onChanged, canFinalize }) {
                     <tr key={sh.id}>
                       <td className="cell-mono fw-600">v{sh.version}</td>
                       <td>{sh.is_final ? <span className="status-pill status-pill--success">Final</span> : DASH}</td>
-                      <td className="cell-num">{fmtMoney(sh.total_shipment_cost)}</td>
+                      <td className="cell-num">{usd(sh.total_shipment_cost)}</td>
                       <td className="cell-num">{num(sh.delivered_litres).toLocaleString()}</td>
-                      <td className="cell-num">{num(sh.delivered_cost_per_litre).toFixed(6)}</td>
-                      <td className="cell-num">{fmtMoney(sh.contribution)}</td>
+                      <td className="cell-num">{(num(sh.delivered_cost_per_litre) / ownRate).toFixed(4)}</td>
+                      <td className="cell-num">{usd(sh.contribution)}</td>
                       <td>{fmtDT(sh.created_at)}</td>
                     </tr>
                   ))}

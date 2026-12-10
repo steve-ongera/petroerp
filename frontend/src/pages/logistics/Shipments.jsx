@@ -75,7 +75,7 @@ const NOT_DISPATCHED = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'AWAITING_LOAD
 const NO_DATA = {
   orders: [], shipments: [], customers: [], suppliers: [], products: [], currencies: [],
   depots: [], tanks: [], vehicles: [], trailers: [], drivers: [], transporters: [], hiredTrucks: [],
-  crossings: [], purchaseOrders: [],
+  crossings: [], purchaseOrders: [], bankAccounts: [],
 };
 const emptyForm = () => ({
   shipment_type: 'CUSTOMER_DELIVERY', supply_source: 'TANK',
@@ -84,7 +84,7 @@ const emptyForm = () => ({
   depot: '', loading_tank: '', origin: '', destination: '',
   planned_dispatch_date: todayISO(), expected_delivery: '', destination_country: '', consignee: '', border_crossing: '',
   truck_ownership: 'OWNED', vehicle: '', trailer: '', driver: '', transporter: '', hired_truck: '',
-  hire_charge: '', hire_currency: '',
+  hire_charge: '', hire_currency: '', trip_cost_account: '',
 });
 
 const label = (s) => (s || '').replace(/_/g, ' ');
@@ -546,6 +546,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
       hiredTrucks: api.transporterVehicles.listAll({ ...q, kind: 'TRUCK' }),
       crossings: api.borderCrossings.listAll(),
       purchaseOrders: api.purchaseOrders.listAll(q),
+      bankAccounts: api.bankAccounts.listAll(q),
     };
     const keys = Object.keys(sources);
     Promise.allSettled(Object.values(sources)).then((results) => {
@@ -660,6 +661,8 @@ function NewShipmentModal({ preset, onClose, onDone }) {
   ];
   const costTotal = costRows.reduce((t, c) => t + c.amount, 0);
   const toPayHaulier = hire - costTotal;
+  // the account the trip costs are paid from must be in the hire currency
+  const payAccounts = (data.bankAccounts || []).filter((a) => a.is_active !== false && String(a.currency) === String(hireCcy));
   const capacity = Number((owned ? vehicle?.tank_capacity : hiredTruck?.capacity) || 0);
   const overCapacity = capacity > 0 && total > capacity;
 
@@ -853,6 +856,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
       }
       if (!owned) {
         need('fleet', !(hire > 0), 'Enter the hire charge agreed with the transporter.');
+        need('fleet', costTotal > 0 && !form.trip_cost_account, 'Choose the account the trip costs are paid from.');
         need('fleet', costTotal > hire + 0.0005, `The trip costs (${fmtMoney(costTotal)}) are more than the hire charge (${fmtMoney(hire)}).`);
         need('fleet', moreCosts.some((c) => (Number(c.amount) > 0) !== !!c.category),
           'Choose a category for each extra trip cost and enter its amount.');
@@ -910,6 +914,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
         // the server makes the transport booking and keeps the trip costs as a plan that comes off the hire charge
         body.hire_charge = hire.toFixed(2);
         body.hire_currency = hireCcy;
+        if (costTotal > 0) body.trip_cost_account = Number(form.trip_cost_account);
         body.trip_costs = costRows.filter((c) => c.amount > 0 && c.category)
           .map((c) => ({ category: Number(c.category), amount: c.amount.toFixed(2), ...(c.description ? { description: c.description } : {}) }));
       }
@@ -1328,7 +1333,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
             </div>
 
             <p className="mt-3 mb-2"><strong>Trip costs we pay for this truck</strong>
-              <span className="text-muted-soft"> &middot; taken off the hire charge, paid later in Payments (leave empty if none)</span>
+              <span className="text-muted-soft"> &middot; paid from the account below when the truck is dispatched and taken off the hire charge (leave empty if none)</span>
             </p>
             <div className="sf-grid">
               {cats.standard.map((c) => (
@@ -1365,6 +1370,19 @@ function NewShipmentModal({ preset, onClose, onDone }) {
                       onClick={() => setMoreCosts((l) => [...l, { category: '', amount: '', description: '' }])}>
                 <i className="bi bi-plus-lg"></i> Add another cost
               </button>
+            )}
+            {costTotal > 0 && (
+              <div className="sf-grid mt-3">
+                <Col w={3}>
+                  <Field label="Trip costs paid from" required err={fieldErr.trip_cost_account}>
+                    <select className="form-select" value={payAccounts.some((a) => String(a.id) === String(form.trip_cost_account)) ? form.trip_cost_account : ''}
+                            onChange={set('trip_cost_account')}>
+                      <option value="">Choose a cash, M-Pesa or bank account ({hireCcy})...</option>
+                      {payAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    </select>
+                  </Field>
+                </Col>
+              </div>
             )}
             {hire > 0 && costTotal > 0 && (
               <p className="text-muted-soft mt-2 mb-0">
