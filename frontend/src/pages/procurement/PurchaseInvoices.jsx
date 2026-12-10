@@ -74,6 +74,7 @@ export default function PurchaseInvoices() {
   const [editing, setEditing] = useState(null);
   const [actionError, setActionError] = useState(null); // { title, message }
   const [busyId, setBusyId] = useState(null);           // invoice being matched / posted
+  const [pdfId, setPdfId] = useState(null);             // invoice whose PDF is being prepared
 
   const posting = user?.purchase_posting;
   const roleLabel = user?.role_label || user?.role_name || user?.role || 'Unknown';
@@ -104,6 +105,31 @@ export default function PurchaseInvoices() {
   const showError = (inv, title, message) => {
     setActionError({ title: `${inv.reference}: ${title}`, message });
     notify(message, 'error');
+  };
+
+  /** The supplier invoice as a PDF: lines, the order, the fuel received, what is paid and what is still owed. */
+  const downloadPdf = async (inv) => {
+    setPdfId(inv.id);
+    try {
+      const [{ buildSupplierInvoicePdf }, full] = await Promise.all([
+        import('../../utils/documentPdfs'),                    // loaded only when needed
+        api.purchaseInvoices.get(inv.id).catch(() => inv),
+      ]);
+      const order = full.purchase_order ? await api.purchaseOrders.get(full.purchase_order).catch(() => null) : null;
+      const loads = order
+        ? await api.goodsReceipts.landedReport({ company: order.company, purchase_order: order.id, ...(order.currency ? { currency: order.currency } : {}) })
+          .then((r) => (r.rows || []).filter((x) => x.status === 'POSTED')).catch(() => [])
+        : [];
+      const company = activeCompanyObj && (!full.company || String(activeCompanyObj.id) === String(full.company))
+        ? activeCompanyObj : { name: full.company_label || '' };
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const { doc } = await buildSupplierInvoicePdf({ invoice: full, order, loads, company }, { generatedBy: who });
+      doc.save(`SupplierInvoice_${full.reference}.pdf`);
+    } catch (err) {
+      console.error('Supplier invoice PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfId(null); }
   };
 
   const match = async (inv) => {
@@ -293,7 +319,7 @@ export default function PurchaseInvoices() {
                     <th className="text-right">Total</th>
                     <th>Match</th>
                     <th>Status</th>
-                    <th className="text-center" style={{ width: '12rem' }}>Actions</th>
+                    <th className="text-center" style={{ width: '14rem' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -307,23 +333,27 @@ export default function PurchaseInvoices() {
                       <td><span className={`status-pill ${matchPill(i.match_status)}`}>{i.match_status.replace(/_/g, ' ')}</span></td>
                       <td><span className={`status-pill ${statusPill(i.status)}`}>{i.status.replace('_', ' ')}</span></td>
                       <td>
-                        {['POSTED', 'PART_PAID'].includes(i.status) && canPay && Number(i.outstanding) > 0 && (
-                          <div className="row-actions">
+                        <div className="row-actions">
+                          <button className="btn btn-icon" title="Download PDF" aria-label="Download PDF"
+                                  onClick={() => downloadPdf(i)} disabled={pdfId === i.id}>
+                            <i className={pdfId === i.id ? 'bi bi-hourglass-split' : 'bi bi-file-earmark-pdf'}></i>
+                          </button>
+                          {['POSTED', 'PART_PAID'].includes(i.status) && canPay && Number(i.outstanding) > 0 && (
                             <button className="btn btn-sm btn-primary" onClick={() => navigate(`/finance/payments?invoice=${i.id}`)}>Pay</button>
-                          </div>
-                        )}
-                        {/* Post stays visible to editors who cannot post, so clicking it explains why. */}
-                        {i.status === 'DRAFT' && (canEdit || canPost) && (
-                          <div className="row-actions">
-                            <button className="btn btn-sm btn-secondary" onClick={() => match(i)} disabled={busyId === i.id}>Match</button>
-                            <button className="btn btn-sm btn-primary" onClick={() => post(i)} disabled={busyId === i.id}>Post</button>
-                            {canEdit && (
-                              <button className="btn btn-icon" title="Edit" aria-label="Edit" onClick={() => setEditing(i)}>
-                                <i className="bi bi-pencil"></i>
-                              </button>
-                            )}
-                          </div>
-                        )}
+                          )}
+                          {/* Post stays visible to editors who cannot post, so clicking it explains why. */}
+                          {i.status === 'DRAFT' && (canEdit || canPost) && (
+                            <>
+                              <button className="btn btn-sm btn-secondary" onClick={() => match(i)} disabled={busyId === i.id}>Match</button>
+                              <button className="btn btn-sm btn-primary" onClick={() => post(i)} disabled={busyId === i.id}>Post</button>
+                              {canEdit && (
+                                <button className="btn btn-icon" title="Edit" aria-label="Edit" onClick={() => setEditing(i)}>
+                                  <i className="bi bi-pencil"></i>
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

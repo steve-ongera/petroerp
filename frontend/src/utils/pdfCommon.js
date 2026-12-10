@@ -73,6 +73,15 @@ export const dash = (v) => (v === undefined || v === null || v === '' ? '-' : St
 
 export const newDoc = (orientation = 'portrait') => new jsPDF({ orientation, unit: 'mm', format: 'a4' });
 
+/** The letterhead contact details printed on every PDF (they replace whatever the company record holds). */
+export const COMPANY_DETAILS = {
+  address: 'Moi Avenue 527',
+  phone: '+254112284098',
+  email: 'info@dalmarkenya.co.ke',
+  website: 'www.dalmar.co.ke',
+};
+export const withDetails = (company) => ({ ...(company || {}), ...COMPANY_DETAILS });
+
 const fit = (doc, img, maxW, maxH) => {
   const ratio = img.w / img.h || 1;
   let w = maxH * ratio;
@@ -81,26 +90,29 @@ const fit = (doc, img, maxW, maxH) => {
   return { w, h };
 };
 
-/** Logo, company details, a title on the right and a rule. Drawn on every page. */
+/** Logo, a divider, company name and contact lines, the document title on the right, and a rule. Drawn on every page. */
 export const drawHeader = (doc, { company = {}, logo, title, subtitle }) => {
   const W = doc.internal.pageSize.getWidth();
+  const co = withDetails(company);
   let x = MARGIN;
   if (logo) {
-    const { w, h } = fit(doc, logo, 30, 15);
-    doc.addImage(logo.data, 'PNG', MARGIN, 6 + (15 - h) / 2, w, h);
-    x = MARGIN + w + 4;
+    const { w, h } = fit(doc, logo, 44, 16);
+    doc.addImage(logo.data, 'PNG', MARGIN, 5 + (16 - h) / 2, w, h);
+    const dx = MARGIN + w + 4;
+    doc.setDrawColor(...NAVY); doc.setLineWidth(0.4);
+    doc.line(dx, 6, dx, 21);
+    x = dx + 4;
   }
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(...NAVY);
-  doc.text(company.name || '', x, 10.5);
-  doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(...TEXT);
-  const lines = [company.address, [company.phone, company.email].filter(Boolean).join('  |  '),
-    company.tax_pin ? `PIN: ${company.tax_pin}` : ''].filter(Boolean);
-  lines.slice(0, 3).forEach((t, i) => doc.text(String(t).replace(/\s*\n\s*/g, ', ').slice(0, 90), x, 14.5 + i * 3.3));
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(...NAVY);
-  doc.text(title || '', W - MARGIN, 10.5, { align: 'right' });
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.setTextColor(...NAVY);
+  doc.text(co.name || '', x, 10.5);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(...TEXT);
+  doc.text([co.address, co.phone && `Phone: ${co.phone}`].filter(Boolean).join('   |   '), x, 15.5);
+  doc.text([co.email, co.website].filter(Boolean).join('   |   '), x, 20);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(11.5); doc.setTextColor(...NAVY);
+  doc.text(title || '', W - MARGIN, 11, { align: 'right' });
   if (subtitle) {
-    doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(...TEXT);
-    doc.text(subtitle, W - MARGIN, 15, { align: 'right' });
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(...NAVY);
+    doc.text(subtitle, W - MARGIN, 16.5, { align: 'right' });
   }
   doc.setDrawColor(...NAVY); doc.setLineWidth(0.6);
   doc.line(MARGIN, 24, W - MARGIN, 24);
@@ -138,14 +150,13 @@ export const sectionBar = (doc, y, title, note = '', need = 30) => {
   const H = doc.internal.pageSize.getHeight();
   let top = y;
   if (top > H - 15 - need) { doc.addPage(); top = 30; }
-  doc.setFillColor(...GREY); doc.setDrawColor(...BORDER); doc.setLineWidth(0.2);
-  doc.rect(MARGIN, top, W - 2 * MARGIN, 6.2, 'FD');
-  doc.setFillColor(...NAVY); doc.rect(MARGIN, top, 1.6, 6.2, 'F');
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); doc.setTextColor(...NAVY);
-  doc.text(title.toUpperCase(), MARGIN + 4, top + 4.2);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(...NAVY);
+  doc.text(title.toUpperCase(), MARGIN, top + 4);
   if (note) {
     doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(...MUTED);
-    doc.text(note, W - MARGIN - 2, top + 4.2, { align: 'right' });
+    doc.text(note, W - MARGIN, top + 4, { align: 'right' });
   }
+  doc.setDrawColor(...BORDER); doc.setLineWidth(0.3);
+  doc.line(MARGIN, top + 5.6, W - MARGIN, top + 5.6);
   return top + 8;
 };

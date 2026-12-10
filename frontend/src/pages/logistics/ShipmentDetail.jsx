@@ -486,7 +486,7 @@ export default function ShipmentDetail() {
       )}
       {tab === 'documents' && <DocumentsTab shipment={s} documents={documents} onChanged={load} canEdit={canWork} />}
       {tab === 'delivery' && (
-        <DeliveryTab shipment={s} order={order} deliveries={deliveries} onChanged={load} canEdit={can('shipments.edit')} />
+        <DeliveryTab shipment={s} order={order} deliveries={deliveries} lines={lines} compliance={compliance} onChanged={load} canEdit={can('shipments.edit')} />
       )}
       {tab === 'financial' && (
         <FinancialTab shipment={s} sheets={sheets} advances={advances} expenses={expenses} onChanged={load}
@@ -2175,8 +2175,32 @@ function ReconcileModal({ advance, onClose, onDone }) {
 /* ================================================================================================
  * Delivery tab (delivery confirmation)
  * ============================================================================================== */
-function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
+function DeliveryTab({ shipment, order, deliveries, lines, compliance, onChanged, canEdit }) {
+  const { user } = useAuth();
+  const { notify, activeCompanyObj } = useApp();
   const [showNew, setShowNew] = useState(false);
+  const [noteBusy, setNoteBusy] = useState(null);
+
+  // A printable delivery note for one delivery: truck, driver, litres, and signature lines for the driver and the receiver.
+  const downloadNote = async (d) => {
+    setNoteBusy(d.id);
+    try {
+      const [{ buildDeliveryNotePdf }, haulier] = await Promise.all([
+        import('../../utils/documentPdfs'),                    // loaded only when needed
+        shipment.truck_ownership === 'HIRED' ? api.shipments.haulier(shipment.id).catch(() => null) : Promise.resolve(null),
+      ]);
+      const company = activeCompanyObj && (!shipment.company || String(activeCompanyObj.id) === String(shipment.company))
+        ? activeCompanyObj : { name: shipment.company_label || '' };
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const { doc } = await buildDeliveryNotePdf({ delivery: d, shipment, lines, compliance, haulier, company }, { generatedBy: who });
+      doc.save(`DeliveryNote_${d.delivery_note_no || d.reference}.pdf`);
+    } catch (err) {
+      console.error('Delivery note PDF error:', err);
+      notify('Failed to generate the delivery note.', 'error');
+    } finally { setNoteBusy(null); }
+  };
+  const lastNote = [...deliveries].reverse().find((d) => d.status === 'APPROVED') || null;
   const orderLine = order?.lines?.find((l) => String(l.product) === String(shipment.product));
   const dispatched = shipment.stock_issued ? num(shipment.loading_quantity) : 0;
   const active = deliveries.filter((d) => ['APPROVED', 'PENDING_APPROVAL'].includes(d.status));
@@ -2192,6 +2216,12 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
     <>
       <section className="page-card">
         <SectionHeader first icon="bi-clipboard2-check" title="Delivery Confirmation">
+          {lastNote && (
+            <button className="btn btn-sm btn-secondary" onClick={() => downloadNote(lastNote)} disabled={noteBusy === lastNote.id}
+                    title="Print the delivery note for the latest delivery">
+              <i className="bi bi-file-earmark-pdf"></i> {noteBusy === lastNote.id ? 'Preparing...' : 'Delivery note (PDF)'}
+            </button>
+          )}
           {canEdit && ['DISPATCHED', 'IN_TRANSIT', 'ARRIVED'].includes(shipment.status) && (
             <button className="btn btn-sm btn-primary" onClick={() => setShowNew(true)}>
               <i className="bi bi-plus-lg"></i> Record delivery
@@ -2243,6 +2273,7 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
                     {hasFiles && <th>Documents</th>}
                     <th>Final</th>
                     <th>Status</th>
+                    <th style={{ width: '3rem' }}></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2271,6 +2302,14 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
                         <span className={`status-pill ${d.status === 'APPROVED' ? 'status-pill--success' : d.status === 'REJECTED' ? 'status-pill--danger' : 'status-pill--warning'}`}>
                           {label(d.status)}
                         </span>
+                      </td>
+                      <td>
+                        {d.status !== 'REJECTED' && (
+                          <button className="btn btn-icon" title="Delivery note (PDF)" aria-label="Delivery note (PDF)"
+                                  onClick={() => downloadNote(d)} disabled={noteBusy === d.id}>
+                            <i className={noteBusy === d.id ? 'bi bi-hourglass-split' : 'bi bi-file-earmark-pdf'}></i>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}

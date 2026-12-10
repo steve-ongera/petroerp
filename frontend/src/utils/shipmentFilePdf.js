@@ -14,7 +14,7 @@
 import autoTable from 'jspdf-autotable';
 import {
   BORDER, GREY, MARGIN, MUTED, NAVY, TEXT, checksum, dash, day, drawFooters, drawHeader, loadLogo, money, newDoc,
-  newNumber, num, pretty, qrImage, qty, sectionBar, stamp, tableStyles,
+  newNumber, num, pretty, qrImage, qty, sectionBar, stamp, tableStyles, withDetails,
 } from './pdfCommon';
 
 const DOC_TYPE_LABEL = {
@@ -52,7 +52,7 @@ const text = (v) => (v === undefined || v === null || v === '' ? '-' : String(v)
 export async function buildShipmentFilePdf(pack, opts = {}) {
   const sh = pack.shipment || {};
   const st = pack.settlement || {};
-  const co = st.company || { name: sh.company_label || '' };
+  const co = withDetails(st.company || { name: sh.company_label || '' });
   const fin = st.computation || null;
   const ccy = (fin && fin.currency) || sh.currency || (st.shipment && st.shipment.currency) || '';
   const usd = (v) => `${ccy} ${money(v)}`.trim();

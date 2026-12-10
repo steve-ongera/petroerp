@@ -704,7 +704,7 @@ function CreateSO({ onCreated, onCancel }) {
 
 function EditSO({ id }) {
   const { can, user } = useAuth();
-  const { notify } = useApp();
+  const { notify, activeCompanyObj } = useApp();
   const navigate = useNavigate();
   const [so, setSo] = useState(null);
   const [depots, setDepots] = useState([]);
@@ -717,6 +717,24 @@ function EditSO({ id }) {
   const [approvalError, setApprovalError] = useState('');
   const [actionError, setActionError] = useState('');
   const [deciding, setDeciding] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+
+  // The order as a PDF (logo, QR code, who uses it and who it is given to), for the customer or for offline records.
+  const downloadPdf = async () => {
+    setPdfBusy(true);
+    try {
+      const { buildSalesOrderPdf } = await import('../../utils/documentPdfs');   // loaded only when needed
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const company = activeCompanyObj && (!so?.company || String(activeCompanyObj.id) === String(so.company))
+        ? activeCompanyObj : { name: so?.company_label || '' };
+      const { doc } = await buildSalesOrderPdf({ order: so, company }, { generatedBy: who });
+      doc.save(`SalesOrder_${so.reference}.pdf`);
+    } catch (err) {
+      console.error('Sales order PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfBusy(false); }
+  };
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -876,6 +894,10 @@ function EditSO({ id }) {
             <i className="bi bi-arrow-left"></i>
             Sales orders
           </Link>
+          <button className="btn btn-secondary" onClick={downloadPdf} disabled={pdfBusy} title="Download this sales order as a PDF">
+            <i className="bi bi-file-earmark-pdf"></i>
+            {pdfBusy ? 'Preparing...' : 'Download PDF'}
+          </button>
           {canEditOrder && (
             <button className="btn btn-secondary" onClick={() => setEditing(true)}>
               <i className="bi bi-pencil"></i>

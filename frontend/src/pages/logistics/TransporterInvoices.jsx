@@ -22,6 +22,16 @@ const fmtMoney = (n) => {
   const x = Number(n);
   return Number.isNaN(x) ? String(n) : x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
+/** "10 Dec 2026" and "09:41": when the invoice was created in the system. */
+const createdParts = (v) => {
+  if (!v) return ['—', ''];
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return [String(v), ''];
+  return [
+    d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+    d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+  ];
+};
 const statusPill = (s) => {
   if (s === 'PAID') return 'status-pill--success';
   if (s === 'POSTED') return 'status-pill--info';
@@ -31,7 +41,7 @@ const statusPill = (s) => {
 };
 
 export default function TransporterInvoices() {
-  const { can } = useAuth();
+  const { can, user } = useAuth();
   const { companyParams, activeCompanyObj, notify } = useApp();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -39,13 +49,14 @@ export default function TransporterInvoices() {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [editing, setEditing] = useState(null);
+  const [pdfId, setPdfId] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
       const res = await api.transporterInvoices.list({
         ...companyParams(),
-        ordering: '-invoice_date',
+        ordering: '-created_at',   // newest created first, whatever its invoice date
         ...(search ? { search } : {}),
         ...(status ? { status } : {}),
         page_size: 500,
@@ -61,6 +72,26 @@ export default function TransporterInvoices() {
     if (!window.confirm(`Post invoice ${inv.invoice_no}?`)) return;
     try { await api.transporterInvoices.post(inv.id); notify('Posted.', 'success'); load(); }
     catch (err) { notify(errorMessage(err), 'error'); setError(`${inv.reference}: ${errorMessage(err)}`); }
+  };
+
+  /** The haulier invoice as a PDF: the hire charge, the costs we paid that come off it, what is paid and what is left. */
+  const downloadPdf = async (inv) => {
+    setPdfId(inv.id);
+    try {
+      const [{ buildHaulierInvoicePdf }, booking] = await Promise.all([
+        import('../../utils/documentPdfs'),                    // loaded only when needed
+        inv.booking ? api.transportBookings.get(inv.booking).catch(() => null) : Promise.resolve(null),
+      ]);
+      const company = activeCompanyObj && (!inv.company || String(activeCompanyObj.id) === String(inv.company))
+        ? activeCompanyObj : { name: inv.company_label || '' };
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const { doc } = await buildHaulierInvoicePdf({ invoice: inv, booking: booking || {}, company }, { generatedBy: who });
+      doc.save(`HaulierInvoice_${inv.reference}.pdf`);
+    } catch (err) {
+      console.error('Haulier invoice PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfId(null); }
   };
 
   const hasActiveFilters = !!(search || status);
@@ -155,7 +186,7 @@ export default function TransporterInvoices() {
         </div>
 
         {loading ? (
-          <TableSkeleton rows={8} columns={10} />
+          <TableSkeleton rows={8} columns={11} />
         ) : rows.length === 0 ? (
           <div className="empty-state">
             <i className="bi bi-receipt"></i>
@@ -173,13 +204,14 @@ export default function TransporterInvoices() {
                     <th>Reference</th>
                     <th>Invoice #</th>
                     <th>Date</th>
+                    <th>Created</th>
                     <th>Transporter</th>
                     <th>Booking</th>
                     <th className="text-right">Hire charge</th>
                     <th className="text-right">Costs we paid</th>
                     <th className="text-right">Still to pay</th>
                     <th>Status</th>
-                    <th className="text-center" style={{ width: '9rem' }}>Actions</th>
+                    <th className="text-center" style={{ width: '10rem' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -188,6 +220,10 @@ export default function TransporterInvoices() {
                       <td className="cell-mono text-brand fw-600">{i.reference}</td>
                       <td className="cell-mono">{i.invoice_no}</td>
                       <td>{i.invoice_date}</td>
+                      <td>
+                        {createdParts(i.created_at)[0]}
+                        <div className="text-muted-soft" style={{ fontSize: '0.75rem' }}>{createdParts(i.created_at)[1]}</div>
+                      </td>
                       <td className="cell-name">{i.transporter_label || i.transporter}</td>
                       <td className="cell-mono">{i.booking_label || i.booking}</td>
                       <td className="cell-num">{i.currency} {fmtMoney(i.total)}</td>
@@ -212,18 +248,20 @@ export default function TransporterInvoices() {
                         <span className={`status-pill ${statusPill(i.status)}`}>{i.status.replace('_', ' ')}</span>
                       </td>
                       <td>
-                        {can('transport.edit') && (
-                          <div className="row-actions">
-                            {i.status === 'DRAFT' && (
-                              <>
-                                <button className="btn btn-sm btn-primary" onClick={() => post(i)}>Post</button>
-                                <button className="btn btn-icon" title="Edit" aria-label="Edit" onClick={() => setEditing(i)}>
-                                  <i className="bi bi-pencil"></i>
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )}
+                        <div className="row-actions">
+                          <button className="btn btn-icon" title="Download PDF" aria-label="Download PDF"
+                                  onClick={() => downloadPdf(i)} disabled={pdfId === i.id}>
+                            <i className={pdfId === i.id ? 'bi bi-hourglass-split' : 'bi bi-file-earmark-pdf'}></i>
+                          </button>
+                          {can('transport.edit') && i.status === 'DRAFT' && (
+                            <>
+                              <button className="btn btn-sm btn-primary" onClick={() => post(i)}>Post</button>
+                              <button className="btn btn-icon" title="Edit" aria-label="Edit" onClick={() => setEditing(i)}>
+                                <i className="bi bi-pencil"></i>
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
