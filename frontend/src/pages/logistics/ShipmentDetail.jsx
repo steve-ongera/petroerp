@@ -221,6 +221,7 @@ export default function ShipmentDetail() {
   const [showTank, setShowTank] = useState(false);
   const [showLoad, setShowLoad] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [directLoad, setDirectLoad] = useState(null);   // goods receipt the server made at dispatch
 
   // open the tab named in the link (?tab=delivery), used by the trip journey
@@ -318,6 +319,25 @@ export default function ShipmentDetail() {
     } catch (err) { notify(errorMessage(err), 'error'); }
     finally { setAutoBusy(false); }
   };
+  // The whole record of this shipment as a PDF (logo, QR code, who used each document), for keeping offline.
+  const downloadFile = async () => {
+    setPdfBusy(true);
+    try {
+      const [{ buildShipmentFilePdf }, settlement, haulier] = await Promise.all([
+        import('../../utils/shipmentFilePdf'),                         // loaded only when needed
+        api.shipments.settlement(s.id),
+        s.truck_ownership === 'HIRED' ? api.shipments.haulier(s.id).catch(() => null) : Promise.resolve(null),
+      ]);
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const { doc, number } = await buildShipmentFilePdf(
+        { shipment: s, lines, deliveries, documents, history: audit, compliance, haulier, settlement }, { generatedBy: who });
+      doc.save(`Shipment_${s.reference}_${number}.pdf`);
+    } catch (err) {
+      console.error('Shipment file PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfBusy(false); }
+  };
   const BEFORE_LOAD = ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'];
   const onTheRoad = ['DISPATCHED', 'IN_TRANSIT', 'AT_BORDER', 'UNDER_CUSTOMS', 'CLEARED', 'ARRIVED'].includes(s.status);
   const autoNote = BEFORE_LOAD.includes(s.status) && !s.stock_issued
@@ -364,6 +384,10 @@ export default function ShipmentDetail() {
             <i className="bi bi-arrow-left"></i>
             Shipments
           </Link>
+          <button className="btn btn-secondary" onClick={downloadFile} disabled={pdfBusy} title="Download everything about this shipment as a PDF">
+            <i className="bi bi-file-earmark-pdf"></i>
+            {pdfBusy ? 'Preparing...' : 'Download file (PDF)'}
+          </button>
           {canEditShipment && (
             <button className="btn btn-secondary" onClick={() => setShowEdit(true)}>
               <i className="bi bi-pencil"></i>

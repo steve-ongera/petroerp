@@ -107,9 +107,10 @@ const statusPill = (s) => {
 const priorityPill = (p) => (p === 'URGENT' ? 'status-pill--danger' : p === 'HIGH' ? 'status-pill--warning' : 'status-pill--neutral');
 
 export default function Shipments() {
-  const { can } = useAuth();
+  const { can, user } = useAuth();
   const { companyParams, activeCompanyObj, notify } = useApp();
   const navigate = useNavigate();
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [rows, setRows] = useState([]);
   const [count, setCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -170,6 +171,30 @@ export default function Shipments() {
     catch (err) { notify(errorMessage(err), 'error'); }
   };
 
+  // Every shipment of the current filter (not just this page) as a PDF with the company logo and a QR code.
+  const downloadPdf = async () => {
+    setPdfBusy(true);
+    try {
+      const [{ buildShipmentListPdf }, all, money] = await Promise.all([
+        import('../../utils/shipmentListPdf'),
+        api.shipments.listAll({ ...filterParams(), ordering: '-id' }),
+        api.shipments.financialSummary(filterParams()).catch(() => ({ rows: [], totals: [] })),
+      ]);
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const filters = [search && `search "${search}"`, status && label(status), ownership && label(ownership), type && typeLabel(type),
+        priority && label(priority)].filter(Boolean).join(', ');
+      const { doc, number } = await buildShipmentListPdf({
+        shipments: all, company: activeCompanyObj || {}, filters,
+        fin: { rows: Object.fromEntries((money.rows || []).map((x) => [x.id, x])), totals: money.totals || [] },
+      }, { generatedBy: who });
+      doc.save(`Shipments_${number}.pdf`);
+    } catch (err) {
+      console.error('Shipment list PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfBusy(false); }
+  };
+
   const hasActiveFilters = !!(search || status || ownership || type || priority);
   const clearFilters = () => { setSearch(''); setStatus(''); setOwnership(''); setType(''); setPriority(''); };
   const typeLabel = (t) => (TYPES.find(([v]) => v === t) || [t, label(t)])[1];
@@ -191,6 +216,10 @@ export default function Shipments() {
           <button className="btn btn-secondary" onClick={downloadExcel}>
             <i className="bi bi-file-earmark-excel"></i>
             Excel
+          </button>
+          <button className="btn btn-secondary" onClick={downloadPdf} disabled={pdfBusy}>
+            <i className="bi bi-file-earmark-pdf"></i>
+            {pdfBusy ? 'Preparing...' : 'PDF'}
           </button>
           {can('shipments.edit') && (
             <button className="btn btn-primary" onClick={() => setCreating(true)}>
