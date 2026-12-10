@@ -1772,8 +1772,11 @@ def record_delivery(sh, user, *, delivered_quantity, delivery_date=None, is_fina
     sh = Shipment.objects.select_for_update().get(pk=sh.pk)
     if not sh.stock_issued:
         err('Shipment has not been dispatched.')
+    if sh.status in ('DISPATCHED', 'IN_TRANSIT'):
+        sh = _arrive(sh, user)                      # recording a delivery means the truck has arrived
     if sh.status != 'ARRIVED':
-        err('Deliveries are recorded once the shipment has ARRIVED at destination.')
+        err('Deliveries are recorded once the shipment has arrived at the destination '
+            f'(it is {sh.status.replace("_", " ")}; update its status first).')
     lines = list(sh.lines.all())
     loaded = sum((l.loaded_quantity for l in lines), D0)
     done = ShipmentDelivery.objects.filter(shipment=sh, status__in=('APPROVED', 'PENDING_APPROVAL')) \
@@ -1796,8 +1799,99 @@ def record_delivery(sh, user, *, delivered_quantity, delivery_date=None, is_fina
         notify_roles(sh.company, APPROVER_ROLES, f'Shipment variance {sh.reference}', f'{shortage} L short', 'WARNING')
     else:
         _post_delivery(d, user)
+        _deliver_if_complete(sh, user)
     audit(user, 'RECORD_DELIVERY', d, {'qty': qty, 'shortage': shortage})
     return d
+
+
+# ---- automatic status: nobody has to press "Update status" on the normal path
+def _arrive(sh, user):
+    if sh.status == 'DISPATCHED':
+        sh, _ = update_shipment_status(sh, 'IN_TRANSIT', user, comments='In transit (automatic)')
+    sh, _ = update_shipment_status(sh, 'ARRIVED', user, comments='Arrived (automatic: a delivery was recorded)')
+    return sh
+
+
+def _deliver_if_complete(sh, user):
+    """The last litres are confirmed (and no shortage is waiting for approval): the shipment is DELIVERED."""
+    sh = Shipment.objects.get(pk=sh.pk)
+    if sh.status != 'ARRIVED':
+        return sh
+    mine = ShipmentDelivery.objects.filter(shipment=sh)
+    if mine.filter(status='PENDING_APPROVAL').exists() or not mine.filter(status='APPROVED', is_final=True).exists():
+        return sh
+    sh, _ = update_shipment_status(sh, 'DELIVERED', user, comments='Delivered (automatic: final delivery confirmed)')
+    _run_autopilot(sh, user)                       # invoices, cost sheet ...: nothing else to press
+    return Shipment.objects.get(pk=sh.pk)
+
+
+def _run_autopilot(sh, user):
+    """Run the rest of the chain; whatever cannot be done yet is reported by the Run automation button, never raised."""
+    from . import shipment_auto
+    try:
+        with transaction.atomic():
+            return shipment_auto.advance(sh, user)
+    except Exception:                              # noqa: BLE001
+        return None
+
+
+def _approve_delivery(d, user):
+    _post_delivery(d, user)
+    _deliver_if_complete(d.shipment, user)
+
+
+def _make_ready(sh, user):
+    """An approved shipment is ready for loading straight away."""
+    sh = Shipment.objects.get(pk=sh.pk)
+    if sh.status == 'APPROVED':
+        update_shipment_status(sh, 'AWAITING_LOADING', user, comments='Ready for loading (automatic)')
+
+
+def _approved_shipment(sh, user):
+    """The approval of a shipment (by policy or automatically) starts the whole chain."""
+    _make_ready(sh, user)
+    _run_autopilot(sh, user)
+
+
+@transaction.atomic
+def confirm_loading(sh, user, lines=None, loading_date=None, dispatch=True):
+    """
+    One step for loading: records the loaded litres (the planned litres unless `lines` changes them), then marks the
+    shipment LOADED and, with dispatch=True, DISPATCHED and IN_TRANSIT. Everything or nothing: a failed check rolls
+    the whole step back and the shipment stays where it was.
+    lines: [{id, loaded_quantity?, tank?}] - tank is an instance, needed only when a line has no source tank yet.
+    """
+    sh = Shipment.objects.select_for_update().get(pk=sh.pk)
+    if sh.stock_issued:
+        err('This shipment has already been dispatched.')
+    if sh.status not in ('APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'):
+        err(f'{sh.reference} is {sh.status.replace("_", " ")}; loading can only be confirmed before it leaves.')
+    day = as_date(loading_date) if loading_date else timezone.localdate()
+    if sh.status == 'APPROVED':
+        sh, _ = update_shipment_status(sh, 'AWAITING_LOADING', user, comments='Ready for loading (automatic)')
+    if sh.status == 'AWAITING_LOADING':
+        sh, _ = update_shipment_status(sh, 'LOADING', user, comments='Loading confirmed')
+    if sh.status == 'LOADING':
+        given = {int(l['id']): l for l in (lines or [])}
+        payload = []
+        for ln in sh.lines.select_related('product'):
+            o = given.get(ln.id, {})
+            qty = o.get('loaded_quantity')
+            item = {'id': ln.id, 'loaded_quantity': ln.quantity if qty in (None, '') else qty}
+            if sh.supply_source == 'TANK':
+                tank = o.get('tank') or (None if ln.tank_id else sh.loading_tank)
+                if not (tank or ln.tank_id):
+                    err(f'Choose the source tank for {ln.product.name}.')
+                if tank:
+                    item['tank'] = tank
+            payload.append(item)
+        record_loading(sh, payload, user, day)
+        sh, _ = update_shipment_status(Shipment.objects.get(pk=sh.pk), 'LOADED', user, comments='Loaded (automatic)')
+    if dispatch and sh.status == 'LOADED':
+        sh, _ = update_shipment_status(sh, 'DISPATCHED', user, comments='Dispatched (automatic)')
+        sh, _ = update_shipment_status(sh, 'IN_TRANSIT', user, comments='In transit (automatic)')
+    audit(user, 'CONFIRM_LOADING', sh, {'dispatch': dispatch})
+    return Shipment.objects.get(pk=sh.pk)
 
 
 @transaction.atomic
@@ -1944,7 +2038,8 @@ def _approve_payment(p, user):
 APPROVAL_HOOKS = {
     'Payment': _approve_payment,
     'StockAdjustment': _approve_stock_adjustment,
-    'ShipmentDelivery': _post_delivery,
+    'ShipmentDelivery': _approve_delivery,
+    'Shipment': _approved_shipment,
 }
 
 

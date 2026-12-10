@@ -197,8 +197,16 @@ class ShipmentSerializer(_ShipmentBase):
         sh = super().create(vd)
         _apply_supply_source(sh)
         tank_stock.check_shipment_stock(sh)
+        user = self.context['request'].user
         if hire is not None:
-            shipment_haulier.plan_hire(sh, self.context['request'].user, hire, currency, trip_costs)
+            shipment_haulier.plan_hire(sh, user, hire, currency, trip_costs)
+        # Submit it at once: with no approval policy it is approved and ready for loading, with one it waits for approval.
+        try:
+            with transaction.atomic():
+                svc.submit_document(sh, user)         # with no policy this approves it and runs the whole chain
+        except DjangoValidationError:
+            pass                                      # stays a draft; the shipment page says why
+        sh.refresh_from_db()
         return sh
 
     @transaction.atomic
@@ -832,6 +840,12 @@ class LoadingLineIn(serializers.Serializer):
 class LoadingIn(serializers.Serializer):
     lines = LoadingLineIn(many=True)
     loading_date = serializers.DateField(required=False)
+
+
+class ConfirmLoadingIn(serializers.Serializer):
+    lines = LoadingLineIn(many=True, required=False)
+    loading_date = serializers.DateField(required=False)
+    dispatch = serializers.BooleanField(required=False, default=True)
 
 
 class TripDataIn(serializers.Serializer):

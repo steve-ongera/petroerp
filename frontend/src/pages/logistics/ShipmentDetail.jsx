@@ -219,6 +219,8 @@ export default function ShipmentDetail() {
   const [showTransition, setShowTransition] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
   const [showTank, setShowTank] = useState(false);
+  const [showLoad, setShowLoad] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
   const [directLoad, setDirectLoad] = useState(null);   // goods receipt the server made at dispatch
 
   // open the tab named in the link (?tab=delivery), used by the trip journey
@@ -303,6 +305,30 @@ export default function ShipmentDetail() {
     catch (err) { notify(errorMessage(err), 'error'); }
   };
 
+  // Everything that can be done by itself (load, dispatch, costs, invoices, close). Safe to press again at any time.
+  const runAutomation = async () => {
+    setAutoBusy(true);
+    try {
+      const r = await api.shipments.autopilot(s.id);
+      const issues = r.issues || [];
+      if (issues.length) notify(`${issues[0].message}${issues.length > 1 ? ` (and ${issues.length - 1} more)` : ''}`, 'error');
+      else if ((r.did || []).length) notify(`Done: ${r.did.join('; ')}.`, 'success');
+      else notify((r.waiting || [])[0]?.message || 'Nothing more to do right now.', 'info');
+      load();
+    } catch (err) { notify(errorMessage(err), 'error'); }
+    finally { setAutoBusy(false); }
+  };
+  const BEFORE_LOAD = ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'];
+  const onTheRoad = ['DISPATCHED', 'IN_TRANSIT', 'AT_BORDER', 'UNDER_CUSTOMS', 'CLEARED', 'ARRIVED'].includes(s.status);
+  const autoNote = BEFORE_LOAD.includes(s.status) && !s.stock_issued
+    ? 'Waiting to be loaded and dispatched. This happens by itself; press Run automation if it has not.'
+    : onTheRoad
+      ? 'On its way. The full litres are recorded as delivered by themselves; the status, invoices and costs follow.'
+      : s.status === 'DELIVERED'
+        ? 'Delivered. The invoices are posted by themselves; press Run automation to see anything that is blocking.'
+        : s.status === 'RECONCILIATION_PENDING'
+          ? 'Everything is done except payment. It closes by itself once every invoice is paid.' : '';
+
   const remove = async () => {
     if (!window.confirm(`Delete draft shipment ${s.reference}? This cannot be undone.`)) return;
     try {
@@ -356,10 +382,24 @@ export default function ShipmentDetail() {
               Change source tank
             </button>
           )}
-          {forwardTransitions.length > 0 && can('shipments.edit') && (
-            <button className="btn btn-primary" onClick={() => setShowTransition(true)}>
-              <i className="bi bi-arrow-repeat"></i>
-              Update status
+          {!['DRAFT', 'AWAITING_APPROVAL', 'CLOSED', 'CANCELLED'].includes(s.status) && can('shipments.edit') && (
+            <button className="btn btn-primary" onClick={runAutomation} disabled={autoBusy}>
+              <i className="bi bi-magic"></i>
+              {autoBusy ? 'Working...' : 'Run automation'}
+            </button>
+          )}
+          {!s.stock_issued && BEFORE_LOAD.includes(s.status) && can('shipments.edit') && (
+            <button className="btn btn-secondary" onClick={() => setShowLoad(true)}>
+              <i className="bi bi-truck"></i>
+              Load manually
+            </button>
+          )}
+          {/* Only the stops a person reports: border and customs. Everything else moves by itself. */}
+          {['DISPATCHED', 'IN_TRANSIT', 'AT_BORDER', 'UNDER_CUSTOMS', 'CLEARED'].includes(s.status)
+            && forwardTransitions.length > 0 && can('shipments.edit') && (
+            <button className="btn btn-secondary" onClick={() => setShowTransition(true)}>
+              <i className="bi bi-signpost-split"></i>
+              Border / customs update
             </button>
           )}
           {canCancel && (
@@ -382,6 +422,13 @@ export default function ShipmentDetail() {
           )}
         </div>
       </div>
+
+      {autoNote && !error && (
+        <div className="alert alert-info" role="status">
+          <i className="bi bi-magic" aria-hidden="true"></i>
+          <span style={{ flex: 1 }}>{autoNote}</span>
+        </div>
+      )}
 
       {error && (
         <div className="alert alert-danger" role="alert">
@@ -432,6 +479,15 @@ export default function ShipmentDetail() {
           onGoToLoading={() => { setShowTransition(false); setTab('loading'); }}
           onClose={() => setShowTransition(false)}
           onDone={() => { setShowTransition(false); notify('Status updated.', 'success'); load(); }}
+        />
+      )}
+
+      {showLoad && (
+        <ConfirmLoadingModal
+          shipment={s}
+          lines={lines}
+          onClose={() => setShowLoad(false)}
+          onDone={() => { setShowLoad(false); notify('Loaded and on its way.', 'success'); load(); }}
         />
       )}
 
@@ -1138,8 +1194,8 @@ function LoadingTab({ shipment, lines, onChanged, canEdit }) {
         <p className="text-muted-soft mb-0" style={{ fontSize: '0.8125rem' }}>
           {direct
             ? 'Enter the litres the supplier actually loaded on each line'
-            : 'Enter the litres actually loaded and the source tank on each line'}, then press Save loading. After that, use
-          Update status to mark the shipment as LOADED.
+            : 'Enter the litres actually loaded and the source tank on each line'}, then press Save loading. The shipment is
+          normally loaded by itself with the planned litres; use this only when the loaded litres differ.
         </p>
       </Body>
       <form onSubmit={save}>
@@ -2112,7 +2168,7 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
     <>
       <section className="page-card">
         <SectionHeader first icon="bi-clipboard2-check" title="Delivery Confirmation">
-          {canEdit && shipment.status === 'ARRIVED' && (
+          {canEdit && ['DISPATCHED', 'IN_TRANSIT', 'ARRIVED'].includes(shipment.status) && (
             <button className="btn btn-sm btn-primary" onClick={() => setShowNew(true)}>
               <i className="bi bi-plus-lg"></i> Record delivery
             </button>
@@ -2137,9 +2193,9 @@ function DeliveryTab({ shipment, order, deliveries, onChanged, canEdit }) {
               {pending ? ' and the variance awaiting approval is decided.' : '.'}
             </div>
           )}
-          {shipment.status !== 'ARRIVED' && !hasFinal && (
+          {!['DISPATCHED', 'IN_TRANSIT', 'ARRIVED'].includes(shipment.status) && !hasFinal && (
             <p className="text-muted-soft mt-2 mb-0" style={{ fontSize: '0.8125rem' }}>
-              Deliveries are recorded once the shipment has ARRIVED at the destination.
+              Deliveries are recorded once the shipment is on its way. Recording one marks it arrived, and the final one marks it delivered.
             </p>
           )}
         </Body>
@@ -2798,6 +2854,97 @@ function ActivityTab({ timeline, audit }) {
 /* ================================================================================================
  * Status transition modal
  * ============================================================================================== */
+/**
+ * One step for loading and dispatch. The loaded litres are filled in from the planned litres; change them only when the
+ * real load differs. A source tank is asked for only when a line has none. The status moves by itself:
+ * loaded, dispatched, in transit.
+ */
+function ConfirmLoadingModal({ shipment, lines, onClose, onDone }) {
+  const direct = shipment.supply_source === 'DIRECT';
+  const [tanks, setTanks] = useState([]);
+  const [rows, setRows] = useState(() => lines.map((l) => ({ id: l.id, planned: String(l.quantity), loaded: String(l.quantity), tank: '' })));
+  const [date, setDate] = useState(todayISO());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!direct) api.storageTanks.listAll({ company: shipment.company }).then(setTanks).catch(() => {});
+  }, [direct, shipment.company]);
+  const setRow = (i, k, v) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
+  const needsTank = (l) => !direct && !l.tank && !shipment.loading_tank;
+  const tankChoices = (l) => tanks.filter((x) => (!shipment.depot || String(x.depot) === String(shipment.depot))
+    && (!x.product || String(x.product) === String(l.product)));
+
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setError('');
+    try {
+      await api.shipments.confirmLoading(shipment.id, {
+        loading_date: date,
+        lines: rows.map((r, i) => ({
+          id: r.id,
+          ...(r.loaded !== r.planned ? { loaded_quantity: r.loaded } : {}),
+          ...(needsTank(lines[i]) && r.tank ? { tank: r.tank } : {}),
+        })),
+      });
+      onDone();
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Modal
+      show
+      onClose={onClose}
+      title="Confirm loaded and dispatch"
+      subtitle={shipment.reference}
+      icon="bi-truck"
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" type="submit" form="confirmLoadForm" disabled={busy}>
+            <i className="bi bi-check-lg"></i>
+            {busy ? 'Working...' : 'Confirm and dispatch'}
+          </button>
+        </>
+      }
+    >
+      <form id="confirmLoadForm" onSubmit={submit}>
+        <p className="text-muted-soft">
+          {direct ? 'The supplier loads the truck and it leaves.' : 'The fuel is issued from the tank and the truck leaves.'}
+          {' '}The status moves to loaded, dispatched and in transit by itself. Change a quantity only if the real load differs.
+        </p>
+        <div className="form-grid">
+          <Field label="Loading date" required>
+            <input type="date" className="form-control" value={date} max={todayISO()} onChange={(e) => setDate(e.target.value)} required />
+          </Field>
+        </div>
+        {lines.map((l, i) => (
+          <div className="form-grid mt-2" key={l.id}>
+            <Field label={`${l.product_label || l.product} loaded (L)`} required>
+              <input type="number" step="0.001" min="0.001" className="form-control num" value={rows[i].loaded}
+                     onChange={(e) => setRow(i, 'loaded', e.target.value)} required />
+            </Field>
+            {needsTank(l) ? (
+              <Field label="Source tank" required>
+                <select className="form-select" value={rows[i].tank} onChange={(e) => setRow(i, 'tank', e.target.value)} required>
+                  <option value="">{DASH}</option>
+                  {tankChoices(l).map((x) => <option key={x.id} value={x.id}>{x.code || x.name}</option>)}
+                </select>
+              </Field>
+            ) : (
+              <Field label="Source">
+                <div className="form-control" style={{ background: 'var(--bg-subtle, #f6f7f9)' }}>
+                  {direct ? 'Supplier' : (l.tank_label || 'Origin tank')}
+                </div>
+              </Field>
+            )}
+          </div>
+        ))}
+        {error && <div className="alert alert-danger mt-3 mb-0" role="alert">{error}</div>}
+      </form>
+    </Modal>
+  );
+}
+
 function TransitionModal({ shipment, lines = [], transitions, onGoToLoading, onClose, onDone }) {
   const [status, setStatus] = useState(transitions[0] || '');
   const [when, setWhen] = useState(new Date().toISOString().slice(0, 16));

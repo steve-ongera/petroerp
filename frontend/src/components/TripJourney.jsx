@@ -2,6 +2,11 @@
  * Trip journey: PO -> Sales order -> Shipment -> Load and move -> Deliver -> Invoices -> Post costs -> Close ->
  * Payments.
  *
+ * - Automatic: once the shipment is created the server loads it, dispatches it, posts the purchase order costs and
+ *   makes the draft invoices; the delivery moves the status on, posts the sales invoice and costs the trip; it closes
+ *   when everything is paid. Those steps only ask for something when the automation is stuck, and the bar's magic
+ *   wand button (Run automation) tries again and says what is blocking.
+ *
  * - There is no separate truck booking step: a hired truck is booked on the shipment's "Truck & Expenses" tab. While a
  *   hired shipment is not yet dispatched and has no approved booking, the "Load and move" step points there.
  * - "To do" button: everything still open on the trip (customer money to receive, supplier / haulier / expenses to pay,
@@ -33,7 +38,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import api from '../services/api';
+import api, { errorMessage } from '../services/api';
+import { useApp } from '../context/AppContext';
 import HandCoach, { coachIsOff, setCoachOff } from './HandCoach';
 
 const ROUTES = {
@@ -273,13 +279,19 @@ function buildSteps(d, remaining) {
       hint: bk?.status === 'AWAITING_APPROVAL' ? ['Approve']
         : [bk ? 'Submit booking' : 'Book a truck', tab('Truck & Expenses')],
     };
-  } else if (sh.status === 'LOADING' && !loadedQty) {
-    move = { to: shHref('loading'), msg: 'Record the litres loaded: Fill from allocated, then Save loading.', hint: ['Save loading', tab('Loading')] };
+  } else if (!sh.stock_issued && ['APPROVED', 'AWAITING_LOADING', 'LOADING', 'LOADED'].includes(sh.status)) {
+    move = {
+      to: shHref(),
+      msg: 'Loading and dispatch happen by themselves. If the truck has not moved, press Run automation: it says what is blocking.',
+      hint: ['Run automation'],
+    };
+  } else if (['AT_BORDER', 'UNDER_CUSTOMS'].includes(sh.status)) {
+    move = { to: shHref(), msg: 'Report the border or customs result with Border / customs update.', hint: ['Border / customs update'] };
   } else {
     move = {
       to: shHref(),
-      msg: `Status is ${pretty(sh.status)}. Press Update status to move the trip forward until it has arrived.`,
-      hint: ['Update status'],
+      msg: `${pretty(sh.status)}. The truck is on its way; the status moves by itself when the delivery is recorded.`,
+      hint: [],
     };
   }
   const s5 = { key: 'move', label: 'Load and move', done: !!sh && reached(sh.status, 'ARRIVED'), ...move };
@@ -288,10 +300,10 @@ function buildSteps(d, remaining) {
   const finalIn = deliveries.some((x) => x.is_final && x.status === 'APPROVED');
   const s6 = {
     key: 'deliver', label: 'Deliver', done: !!sh && reached(sh.status, 'DELIVERED'),
-    to: sh ? shHref(finalIn ? '' : 'delivery') : ROUTES.shipments,
-    msg: finalIn ? 'Delivery recorded. Press Update status and choose Delivered.'
-      : 'Record the delivery: received quantity, date and receiver.',
-    hint: finalIn ? ['Update status'] : ['Record delivery', tab('Delivery')],
+    to: sh ? shHref() : ROUTES.shipments,
+    msg: finalIn ? 'Delivery recorded. The shipment is marked Delivered by itself; press Run automation if it is not.'
+      : 'The full litres are recorded as delivered by themselves once the truck is dispatched. Press Run automation if that has not happened.',
+    hint: ['Run automation'],
   };
 
   /* 7 invoices */
@@ -307,11 +319,16 @@ function buildSteps(d, remaining) {
   ];
   const missing = docs.find((x) => !x.list.some((i) => POSTED.includes(i.status)));
   const draft = missing?.list.find((i) => i.status === 'DRAFT');
+  const salesDraft = !!draft && missing.name === 'sales invoice';
   const s7 = {
     key: 'invoices', label: 'Invoices', done: !!sh && !missing,
-    to: missing ? missing.to : ROUTES.salesInvoices,
-    msg: !missing ? '' : draft ? `Post the ${missing.name}. A draft does not count.` : `Create the ${missing.name} and post it.`,
-    hint: draft ? ['Post'] : ['Create invoice', 'Save', 'New invoice'],
+    to: !missing || !sh ? ROUTES.salesInvoices : draft && !salesDraft ? missing.to : shHref(),
+    msg: !missing ? ''
+      : salesDraft ? (finalIn ? 'The sales invoice is a draft. Press Run automation to post it (a credit limit may need approval).'
+        : 'The sales invoice is created and is posted by itself after the final delivery.')
+        : draft ? `The ${missing.name} is a draft and did not post. Press Run automation: it shows what is blocking.`
+          : `The ${missing.name} is created by itself once the truck is loaded. Press Run automation on the shipment.`,
+    hint: salesDraft || !draft ? ['Run automation'] : ['Post'],
   };
 
   /* 8 post the PO costs as expenses */
@@ -319,21 +336,20 @@ function buildSteps(d, remaining) {
   const unposted = expenses.filter((e) => !e.haulier_booking && !['POSTED', 'PAID', 'REJECTED'].includes(e.status));
   const s8 = {
     key: 'costs', label: 'Post costs', done: !!sh && !!fin && pending === 0 && unposted.length === 0,
-    to: pending > 0 || !sh ? (sh ? shHref('financial') : ROUTES.shipments) : `${ROUTES.expenses}?shipment=${sh.id}`,
-    msg: pending > 0 ? `Press Post ${pending} PO cost${pending !== 1 ? 's' : ''} as draft expenses.`
+    to: pending > 0 || !sh ? (sh ? shHref() : ROUTES.shipments) : `${ROUTES.expenses}?shipment=${sh.id}`,
+    msg: pending > 0 ? `${pending} purchase order cost${pending !== 1 ? 's are' : ' is'} posted by itself at dispatch. Press Run automation on the shipment.`
       : 'Approve and post the draft expenses so they reach the shipment costing.',
-    hint: pending > 0 ? [{ t: 'PO cost', sel: 'button' }, tab('Financial Summary')] : ['Post', 'Approve', 'Submit'],
+    hint: pending > 0 ? ['Run automation'] : ['Post', 'Approve', 'Submit'],
   };
 
   /* 9 cost sheet and close */
   const latest = sheets[0];
   const s9 = {
-    key: 'close', label: 'Close', done: sh?.status === 'CLOSED',
-    to: sh ? shHref(latest?.is_final ? '' : 'financial') : ROUTES.shipments,
-    msg: !latest ? 'Compute the cost sheet.' : !latest.is_final ? 'Finalise the cost sheet.'
-      : 'Update the status until the shipment is Closed.',
-    hint: !latest ? ['Compute first version', tab('Financial Summary')]
-      : !latest.is_final ? ['Finalise', tab('Financial Summary')] : ['Update status'],
+    key: 'close', label: 'Close', done: !!sh && reached(sh.status, 'RECONCILIATION_PENDING'),
+    to: sh ? shHref() : ROUTES.shipments,
+    msg: !latest || !latest.is_final ? 'The cost sheet is finalised by itself once every invoice is posted. Press Run automation to check.'
+      : 'Costed: everything is done except payment. The shipment closes by itself when every invoice is paid.',
+    hint: ['Run automation'],
   };
 
   /* 10 payments */
@@ -421,6 +437,8 @@ export function useJourney() {
 export default function TripJourney() {
   const { steps, current, currentIndex, data, ctx, remaining } = useJourney();
   const [todo, setTodo] = useState(false);         // the "To do" dropdown
+  const { notify } = useApp();
+  const [autoBusy, setAutoBusy] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const [tips, setTips] = useState(() => !coachIsOff());
@@ -564,6 +582,21 @@ export default function TripJourney() {
   const finished = currentIndex < 0 && !!data.shipment;
   const title = data.shipment ? data.shipment.reference : data.po ? data.po.reference : 'New trip';
 
+  // Runs everything that can be done by itself and says what is blocking when something is.
+  const runAutomation = async () => {
+    const sh = data.shipment;
+    if (!sh || autoBusy) return;
+    setAutoBusy(true);
+    try {
+      const r = await api.shipments.autopilot(sh.id);
+      const issues = r.issues || [];
+      if (issues.length) notify(`${issues[0].message}${issues.length > 1 ? ` (and ${issues.length - 1} more)` : ''}`, 'error');
+      else if ((r.did || []).length) notify(`Done: ${r.did.join('; ')}.`, 'success');
+      else notify((r.waiting || [])[0]?.message || 'Nothing more to do right now.', 'info');
+    } catch (err) { notify(errorMessage(err), 'error'); }
+    finally { setAutoBusy(false); window.dispatchEvent(new Event('journey:refresh')); }
+  };
+
   const endTrip = () => {
     if (!window.confirm('Stop following this trip?')) return;
     setEndedAt(location.pathname);
@@ -631,6 +664,13 @@ export default function TripJourney() {
                 <button type="button" className="btn btn-sm btn-secondary" onClick={() => { setAuto(null); setTodo((v) => !v); }}
                         aria-expanded={todo} title="What is still to be received, paid or finished">
                   To do ({remaining.length}) <i className={`bi ${todo ? 'bi-chevron-up' : 'bi-chevron-down'}`} aria-hidden="true"></i>
+                </button>
+              )}
+              {!!data.shipment && !['CLOSED', 'CANCELLED', 'DRAFT', 'AWAITING_APPROVAL'].includes(data.shipment.status) && (
+                <button type="button" className="btn btn-sm btn-secondary journey-icon-btn" onClick={runAutomation}
+                        disabled={autoBusy} title="Run automation: load, dispatch, post costs, make and post invoices, close"
+                        aria-label="Run automation">
+                  <i className={`bi ${autoBusy ? 'bi-hourglass-split' : 'bi-magic'}`}></i>
                 </button>
               )}
               {!ui.mini && (

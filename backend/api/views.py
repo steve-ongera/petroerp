@@ -1282,6 +1282,22 @@ class ShipmentViewSet(make_viewset(m.Shipment,
         sh = svc.record_loading(self.get_object(), [dict(l) for l in v['lines']], request.user, v.get('loading_date'))
         return Response({'loading_quantity': sh.loading_quantity})
 
+    @action(detail=True, methods=['post'], url_path='autopilot')
+    def autopilot(self, request, pk=None):
+        """Do everything that can be done by itself now (load, dispatch, costs, invoices, close) and say what is waiting."""
+        from . import shipment_auto
+        return Response(shipment_auto.advance(self.get_object(), request.user))
+
+    @action(detail=True, methods=['post'], url_path='confirm-loading')
+    def confirm_loading(self, request, pk=None):
+        """Load and dispatch in one step (the planned litres unless lines change them)."""
+        d = sz.ConfirmLoadingIn(data=request.data)
+        d.is_valid(raise_exception=True)
+        v = d.validated_data
+        sh = svc.confirm_loading(self.get_object(), request.user, [dict(l) for l in v.get('lines', [])],
+                                 v.get('loading_date'), v['dispatch'])
+        return Response({'status': sh.status, 'loading_quantity': sh.loading_quantity})
+
     @action(detail=True, methods=['post'], url_path='trip-data')
     def trip_data(self, request, pk=None):
         d = sz.TripDataIn(data=request.data)

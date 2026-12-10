@@ -452,6 +452,10 @@ const shipments = {
   updateStatus: (id, b) => post(`/shipments/${id}/update-status/`, toFormData(b)),
   /** body: { lines: [{ id, loaded_quantity, tank?, compartment? }], loading_date? } (status must be LOADING) */
   recordLoading: (id, b) => post(`/shipments/${id}/record-loading/`, b),
+  /** One step: loads the planned litres and dispatches. body: { lines?: [{ id, loaded_quantity?, tank? }], loading_date?, dispatch? } */
+  confirmLoading: (id, b = {}) => post(`/shipments/${id}/confirm-loading/`, b),
+  /** Runs everything that can be done by itself (load, dispatch, costs, invoices, close). -> { status, did: [], issues: [{ step, message }], waiting: [{ message }] } */
+  autopilot: (id) => post(`/shipments/${id}/autopilot/`, {}),
   /** params: { company, exclude_shipment? } -> [{ tank, code, depot, product, on_hand, committed, free, held_by }] */
   tankAvailability: (params) => get('/shipments/tank-availability/', params),
   /** Before dispatch only. body: { line, sources: [{ tank, quantity }], reason? } */
