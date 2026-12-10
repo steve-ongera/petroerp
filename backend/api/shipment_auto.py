@@ -21,6 +21,7 @@ Called from: shipment creation, the approval of a shipment, the confirmation of 
 "Run automation" button (POST /shipments/<id>/autopilot/).
 """
 from decimal import Decimal
+from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -28,6 +29,7 @@ from django.db.models import Sum
 
 from . import models as m
 from . import services as svc
+from . import shipment_haulier as haulier
 
 D0 = Decimal('0')
 
@@ -132,6 +134,43 @@ def _post_costs(sh, user, issues):
             issues.append({'step': 'costs', 'message': f'{e.reference}: {_text(ex)}'})
     made = m.Expense.objects.filter(shipment=sh).count() - before
     return f'{made} cost(s) created, {done} posted' if made or done else None
+
+
+# ------------------------------------------------------------------ trip costs of a hired truck
+_METHOD = {'CASH': 'CASH', 'PETTY': 'CASH', 'MPESA': 'MPESA', 'BANK': 'BANK'}
+
+
+def _post_trip_costs(sh, user, issues):
+    """
+    The trip costs entered when the shipment was created are posted as paid from the account chosen there. Each one
+    comes off the hire charge, so the haulier invoice is owed net of them: it can never be overpaid.
+    """
+    if sh.truck_ownership != 'HIRED' or not sh.stock_issued:
+        return None
+    plans = list(m.ShipmentTripCost.objects.filter(shipment=sh, expense__isnull=True)
+                 .select_related('category', 'bank_account'))
+    booking = _booking(sh)
+    if not plans or not booking:
+        return None
+    ctx = {'request': SimpleNamespace(user=user)}
+    done = 0
+    for pc in plans:
+        acct = pc.bank_account
+        if not acct:
+            issues.append({'step': 'trip costs', 'message': f'{pc.category.name}: no account to pay it from. Add it '
+                                                            'on the Truck & Expenses tab.'})
+            continue
+        try:
+            with transaction.atomic():
+                haulier.add_haulier_cost(sh, user, {
+                    'category': pc.category_id, 'expense_date': svc.today(), 'amount': pc.amount,
+                    'currency': booking.currency_id, 'payment_method': _METHOD.get(acct.account_type, 'BANK'),
+                    'bank_account': acct.id, 'plan': pc.id,
+                    'description': pc.description or f'{pc.category.name} (trip cost)'}, ctx)
+            done += 1
+        except Exception as ex:                                    # noqa: BLE001 - reported, never fatal
+            issues.append({'step': 'trip costs', 'message': f'{pc.category.name}: {_text(ex)}'})
+    return f'{done} trip cost(s) posted' if done else None
 
 
 # ------------------------------------------------------------------ 4. draft invoices
@@ -296,6 +335,7 @@ def advance(sh, user):
     step('ready', lambda: svc._make_ready(fresh(), user))
     step('load', lambda: _load(fresh(), user))
     if fresh().stock_issued:
+        step('trip costs', lambda: _post_trip_costs(fresh(), user, issues))   # before the haulier invoice is posted
         step('costs', lambda: _post_costs(fresh(), user, issues))
         step('invoices', lambda: [_sales_invoice(fresh(), user), _supplier_invoice(fresh(), user),
                                   _haulier_invoice(fresh(), user)])

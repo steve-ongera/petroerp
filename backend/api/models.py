@@ -1146,6 +1146,7 @@ class ShipmentTripCost(Stamped):
     amount = Money()
     description = Char(160)
     expense = OFK('Expense', editable=False)
+    bank_account = OFK('BankAccount', related_name='+')   # the cash / M-Pesa / bank account it is paid from
 
     class Meta:
         ordering = ['id']

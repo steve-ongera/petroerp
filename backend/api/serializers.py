@@ -177,9 +177,13 @@ class ShipmentSerializer(_ShipmentBase):
     hire_charge = serializers.DecimalField(max_digits=18, decimal_places=2, required=False, write_only=True)
     hire_currency = serializers.CharField(required=False, allow_blank=True, write_only=True)
     trip_costs = serializers.ListField(child=serializers.DictField(), required=False, write_only=True)
+    trip_cost_account = serializers.PrimaryKeyRelatedField(queryset=m.BankAccount.objects.all(), required=False,
+                                                           allow_null=True, write_only=True)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        if attrs.get('trip_costs') and not attrs.get('trip_cost_account'):
+            raise serializers.ValidationError({'trip_cost_account': 'Choose the account the trip costs are paid from.'})
         if attrs.get('hire_charge') is not None or attrs.get('trip_costs'):
             try:
                 shipment_haulier.check_hire_plan(attrs.get('hire_charge'), attrs.get('trip_costs'))
@@ -194,12 +198,13 @@ class ShipmentSerializer(_ShipmentBase):
         hire = vd.pop('hire_charge', None)
         currency = vd.pop('hire_currency', '') or None
         trip_costs = vd.pop('trip_costs', None)
+        account = vd.pop('trip_cost_account', None)
         sh = super().create(vd)
         _apply_supply_source(sh)
         tank_stock.check_shipment_stock(sh)
         user = self.context['request'].user
         if hire is not None:
-            shipment_haulier.plan_hire(sh, user, hire, currency, trip_costs)
+            shipment_haulier.plan_hire(sh, user, hire, currency, trip_costs, account)
         # Submit it at once: with no approval policy it is approved and ready for loading, with one it waits for approval.
         try:
             with transaction.atomic():
@@ -211,7 +216,7 @@ class ShipmentSerializer(_ShipmentBase):
 
     @transaction.atomic
     def update(self, instance, vd):
-        for k in ('hire_charge', 'hire_currency', 'trip_costs'):
+        for k in ('hire_charge', 'hire_currency', 'trip_costs', 'trip_cost_account'):
             vd.pop(k, None)                           # the hire plan is entered when the shipment is created
         sh = super().update(instance, vd)
         _apply_supply_source(sh)

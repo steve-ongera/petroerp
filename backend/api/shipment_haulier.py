@@ -294,7 +294,7 @@ def check_hire_plan(hire_charge, trip_costs):
 
 
 @transaction.atomic
-def plan_hire(shipment, user, hire_charge, currency, trip_costs):
+def plan_hire(shipment, user, hire_charge, currency, trip_costs, account=None):
     """
     A shipment created on a hired truck: make its transport booking (per trip, at the hire charge) and approve it
     when no approval policy applies, then keep the trip costs as a plan that comes off the hire charge.
@@ -303,6 +303,8 @@ def plan_hire(shipment, user, hire_charge, currency, trip_costs):
     if shipment.truck_ownership != 'HIRED' or not shipment.hired_truck_id or not shipment.transporter_id:
         err('Choose the hired truck before entering the hire charge.')
     check_hire_plan(hire_charge, trip_costs)
+    if trip_costs and not account:
+        err('Choose the account the trip costs are paid from.')
     truck, transporter = shipment.hired_truck, shipment.transporter
     check_truck(transporter, truck)
     check_booking(shipment, transporter, truck)
@@ -315,12 +317,18 @@ def plan_hire(shipment, user, hire_charge, currency, trip_costs):
         expected_delivery=shipment.expected_delivery.date() if shipment.expected_delivery else None)
     svc.prepare_booking(booking)
     m.TransportBooking.objects.filter(pk=booking.pk).update(total_charge=booking.total_charge)
+    if account:
+        if account.company_id != shipment.company_id or not account.is_active:
+            err('Choose an active account of this legal entity to pay the trip costs from.')
+        if account.currency_id != booking.currency_id:
+            err(f'The trip costs are paid in {booking.currency_id} (the hire currency), but {account.name} is an '
+                f'{account.currency_id} account. Choose a {booking.currency_id} account.')
     svc.audit(user, 'CREATE', booking)
     svc.submit_document(booking, user)
     for c in trip_costs or []:
         cat = m.ExpenseCategory.objects.get(pk=c['category'])
         if cat.cost_component == 'DRIVER':
             err(haulier.NO_DRIVER)
-        m.ShipmentTripCost.objects.create(shipment=shipment, category=cat, amount=q2(c['amount']),
+        m.ShipmentTripCost.objects.create(shipment=shipment, category=cat, amount=q2(c['amount']), bank_account=account,
                                           description=(c.get('description') or '')[:160], created_by=user)
     return booking
