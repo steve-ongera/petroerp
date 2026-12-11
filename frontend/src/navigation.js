@@ -49,6 +49,10 @@ const ASSETS       = allow(MD, KFM, DFM, AUD);
 const PAYROLL      = allow(MD, KFM, DFM, AUD);
 const GROUP        = allow(MD, KFM, DFM, AUD);
 const REPORTS      = allow(MD, KFM, DFM, ACC, PM, SM, FLM, LM, RO, AUD);
+// Report pages (the server also checks each report: these only decide who sees the sidebar link)
+const FIN_REPORTS  = FINANCE;                          // financial summary
+const AP_REPORTS   = allow(MD, KFM, DFM, ACC, CSH, AUD, PM);   // accounts payable
+const AR_REPORTS   = allow(MD, KFM, DFM, ACC, CSH, AUD, SM);   // receivables and sales
 const AI           = allow(MD, KFM, DFM, AUD);
 const AUDIT        = allow(MD, AUD);
 const USERS        = allow(MD, AUD);
@@ -146,9 +150,18 @@ const NAV = [
     { label: 'FX revaluation', path: '/group/fx',            roles: CLOSE_PERIOD, page: 'group/FxRevaluation' },
   ]},
 
-  { group: 'Intelligence', icon: ICON_KEYS.reports, items: [
-    { label: 'Reports',      path: '/reports', roles: REPORTS, page: 'reports/Reports' },
-    { label: 'AI assistant', path: '/ai',      roles: AI,      page: 'ai/Assistant' },
+  { group: 'Reports', icon: ICON_KEYS.reports, items: [
+    { label: 'Financial summary',   path: '/reports/financial', roles: FIN_REPORTS, page: 'reports/FinancialSummary' },
+    { label: 'Accounts payable',    path: '/reports/payables',  roles: AP_REPORTS,  page: 'reports/AccountsPayable' },
+    { label: 'Receivables and sales', path: '/reports/sales',   roles: AR_REPORTS,  page: 'reports/ReceivablesSales' },
+    { label: 'Haulier performance', path: '/reports/hauliers',  roles: REPORTS,     page: 'reports/HaulierPerformance' },
+    { label: 'Trip performance',    path: '/reports/trips',     roles: REPORTS,     page: 'reports/TripPerformance' },
+    { label: 'Expense analysis',    path: '/reports/expenses',  roles: REPORTS,     page: 'reports/ExpenseAnalysis' },
+    { label: 'All reports',         path: '/reports',           roles: REPORTS,     page: 'reports/Reports' },
+  ]},
+
+  { group: 'Intelligence', icon: ICON_KEYS.ai, items: [
+    { label: 'AI assistant', path: '/ai', roles: AI, page: 'ai/Assistant' },
   ]},
 
   { label: 'Approvals',     path: '/approvals',     icon: 'check', roles: null, page: 'admin/Approvals' },

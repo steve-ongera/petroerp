@@ -2311,7 +2311,8 @@ def _filters(request_params, user):
         ids = [i for i in ids if Company.objects.get(pk=i).country == p['country']]
     return {'company_ids': ids, 'date_from': as_date(p['date_from']) if p.get('date_from') else None,
             'date_to': as_date(p.get('date_to')) if p.get('date_to') else today(), 'product': p.get('product'),
-            'customer': p.get('customer'), 'shipment': p.get('shipment'), 'account': p.get('account'), 'user': user}
+            'customer': p.get('customer'), 'shipment': p.get('shipment'), 'account': p.get('account'), 'user': user,
+            'params': {k: v for k, v in p.items()}}   # extra pass-through filters (supplier, transporter, compare, days ...)
 
 
 def _fin_rows(f, types, cumulative=False, exclude_closing=False):
@@ -2514,7 +2515,7 @@ def _latest_sheets(f):
 
 
 def report_shipment_costing(f):
-    rows = [[s.shipment.reference, f'v{s.version}{" FINAL" if s.is_final else " prov."}', s.shipment.customer or '', s.shipment.product.name, s.loaded_litres, s.delivered_litres, s.purchase_cost, s.total_direct_expenses, s.total_shipment_cost, s.delivered_cost_per_litre, s.revenue, s.cogs, s.gross_profit, s.contribution, s.margin_pct] for s in _latest_sheets(f)]
+    rows = [[s.shipment.reference, f'v{s.version}{" FINAL" if s.is_final else " prov."}', str(s.shipment.customer) if s.shipment.customer_id else '', s.shipment.product.name, s.loaded_litres, s.delivered_litres, s.purchase_cost, s.total_direct_expenses, s.total_shipment_cost, s.delivered_cost_per_litre, s.revenue, s.cogs, s.gross_profit, s.contribution, s.margin_pct] for s in _latest_sheets(f)]
     return {'title': 'Shipment Costing', 'columns': ['Shipment', 'Version', 'Customer', 'Product', 'Loaded L', 'Delivered L', 'Purchase cost', 'Direct expenses', 'Total cost', 'Cost/L', 'Revenue', 'COGS', 'Gross profit', 'Contribution', 'Margin %'], 'rows': rows, 'summary': {'contribution': sum((r[13] for r in rows), D0)}}
 
 
@@ -3405,3 +3406,8 @@ def financial_summary_table(res):
     for t in res['totals']:
         rows.append(['TOTAL', '', '', '', '', '', '', '', '', '', '', t['currency'], t['revenue'], t['cost'], t['profit']])
     return 'Shipments money summary', cols, rows
+
+
+# Report pack (batch 1): financial summary, accounts payable, haulier, trip and expense analysis
+from . import report_pack as _report_pack  # noqa: E402
+_report_pack.register(REPORTS)

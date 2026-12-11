@@ -1,0 +1,1153 @@
+"""
+Report pack: ALL the new reports live in this one file.
+Financial summary, Accounts payable, Receivables and sales, Haulier performance, Trip performance, Expense analysis.
+
+Every report here returns {title, columns, rows, summary} like the older ones in services.py and is registered with
+register(REPORTS) at the bottom of services.py. All money is translated to ONE reporting currency (default USD, or
+?currency=XXX), so a user never sees the ledger currency (KES) unless they ask for it.
+
+Extra query parameters are read from f['params']: compare=previous|year, days, supplier, transporter, vehicle, driver,
+category, currency.
+"""
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from django.db.models import Q, Sum
+
+from . import models as m
+from . import services as svc
+
+D0 = Decimal('0')
+q2 = svc.q2
+
+
+# ----------------------------------------------------------------------------------------------------- helpers
+class _Fx:
+    """Functional -> reporting currency translation with a small cache (one rate lookup per entity and day)."""
+
+    def __init__(self, f):
+        self.ccy = (f.get('params') or {}).get('currency') or svc._rep_ccy()
+        self._co, self._cache = {}, {}
+
+    def company(self, cid):
+        if cid not in self._co:
+            self._co[cid] = m.Company.objects.get(pk=cid)
+        return self._co[cid]
+
+    def f(self, company_id, on):
+        on = svc.as_date(on)
+        k = (company_id, on)
+        if k not in self._cache:
+            co = self.company(company_id)
+            fc = co.functional_currency_id
+            if fc == self.ccy:
+                self._cache[k] = Decimal(1)
+            else:
+                # Prefer the stored USD->KES style rate and invert it at full precision, so USD figures do not drift by cents.
+                rates = m.ExchangeRate.objects.filter(from_currency_id=self.ccy, to_currency_id=fc)
+                r = rates.filter(rate_date__lte=on).order_by('-rate_date', '-id').first()
+                if r is None:                        # an old period from before the first stored rate: use the earliest one
+                    r = rates.order_by('rate_date', 'id').first()
+                self._cache[k] = (Decimal(1) / r.rate) if r and r.rate else svc._fx_factor(co, on, self.ccy)
+        return self._cache[k]
+
+    def fn(self, company_id, amount, on):            # amount already in the entity's functional currency
+        if not amount:
+            return D0                                # nothing to translate, so no rate is needed
+        return q2(Decimal(amount) * self.f(company_id, on))
+
+    def doc(self, d, amount, on):                    # amount in the document's own currency
+        if not amount:
+            return D0
+        if d.currency_id == self.ccy:
+            return q2(Decimal(amount))               # already in the reporting currency: no conversion, no rounding drift
+        return q2(Decimal(amount) * (d.exchange_rate or 1) * self.f(d.company_id, on))
+
+
+def _p(f):
+    return f.get('params') or {}
+
+
+def _period(f):
+    dt = f['date_to']
+    return (f['date_from'] or date(dt.year, 1, 1)), dt
+
+
+def _shift_year(d, n):
+    try:
+        return d.replace(year=d.year + n)
+    except ValueError:
+        return d.replace(year=d.year + n, day=28)
+
+
+def _prior(f, df, dt):
+    if _p(f).get('compare') == 'year':
+        return _shift_year(df, -1), _shift_year(dt, -1)
+    span = (dt - df).days + 1
+    return df - timedelta(days=span), df - timedelta(days=1)
+
+
+def _pct(part, whole):
+    return q2(Decimal(part) * 100 / Decimal(whole)) if whole else D0
+
+
+def _chg_pct(cur, prev):
+    return q2((cur - prev) * 100 / abs(prev)) if prev else ''
+
+
+def _day(v):
+    return v.date() if isinstance(v, datetime) else v
+
+
+def _days_between(a, b):
+    if not a or not b:
+        return None
+    return q2(Decimal((b - a).total_seconds()) / Decimal(86400))
+
+
+def _month(d):
+    return f'{d.year}-{d.month:02d}'
+
+
+def _months(df, dt):
+    y, mth, out = df.year, df.month, []
+    while (y, mth) <= (dt.year, dt.month):
+        out.append(f'{y}-{mth:02d}')
+        y, mth = (y + 1, 1) if mth == 12 else (y, mth + 1)
+    return out
+
+
+def _ccy_title(base, X):
+    return f'{base} ({X.ccy})'
+
+
+def _tally():
+    return defaultdict(lambda: D0)
+
+
+# ============================================================================================= 1. FINANCIAL SUMMARY
+def _pl_parts(f, df, dt, X):
+    rev, cogs, opex = _tally(), _tally(), _tally()
+    for a, (d, c) in svc._account_balances(f['company_ids'], df, dt, ('REVENUE', 'EXPENSE'), True).items():
+        if d == c:
+            continue
+        k = X.f(a.company_id, dt)
+        if a.account_type == 'REVENUE':
+            rev[a.name] += q2((c - d) * k)
+        elif a.subtype == 'COGS':
+            cogs[a.name] += q2((d - c) * k)
+        else:
+            opex[a.name] += q2((d - c) * k)
+    return rev, cogs, opex
+
+
+def _cmp_section(rows, title, cur, prev, total_label):
+    rows.append([title, '', '', '', '', ''])
+    for n in sorted(set(cur) | set(prev)):
+        c, p = cur.get(n, D0), prev.get(n, D0)
+        rows.append(['', n, c, p, c - p, _chg_pct(c, p)])
+    tc, tp = sum(cur.values(), D0), sum(prev.values(), D0)
+    rows.append([total_label, '', tc, tp, tc - tp, _chg_pct(tc, tp)])
+    return tc, tp
+
+
+def report_pl_comparison(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    pdf, pdt = _prior(f, df, dt)
+    r1, c1, o1 = _pl_parts(f, df, dt, X)
+    r0, c0, o0 = _pl_parts(f, pdf, pdt, X)
+    rows = []
+    rc, rp = _cmp_section(rows, 'REVENUE', r1, r0, 'Total revenue')
+    cc, cp = _cmp_section(rows, 'COST OF SALES', c1, c0, 'Total cost of sales')
+    rows.append(['Gross profit', '', rc - cc, rp - cp, (rc - cc) - (rp - cp), _chg_pct(rc - cc, rp - cp)])
+    oc, op = _cmp_section(rows, 'OPERATING & FINANCE EXPENSES', o1, o0, 'Total expenses')
+    net_c, net_p = rc - cc - oc, rp - cp - op
+    rows.append(['NET PROFIT / (LOSS)', '', net_c, net_p, net_c - net_p, _chg_pct(net_c, net_p)])
+    return {'title': _ccy_title('Profit and Loss: Period Comparison', X),
+            'columns': ['Section', 'Account', f'{df} to {dt}', f'{pdf} to {pdt}', 'Change', 'Change %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'revenue': rc, 'previous_revenue': rp, 'gross_profit': rc - cc, 'net_profit': net_c,
+                        'previous_net_profit': net_p, 'margin_pct': _pct(net_c, rc), 'previous_margin_pct': _pct(net_p, rp),
+                        'period': f'{df} to {dt}', 'previous_period': f'{pdf} to {pdt}'}}
+
+
+def _bs_parts(f, on, X):
+    sec = {'ASSET': _tally(), 'LIABILITY': _tally(), 'EQUITY': _tally()}
+    earnings = D0
+    for a, (d, c) in svc._account_balances(f['company_ids'], None, on, None, False).items():
+        k = X.f(a.company_id, on)
+        if a.account_type in sec and d != c:
+            sec[a.account_type][a.name] += q2(((d - c) if a.account_type == 'ASSET' else (c - d)) * k)
+        elif a.account_type in ('REVENUE', 'EXPENSE'):
+            earnings += q2((c - d) * k)
+    sec['EQUITY']['Current period earnings (unclosed)'] += earnings
+    return sec
+
+
+def report_balance_comparison(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    _, pdt = _prior(f, df, dt)
+    cur, prev = _bs_parts(f, dt, X), _bs_parts(f, pdt, X)
+    rows, tot = [], {}
+    for t, label in (('ASSET', 'Assets'), ('LIABILITY', 'Liabilities'), ('EQUITY', 'Equity')):
+        tot[t] = _cmp_section(rows, label.upper(), cur[t], prev[t], f'Total {label.lower()}')
+    return {'title': _ccy_title('Balance Sheet: Comparison', X),
+            'columns': ['Section', 'Account', f'As at {dt}', f'As at {pdt}', 'Change', 'Change %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'assets': tot['ASSET'][0], 'liabilities': tot['LIABILITY'][0], 'equity': tot['EQUITY'][0],
+                        'previous_assets': tot['ASSET'][1], 'previous_liabilities': tot['LIABILITY'][1],
+                        'previous_equity': tot['EQUITY'][1],
+                        'balanced': tot['ASSET'][0] == tot['LIABILITY'][0] + tot['EQUITY'][0]}}
+
+
+def _open_docs(f, X, as_of):
+    """Open receivables ('in') and payables ('out'): (due_date, amount in reporting currency, party, kind)."""
+    ids, out = f['company_ids'], []
+    for i in m.SalesInvoice.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID')).select_related('customer'):
+        out.append((i.due_date or i.invoice_date, X.doc(i, i.outstanding, as_of), i.customer.name, 'in'))
+    carried = m.TransporterInvoice.objects.exclude(expense=None).values_list('expense_id', flat=True)
+    for M, who in ((m.PurchaseInvoice, 'supplier'), (m.TransporterInvoice, 'transporter')):
+        for i in M.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID')).select_related(who):
+            out.append((i.due_date or i.invoice_date, X.doc(i, i.outstanding, as_of), getattr(i, who).name, 'out'))
+    for e in m.Expense.objects.filter(company_id__in=ids, status='POSTED', payment_method='CREDIT').exclude(pk__in=carried):
+        out.append((e.expense_date, X.doc(e, e.outstanding, as_of), e.payee or 'Expense payee', 'out'))
+    return out
+
+
+def report_cash_flow_forecast(f):
+    X = _Fx(f)
+    start = svc.today()
+    days = max(7, min(int(_p(f).get('days') or 90), 365))
+    nb = -(-days // 7)
+    opening = D0
+    for cid in f['company_ids']:
+        co = X.company(cid)
+        opening += sum((X.fn(cid, svc._gl_net(co, s, start), start) for s in ('CASH', 'BANK', 'MPESA', 'PETTY')), D0)
+    buckets = [[D0, D0] for _ in range(nb + 1)]            # 0 = overdue / due now
+    for due, amt, _, kind in _open_docs(f, X, start):
+        due = _day(due)
+        idx = 0 if due is None or due <= start else (due - start).days // 7 + 1
+        if idx > nb:
+            continue
+        buckets[idx][0 if kind == 'in' else 1] += amt
+    rows, cash = [['Opening cash', '', '', D0, D0, D0, opening]], opening
+    for i, (cin, cout) in enumerate(buckets):
+        cash += cin - cout
+        if i == 0:
+            rows.append(['Overdue / due now', '', start, cin, cout, cin - cout, cash])
+        else:
+            a = start + timedelta(days=(i - 1) * 7 + 1)
+            rows.append([f'Week {i}', a, a + timedelta(days=6), cin, cout, cin - cout, cash])
+    tin, tout = sum((b[0] for b in buckets), D0), sum((b[1] for b in buckets), D0)
+    return {'title': _ccy_title(f'Cash Flow Forecast: next {days} days', X),
+            'columns': ['Period', 'From', 'To', 'Collections', 'Payments', 'Net', 'Closing cash'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'opening_cash': opening, 'expected_collections': tin, 'expected_payments': tout,
+                        'projected_cash': opening + tin - tout, 'lowest_cash': min((r[6] for r in rows[1:]), default=opening),
+                        'basis': 'Open invoices and credit expenses by due date. No new sales or purchases are assumed.'}}
+
+
+def report_fx_realized(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.PaymentAllocation.objects.filter(payment__company_id__in=f['company_ids'], payment__status='POSTED',
+                                            payment__payment_date__gte=df, payment__payment_date__lte=dt) \
+        .exclude(fx_gain_loss=0).select_related('payment__customer', 'payment__supplier', 'payment__transporter', 'sales_invoice',
+                                                 'purchase_invoice', 'transporter_invoice', 'expense').order_by('payment__payment_date')
+    rows, gain, loss = [], D0, D0
+    for a in qs:
+        p = a.payment
+        v = X.fn(p.company_id, a.fx_gain_loss, p.payment_date)
+        party = p.customer or p.supplier or p.transporter
+        doc = a.sales_invoice or a.purchase_invoice or a.transporter_invoice or a.expense
+        rows.append([p.payment_date, p.reference, party.name if party else (p.payee or ''), doc.reference if doc else '',
+                     p.currency_id or '', v])
+        if v > 0:
+            gain += v
+        else:
+            loss += v
+    return {'title': _ccy_title('Realised Exchange Gain / (Loss)', X),
+            'columns': ['Date', 'Payment', 'Party', 'Document', 'Currency', 'Gain / (loss)'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'gains': gain, 'losses': loss, 'net': gain + loss, 'count': len(rows)}}
+
+
+def report_fx_unrealized(f):
+    X = _Fx(f)
+    on = f['date_to']
+    rows, total = [], D0
+    for cid in f['company_ids']:
+        co = X.company(cid)
+        res = svc.revalue_foreign_balances(co, on, f['user'], post=False)
+        for typ, ref, ccy, outstanding, booked, closing, gl in res['rows']:
+            v = X.fn(cid, gl, on)
+            total += v
+            rows.append([co.code, 'Receivable' if typ == 'AR' else 'Payable', ref, ccy, outstanding, booked, closing, v])
+    return {'title': _ccy_title(f'Unrealised Exchange Gain / (Loss) at {on}', X),
+            'columns': ['Entity', 'Type', 'Document', 'Currency', 'Outstanding', 'Booked rate', 'Closing rate', 'Gain / (loss)'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'net': total, 'count': len(rows)}}
+
+
+# ============================================================================================= 2. ACCOUNTS PAYABLE
+def _payables(f, X):
+    """Every open bill we owe, in reporting currency. Mirrors the AP aging rules."""
+    p, as_of, ids = _p(f), f['date_to'], f['company_ids']
+    only_sup, only_tr = p.get('supplier'), p.get('transporter')
+    out = []
+
+    def add(kind, party, d, ref, vref, bdate, due, shipment=''):
+        o = X.doc(d, d.outstanding, as_of)
+        if o == 0:
+            return
+        due_d = _day(due)
+        out.append({'kind': kind, 'party': party, 'ref': ref, 'vref': vref, 'date': bdate, 'due': due_d,
+                    'late': max((as_of - due_d).days, 0) if due_d else 0,
+                    'total': X.doc(d, d.total, as_of), 'paid': X.doc(d, getattr(d, 'amount_paid', D0), as_of), 'out': o,
+                    'status': d.status, 'shipment': shipment})
+
+    if not only_tr:
+        qs = m.PurchaseInvoice.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID')).select_related('supplier')
+        if only_sup:
+            qs = qs.filter(supplier_id=only_sup)
+        for i in qs:
+            add('Supplier', i.supplier.name, i, i.reference, i.supplier_invoice_no, i.invoice_date, i.due_date or i.invoice_date)
+    if not only_sup:
+        qs = m.TransporterInvoice.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID')) \
+            .select_related('transporter', 'booking__shipment')
+        if only_tr:
+            qs = qs.filter(transporter_id=only_tr)
+        for i in qs:
+            sh = i.booking.shipment.reference if i.booking_id and i.booking.shipment_id else ''
+            add('Haulier', i.transporter.name, i, i.reference, i.invoice_no, i.invoice_date, i.due_date or i.invoice_date, sh)
+        if not only_tr:
+            carried = m.TransporterInvoice.objects.exclude(expense=None).values_list('expense_id', flat=True)
+            for e in m.Expense.objects.filter(company_id__in=ids, status='POSTED', payment_method='CREDIT').exclude(pk__in=carried) \
+                    .select_related('shipment', 'category'):
+                add('Other payee', e.payee or e.category.name, e, e.reference, e.receipt_no, e.expense_date, e.expense_date,
+                    e.shipment.reference if e.shipment_id else '')
+    return out
+
+
+def report_vendor_balances(f):
+    X = _Fx(f)
+    g = defaultdict(lambda: {'n': 0, 'out': D0, 'late_amt': D0, 'max': 0})
+    for r in _payables(f, X):
+        a = g[(r['party'], r['kind'])]
+        a['n'] += 1
+        a['out'] += r['out']
+        if r['late'] > 0:
+            a['late_amt'] += r['out']
+        a['max'] = max(a['max'], r['late'])
+    total = sum((a['out'] for a in g.values()), D0)
+    late = sum((a['late_amt'] for a in g.values()), D0)
+    rows = [[k[0], k[1], a['n'], a['out'], a['late_amt'], a['max'], _pct(a['out'], total)]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['out'])]
+    if rows:
+        rows.append(['TOTAL', '', sum(r[2] for r in rows), total, late, max(r[5] for r in rows), Decimal(100)])
+    return {'title': _ccy_title(f'Vendor Balances as at {f["date_to"]}', X),
+            'columns': ['Vendor', 'Type', 'Open bills', 'Outstanding', 'Overdue amount', 'Oldest (days overdue)', 'Share %'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'outstanding': total, 'overdue': late, 'vendors': len(g),
+                                      'overdue_pct': _pct(late, total)}}
+
+
+def report_unpaid_bills(f):
+    X = _Fx(f)
+    docs = sorted(_payables(f, X), key=lambda r: (-r['late'], r['party']))
+    rows = [[r['party'], r['kind'], r['ref'], r['vref'], r['shipment'], r['date'], r['due'], r['late'], r['total'], r['paid'],
+             r['out'], r['status']] for r in docs]
+    tot = sum((r['out'] for r in docs), D0)
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', '', '', sum((r['total'] for r in docs), D0), sum((r['paid'] for r in docs), D0), tot, ''])
+    return {'title': _ccy_title(f'Unpaid Bills as at {f["date_to"]}', X),
+            'columns': ['Vendor', 'Type', 'Our ref', 'Vendor invoice no', 'Shipment', 'Bill date', 'Due date', 'Days overdue',
+                        'Total', 'Paid', 'Outstanding', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'outstanding': tot, 'bills': len(docs),
+                                      'overdue': sum((r['out'] for r in docs if r['late'] > 0), D0)}}
+
+
+def report_ap_aging_detail(f):
+    X = _Fx(f)
+    rows, tot = [], [D0] * 5
+    for r in sorted(_payables(f, X), key=lambda r: (r['party'], r['due'] or date.min)):
+        b = 0 if r['late'] <= 0 else 1 if r['late'] <= 30 else 2 if r['late'] <= 60 else 3 if r['late'] <= 90 else 4
+        cells = [D0] * 5
+        cells[b] = r['out']
+        tot[b] += r['out']
+        rows.append([r['party'], r['ref'], r['vref'], r['due'], r['late'], *cells, r['out']])
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', *tot, sum(tot, D0)])
+    return {'title': _ccy_title(f'Accounts Payable Aging Detail as at {f["date_to"]}', X),
+            'columns': ['Vendor', 'Our ref', 'Vendor invoice no', 'Due date', 'Days overdue', 'Current', '1-30', '31-60', '61-90', '90+', 'Total'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'total': sum(tot, D0), 'current': tot[0], 'over_30': sum(tot[2:], D0),
+                                      'over_90': tot[4]}}
+
+
+def report_purchases_by_vendor(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    p, ids = _p(f), f['company_ids']
+    g = defaultdict(lambda: {'n': 0, 'total': D0, 'paid': D0, 'out': D0})
+    for M, who, kind in ((m.PurchaseInvoice, 'supplier', 'Supplier'), (m.TransporterInvoice, 'transporter', 'Haulier')):
+        if (kind == 'Haulier' and p.get('supplier')) or (kind == 'Supplier' and p.get('transporter')):
+            continue
+        qs = M.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID', 'PAID'),
+                              invoice_date__gte=df, invoice_date__lte=dt).select_related(who)
+        if p.get(who):
+            qs = qs.filter(**{f'{who}_id': p[who]})
+        for i in qs:
+            a = g[(getattr(i, who).name, kind)]
+            a['n'] += 1
+            a['total'] += X.doc(i, i.total, i.invoice_date)
+            a['paid'] += X.doc(i, i.amount_paid, i.invoice_date)
+            a['out'] += X.doc(i, i.outstanding, i.invoice_date)
+    total = sum((a['total'] for a in g.values()), D0)
+    rows = [[k[0], k[1], a['n'], a['total'], a['paid'], a['out'], _pct(a['total'], total), q2(a['total'] / a['n'])]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['total'])]
+    if rows:
+        n = sum(r[2] for r in rows)
+        rows.append(['TOTAL', '', n, total, sum((r[4] for r in rows), D0), sum((r[5] for r in rows), D0), Decimal(100), q2(total / n)])
+    return {'title': _ccy_title(f'Purchases by Vendor, {df} to {dt}', X),
+            'columns': ['Vendor', 'Type', 'Bills', 'Total billed', 'Paid', 'Outstanding', 'Share %', 'Average bill'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'total': total, 'vendors': len(g), 'bills': sum(a['n'] for a in g.values())}}
+
+
+def report_purchases_by_product(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.PurchaseInvoiceLine.objects.filter(invoice__company_id__in=f['company_ids'], invoice__status__in=('POSTED', 'PART_PAID', 'PAID'),
+                                              invoice__invoice_date__gte=df, invoice__invoice_date__lte=dt) \
+        .select_related('invoice', 'product')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    if _p(f).get('supplier'):
+        qs = qs.filter(invoice__supplier_id=_p(f)['supplier'])
+    g = defaultdict(lambda: {'litres': D0, 'spend': D0, 'bills': set(), 'sup': set()})
+    for l in qs:
+        a = g[l.product.name]
+        a['litres'] += l.quantity
+        a['spend'] += X.doc(l.invoice, l.line_total, l.invoice.invoice_date)
+        a['bills'].add(l.invoice_id)
+        a['sup'].add(l.invoice.supplier_id)
+    total = sum((a['spend'] for a in g.values()), D0)
+    rows = [[k, a['litres'], a['spend'], q2(a['spend'] / a['litres']) if a['litres'] else D0, len(a['bills']), len(a['sup']),
+             _pct(a['spend'], total)] for k, a in sorted(g.items(), key=lambda x: -x[1]['spend'])]
+    return {'title': _ccy_title(f'Purchases by Product, {df} to {dt}', X),
+            'columns': ['Product', 'Litres', 'Spend', 'Average cost per litre', 'Bills', 'Suppliers', 'Share %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'spend': total, 'litres': sum((a['litres'] for a in g.values()), D0)}}
+
+
+def _po_lines(f):
+    qs = m.PurchaseOrderLine.objects.filter(order__company_id__in=f['company_ids']).select_related('order__supplier', 'product')
+    if _p(f).get('supplier'):
+        qs = qs.filter(order__supplier_id=_p(f)['supplier'])
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    return qs
+
+
+def report_open_purchase_orders(f):
+    X = _Fx(f)
+    as_of = f['date_to']
+    g = {}
+    for l in _po_lines(f).filter(order__status__in=('APPROVED', 'PARTIALLY_RECEIVED')):
+        o = l.order
+        a = g.setdefault(o.id, {'o': o, 'prod': set(), 'ord': D0, 'rec': D0, 'val': D0, 'open_val': D0})
+        open_q = max(l.quantity - l.received_quantity, D0)
+        a['prod'].add(l.product.name)
+        a['ord'] += l.quantity
+        a['rec'] += l.received_quantity
+        a['val'] += X.doc(o, l.line_total, o.order_date)
+        a['open_val'] += X.doc(o, open_q * l.unit_price, o.order_date)
+    rows = []
+    for a in sorted(g.values(), key=lambda a: a['o'].order_date):
+        o = a['o']
+        rows.append([o.reference, o.supplier.name, o.order_date, ', '.join(sorted(a['prod'])), a['ord'], a['rec'],
+                     max(a['ord'] - a['rec'], D0), a['val'], a['open_val'], (as_of - o.order_date).days, o.status])
+    return {'title': _ccy_title('Open Purchase Orders', X),
+            'columns': ['PO', 'Supplier', 'Order date', 'Product', 'Ordered L', 'Received L', 'Open L', 'Order value', 'Open value',
+                        'Days open', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'orders': len(rows), 'open_value': sum((r[8] for r in rows), D0),
+                                      'open_litres': sum((r[6] for r in rows), D0)}}
+
+
+def report_po_vs_actual(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = {}
+    for l in _po_lines(f).filter(order__order_date__gte=df, order__order_date__lte=dt).exclude(order__status__in=('DRAFT', 'CANCELLED')):
+        o = l.order
+        a = g.setdefault(o.id, {'o': o, 'ord': D0, 'rec': D0, 'val': D0, 'inv_q': D0, 'inv_v': D0})
+        a['ord'] += l.quantity
+        a['rec'] += l.received_quantity
+        a['val'] += X.doc(o, l.line_total, o.order_date)
+    for l in m.PurchaseInvoiceLine.objects.filter(po_line__order_id__in=list(g), invoice__status__in=('POSTED', 'PART_PAID', 'PAID')) \
+            .select_related('invoice', 'po_line'):
+        a = g[l.po_line.order_id]
+        a['inv_q'] += l.quantity
+        a['inv_v'] += X.doc(l.invoice, l.line_total, l.invoice.invoice_date)
+    rows = []
+    for a in sorted(g.values(), key=lambda a: a['o'].order_date):
+        o = a['o']
+        billed = bool(a['inv_q'])
+        var = a['inv_v'] - a['val'] if billed else D0
+        rows.append([o.reference, o.supplier.name, o.order_date, a['ord'], a['rec'], a['inv_q'], a['val'], a['inv_v'], var,
+                     _chg_pct(a['inv_v'], a['val']) if billed and a['val'] else '', o.status])
+    billed_rows = [r for r in rows if r[5]]
+    return {'title': _ccy_title(f'Purchase Orders vs Actual Invoiced, {df} to {dt}', X),
+            'columns': ['PO', 'Supplier', 'Order date', 'Ordered L', 'Received L', 'Invoiced L', 'PO value', 'Invoiced value', 'Variance',
+                        'Variance %', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'orders': len(rows), 'po_value': sum((r[6] for r in rows), D0),
+                                      'invoiced': sum((r[7] for r in rows), D0), 'billed_orders': len(billed_rows),
+                                      'variance': sum((r[8] for r in billed_rows), D0)}}
+
+
+# ============================================================================================= trips (shared)
+_NOT_TRIPS = ('DRAFT', 'AWAITING_APPROVAL', 'REJECTED', 'CANCELLED')
+
+
+def _trips(f, df, dt):
+    p = _p(f)
+    qs = m.Shipment.objects.filter(company_id__in=f['company_ids']).exclude(status__in=_NOT_TRIPS) \
+        .filter(Q(loading_date__gte=df, loading_date__lte=dt) |
+                Q(loading_date__isnull=True, created_at__date__gte=df, created_at__date__lte=dt)) \
+        .select_related('customer', 'product', 'vehicle', 'hired_truck', 'driver', 'transporter').order_by('-loading_date', '-id')
+    for key, field in (('customer', 'customer_id'), ('product', 'product_id'), ('shipment', 'id')):
+        if f.get(key):
+            qs = qs.filter(**{field: f[key]})
+    for key in ('transporter', 'driver', 'vehicle'):
+        if p.get(key):
+            qs = qs.filter(**{f'{key}_id': p[key]})
+    return list(qs)
+
+
+def _trip_facts(ships):
+    ids = [s.id for s in ships]
+    dl = {r['shipment_id']: r for r in m.ShipmentDelivery.objects.filter(shipment_id__in=ids, status='APPROVED')
+          .values('shipment_id').annotate(q=Sum('delivered_quantity'), sh=Sum('shortage_litres'))}
+    sheets = {}
+    for s in m.ShipmentCostSheet.objects.filter(shipment_id__in=ids).order_by('shipment_id', 'version'):
+        sheets[s.shipment_id] = s                      # the highest version wins
+    return dl, sheets
+
+
+def _trip_row(s, dl, sheets, X):
+    d, cs = dl.get(s.id) or {}, sheets.get(s.id)
+    on = s.loading_date or _day(s.created_at)
+    rev = X.fn(s.company_id, cs.revenue, on) if cs else D0
+    profit = X.fn(s.company_id, cs.contribution, on) if cs else D0
+    loaded, delivered, short = s.loading_quantity or D0, d.get('q') or D0, d.get('sh') or D0
+    cost = rev - profit
+    ontime = ('Yes' if s.actual_delivery <= s.expected_delivery else 'No') if (s.actual_delivery and s.expected_delivery) else ''
+    if s.truck_ownership == 'HIRED' and s.hired_truck_id:
+        truck = f'{s.hired_truck.registration_number} ({s.transporter.name})' if s.transporter_id else s.hired_truck.registration_number
+        driver = (s.driver.full_name if s.driver_id else s.hired_truck.driver_name) or 'Unassigned'
+    else:
+        truck = s.vehicle.registration_number if s.vehicle_id else ''
+        driver = s.driver.full_name if s.driver_id else 'Unassigned'
+    return {'s': s, 'on': on, 'truck': truck, 'driver': driver, 'transit': _days_between(s.dispatched_at, s.actual_delivery),
+            'ontime': ontime, 'loaded': loaded, 'delivered': delivered, 'short': short, 'short_pct': _pct(short, loaded),
+            'rev': rev, 'cost': cost, 'profit': profit, 'margin': _pct(profit, rev),
+            'cpl': q2(cost / delivered) if delivered else D0}
+
+
+def _acc(a, r):
+    """Add one trip's numbers to a running tally."""
+    a['n'] += 1
+    for k in ('rev', 'cost', 'profit', 'delivered', 'short', 'loaded'):
+        a[k] += r[k]
+    if r['transit'] is not None:
+        a['tn'] += 1
+        a['td'] += r['transit']
+    if r['ontime']:
+        a['on_n'] += 1
+        if r['ontime'] == 'Yes':
+            a['on_y'] += 1
+
+
+def report_trip_performance(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    ships = _trips(f, df, dt)
+    dl, sheets = _trip_facts(ships)
+    rows, t = [], _tally()
+    for s in ships:
+        r = _trip_row(s, dl, sheets, X)
+        rows.append([s.reference, r['on'], s.customer.name if s.customer_id else '', s.product.name, r['truck'], r['driver'],
+                     f'{s.origin or "-"} to {s.destination or "-"}', s.distance_km or D0,
+                     r['transit'] if r['transit'] is not None else '', r['ontime'], r['loaded'], r['delivered'], r['short_pct'],
+                     r['rev'], r['cost'], r['profit'], r['margin'], r['cpl'], s.status])
+        for k in ('rev', 'cost', 'profit', 'delivered', 'short', 'loaded'):
+            t[k] += r[k]
+    return {'title': _ccy_title(f'Trip Performance, {df} to {dt}', X),
+            'columns': ['Shipment', 'Loading date', 'Customer', 'Product', 'Truck', 'Driver', 'Route', 'Distance km', 'Transit days',
+                        'On time', 'Loaded L', 'Delivered L', 'Shortage %', 'Revenue', 'Total cost', 'Profit', 'Margin %',
+                        'Cost per L', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'trips': len(rows), 'revenue': t['rev'], 'cost': t['cost'], 'profit': t['profit'],
+                                      'margin_pct': _pct(t['profit'], t['rev']), 'delivered_litres': t['delivered'],
+                                      'shortage_pct': _pct(t['short'], t['loaded'])}}
+
+
+def report_trip_trend(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    ships = _trips(f, df, dt)
+    dl, sheets = _trip_facts(ships)
+    g = {k: _tally() for k in _months(df, dt)}
+    for s in ships:
+        r = _trip_row(s, dl, sheets, X)
+        _acc(g.setdefault(_month(r['on']), _tally()), r)
+    rows = [[k, int(a['n']), a['delivered'], a['rev'], a['cost'], a['profit'], _pct(a['profit'], a['rev']),
+             q2(a['td'] / a['tn']) if a['tn'] else D0, _pct(a['on_y'], a['on_n']) if a['on_n'] else '', _pct(a['short'], a['loaded'])]
+            for k, a in sorted(g.items())]
+    return {'title': _ccy_title(f'Trip Trend by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Trips', 'Delivered L', 'Revenue', 'Total cost', 'Profit', 'Margin %', 'Avg transit days',
+                        'On-time %', 'Shortage %'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'trips': sum(r[1] for r in rows), 'revenue': sum((r[3] for r in rows), D0),
+                                      'profit': sum((r[5] for r in rows), D0)}}
+
+
+def report_driver_performance(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    ships = _trips(f, df, dt)
+    dl, sheets = _trip_facts(ships)
+    g, kind = defaultdict(_tally), {}
+    for s in ships:
+        r = _trip_row(s, dl, sheets, X)
+        kind[r['driver']] = 'Hired' if s.truck_ownership == 'HIRED' else 'Own fleet'
+        g[r['driver']]['km'] += s.distance_km or D0
+        _acc(g[r['driver']], r)
+    rows = [[k, kind[k], int(a['n']), a['km'], a['delivered'], q2(a['td'] / a['tn']) if a['tn'] else D0,
+             _pct(a['on_y'], a['on_n']) if a['on_n'] else '', a['short'], _pct(a['short'], a['loaded']), a['rev'], a['profit'],
+             _pct(a['profit'], a['rev'])] for k, a in sorted(g.items(), key=lambda x: -x[1]['n'])]
+    return {'title': _ccy_title(f'Driver Performance, {df} to {dt}', X),
+            'columns': ['Driver', 'Fleet', 'Trips', 'Distance km', 'Delivered L', 'Avg transit days', 'On-time %', 'Shortage L',
+                        'Shortage %', 'Revenue', 'Profit', 'Margin %'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'drivers': len(rows), 'trips': sum(r[2] for r in rows)}}
+
+
+# ============================================================================================= 3. HAULIER
+def _booking_money(books, X):
+    """Per booking: hire, costs we paid (deducted), invoiced, paid, owed, all in reporting currency."""
+    ids = [b.id for b in books]
+    bk = {b.id: b for b in books}
+    by = {b.id: {'hire': X.doc(b, b.total_charge, b.booking_date), 'ded': D0, 'inv': D0, 'paid': D0, 'owed': D0} for b in books}
+    for e in m.Expense.objects.filter(haulier_booking_id__in=ids, status__in=('POSTED', 'PAID')):
+        b = bk[e.haulier_booking_id]
+        by[b.id]['ded'] += X.doc(b, e.deducted_amount, b.booking_date)
+    for i in m.TransporterInvoice.objects.filter(booking_id__in=ids).exclude(status__in=('DRAFT', 'CANCELLED')):
+        a = by[i.booking_id]
+        a['inv'] += X.doc(i, i.total, i.invoice_date)
+        a['paid'] += X.doc(i, i.amount_paid, i.invoice_date)
+        a['owed'] += X.doc(i, i.outstanding, i.invoice_date)
+    return by
+
+
+def report_haulier_performance(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    ships = [s for s in _trips(f, df, dt) if s.transporter_id]
+    dl, _ = _trip_facts(ships)
+    books = list(m.TransportBooking.objects.filter(shipment_id__in=[s.id for s in ships]).exclude(status='CANCELLED')
+                 .select_related('transporter'))
+    money = _booking_money(books, X)
+    g, name = defaultdict(_tally), {}
+    for s in ships:
+        a, d = g[s.transporter_id], dl.get(s.id) or {}
+        name[s.transporter_id] = s.transporter.name
+        a['n'] += 1
+        a['loaded'] += s.loading_quantity or D0
+        a['delivered'] += d.get('q') or D0
+        a['short'] += d.get('sh') or D0
+        t = _days_between(s.dispatched_at, s.actual_delivery)
+        if t is not None:
+            a['tn'] += 1
+            a['td'] += t
+        if s.actual_delivery and s.expected_delivery:
+            a['on_n'] += 1
+            if s.actual_delivery <= s.expected_delivery:
+                a['on_y'] += 1
+    for b in books:
+        name[b.transporter_id] = b.transporter.name
+        for k in ('hire', 'ded', 'inv', 'paid', 'owed'):
+            g[b.transporter_id][k] += money[b.id][k]
+    rows = []
+    for tid, a in sorted(g.items(), key=lambda x: -x[1]['hire']):
+        net = a['hire'] - a['ded']
+        rows.append([name[tid], int(a['n']), a['delivered'], a['hire'], a['ded'], net, a['inv'], a['paid'], a['owed'],
+                     q2(net / a['delivered']) if a['delivered'] else D0, q2(a['td'] / a['tn']) if a['tn'] else D0,
+                     _pct(a['on_y'], a['on_n']) if a['on_n'] else '', a['short'], _pct(a['short'], a['loaded'])])
+    body = list(rows)
+    if rows:
+        tot = lambda i: sum((r[i] for r in body), D0)
+        rows.append(['TOTAL', sum(r[1] for r in body), tot(2), tot(3), tot(4), tot(5), tot(6), tot(7), tot(8),
+                     q2(tot(5) / tot(2)) if tot(2) else D0, '', '', tot(12), ''])
+    return {'title': _ccy_title(f'Haulier Performance, {df} to {dt}', X),
+            'columns': ['Haulier', 'Trips', 'Delivered L', 'Hire charged', 'Costs we paid', 'Net hire', 'Invoiced', 'Paid', 'Owed',
+                        'Net cost per L', 'Avg transit days', 'On-time %', 'Shortage L', 'Shortage %'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'hauliers': len(body), 'trips': sum(r[1] for r in body),
+                                      'hire': sum((r[3] for r in body), D0), 'net_hire': sum((r[5] for r in body), D0),
+                                      'owed': sum((r[8] for r in body), D0)}}
+
+
+def report_haulier_trips(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    p = _p(f)
+    qs = m.TransportBooking.objects.filter(company_id__in=f['company_ids'], booking_date__gte=df, booking_date__lte=dt) \
+        .exclude(status='CANCELLED').select_related('truck', 'transporter', 'shipment').order_by('-booking_date', '-id')
+    if p.get('transporter'):
+        qs = qs.filter(transporter_id=p['transporter'])
+    if f['shipment']:
+        qs = qs.filter(shipment_id=f['shipment'])
+    books = list(qs)
+    money = _booking_money(books, X)
+    dl, _ = _trip_facts([b.shipment for b in books if b.shipment_id])
+    rows = []
+    for b in books:
+        s, mo = b.shipment, money[b.id]
+        d = (dl.get(s.id) or {}) if s else {}
+        loaded = ((s.loading_quantity if s else None) or b.quantity) or D0
+        t = _days_between(s.dispatched_at, s.actual_delivery) if s else None
+        on = ('Yes' if s.actual_delivery <= s.expected_delivery else 'No') if (s and s.actual_delivery and s.expected_delivery) else ''
+        rows.append([b.reference, s.reference if s else '', b.transporter.name, b.truck.registration_number, b.driver_name,
+                     _day(s.dispatched_at) if s and s.dispatched_at else '', _day(s.actual_delivery) if s and s.actual_delivery else '',
+                     t if t is not None else '', on, loaded, d.get('q') or D0, _pct(d.get('sh') or D0, loaded), mo['hire'], mo['ded'],
+                     mo['hire'] - mo['ded'], mo['paid'], mo['owed'], b.status])
+    return {'title': _ccy_title(f'Haulier Trips, {df} to {dt}', X),
+            'columns': ['Booking', 'Shipment', 'Haulier', 'Truck', 'Driver', 'Dispatched', 'Delivered', 'Transit days', 'On time',
+                        'Loaded L', 'Delivered L', 'Shortage %', 'Hire', 'Costs we paid', 'Net hire', 'Paid', 'Owed', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'trips': len(rows), 'hire': sum((r[12] for r in rows), D0),
+                                      'net_hire': sum((r[14] for r in rows), D0), 'owed': sum((r[16] for r in rows), D0)}}
+
+
+# ============================================================================================= 4. EXPENSES
+def _expenses(f, X, df, dt):
+    p = _p(f)
+    qs = m.Expense.objects.filter(company_id__in=f['company_ids'], status__in=('POSTED', 'PAID'), internal_charge=False,
+                                  expense_date__gte=df, expense_date__lte=dt) \
+        .select_related('category', 'vehicle', 'supplier', 'transporter', 'shipment__customer', 'shipment__product')
+    if f['shipment']:
+        qs = qs.filter(shipment_id=f['shipment'])
+    if f['product']:
+        qs = qs.filter(shipment__product_id=f['product'])
+    for key in ('vehicle', 'supplier', 'transporter'):
+        if p.get(key):
+            qs = qs.filter(**{f'{key}_id': p[key]})
+    if p.get('category'):
+        qs = qs.filter(Q(category_id=p['category']) | Q(category__group=p['category']))
+    out = []
+    for e in qs:
+        amt = X.fn(e.company_id, e.functional_total, e.expense_date)
+        if amt:
+            out.append((e, amt))
+    return out
+
+
+def _payee(e):
+    if e.payee:
+        return e.payee, 'Payee'
+    if e.supplier_id:
+        return e.supplier.name, 'Supplier'
+    if e.transporter_id:
+        return e.transporter.name, 'Haulier'
+    return e.category.name, 'Other'
+
+
+def report_expense_by_category(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g, meta = defaultdict(lambda: {'n': 0, 'amt': D0}), {}
+    for e, amt in _expenses(f, X, df, dt):
+        g[e.category_id]['n'] += 1
+        g[e.category_id]['amt'] += amt
+        meta[e.category_id] = e.category
+    total = sum((a['amt'] for a in g.values()), D0)
+    rows = [[meta[k].group.title(), meta[k].name, a['n'], a['amt'], _pct(a['amt'], total), q2(a['amt'] / a['n']),
+             'Cost of sales' if meta[k].in_cogs else 'Operating'] for k, a in sorted(g.items(), key=lambda x: -x[1]['amt'])]
+    if rows:
+        n = sum(r[2] for r in rows)
+        rows.append(['TOTAL', '', n, total, Decimal(100), q2(total / n), ''])
+    return {'title': _ccy_title(f'Expenses by Category, {df} to {dt}', X),
+            'columns': ['Group', 'Category', 'Count', 'Amount', 'Share %', 'Average', 'Treated as'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': total, 'count': sum(a['n'] for a in g.values()), 'categories': len(g)}}
+
+
+def report_expense_by_payee(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'amt': D0, 'last': None})
+    for e, amt in _expenses(f, X, df, dt):
+        a = g[_payee(e)]
+        a['n'] += 1
+        a['amt'] += amt
+        a['last'] = max(a['last'], e.expense_date) if a['last'] else e.expense_date
+    total = sum((a['amt'] for a in g.values()), D0)
+    rows = [[k[0], k[1], a['n'], a['amt'], _pct(a['amt'], total), q2(a['amt'] / a['n']), a['last']]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['amt'])]
+    return {'title': _ccy_title(f'Expenses by Payee, {df} to {dt}', X),
+            'columns': ['Payee', 'Type', 'Count', 'Amount', 'Share %', 'Average', 'Last paid'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': total, 'payees': len(g)}}
+
+
+def report_expense_trend(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    groups = [g for g, _ in m.ExpenseCategory._meta.get_field('group').choices] or \
+        ['PROCUREMENT', 'TRANSPORT', 'BORDER', 'DELIVERY', 'ADMIN', 'FINANCE']
+    mon = {k: _tally() for k in _months(df, dt)}
+    for e, amt in _expenses(f, X, df, dt):
+        mon.setdefault(_month(e.expense_date), _tally())[e.category.group] += amt
+    rows, prev = [], None
+    for k, a in sorted(mon.items()):
+        tot = sum((a[g] for g in groups), D0)
+        rows.append([k, *[a[g] for g in groups], tot, _chg_pct(tot, prev) if prev is not None else ''])
+        prev = tot
+    return {'title': _ccy_title(f'Expense Trend by Month, {df} to {dt}', X),
+            'columns': ['Month', *[g.title() for g in groups], 'Total', 'Change %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': sum((r[-2] for r in rows), D0), 'months': len(rows)}}
+
+
+def report_expense_by_shipment(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g, ship = defaultdict(lambda: {'n': 0, 'amt': D0}), {}
+    for e, amt in _expenses(f, X, df, dt):
+        k = e.shipment_id or 0
+        g[k]['n'] += 1
+        g[k]['amt'] += amt
+        if e.shipment_id:
+            ship[k] = e.shipment
+    rows = []
+    for k, a in sorted(g.items(), key=lambda x: -x[1]['amt']):
+        s = ship.get(k)
+        litres = (s.loading_quantity if s else None) or D0
+        rows.append([s.reference if s else 'No shipment (general)', s.customer.name if s and s.customer_id else '',
+                     s.product.name if s else '', a['n'], a['amt'], litres, q2(a['amt'] / litres) if litres else D0])
+    return {'title': _ccy_title(f'Expenses by Shipment, {df} to {dt}', X),
+            'columns': ['Shipment', 'Customer', 'Product', 'Expenses', 'Amount', 'Litres loaded', 'Cost per L'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': sum((r[4] for r in rows), D0), 'shipments': len(ship)}}
+
+
+def report_expense_by_vehicle(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g, veh = defaultdict(lambda: {'n': 0, 'amt': D0}), {}
+    for e, amt in _expenses(f, X, df, dt):
+        if e.vehicle_id:
+            g[e.vehicle_id]['n'] += 1
+            g[e.vehicle_id]['amt'] += amt
+            veh[e.vehicle_id] = e.vehicle
+    trips = defaultdict(int)
+    for s in m.Shipment.objects.filter(company_id__in=f['company_ids'], vehicle_id__in=list(g), loading_date__gte=df,
+                                       loading_date__lte=dt).exclude(status__in=_NOT_TRIPS):
+        trips[s.vehicle_id] += 1
+    total = sum((a['amt'] for a in g.values()), D0)
+    rows = [[veh[k].registration_number, veh[k].truck_type or veh[k].make, a['n'], a['amt'], _pct(a['amt'], total), trips[k],
+             q2(a['amt'] / trips[k]) if trips[k] else D0] for k, a in sorted(g.items(), key=lambda x: -x[1]['amt'])]
+    return {'title': _ccy_title(f'Expenses by Vehicle, {df} to {dt}', X),
+            'columns': ['Vehicle', 'Type', 'Expenses', 'Amount', 'Share %', 'Trips', 'Cost per trip'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': total, 'vehicles': len(g)}}
+
+
+# ============================================================================================= 5. RECEIVABLES AND SALES
+AR_STATUS = ('POSTED', 'PART_PAID')
+SOLD_STATUS = ('POSTED', 'PART_PAID', 'PAID')
+
+
+# ----------------------------------------------------------------------------------------------------- receivables
+def _receivables(f, X):
+    """Every open sales invoice, in reporting currency, as at f['date_to']."""
+    as_of, out = f['date_to'], []
+    qs = m.SalesInvoice.objects.filter(company_id__in=f['company_ids'], status__in=AR_STATUS).select_related('customer', 'sales_order')
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    for i in qs:
+        o = X.doc(i, i.outstanding, as_of)
+        if o == 0:
+            continue
+        due = _day(i.due_date or i.invoice_date)
+        out.append({'cust': i.customer, 'ref': i.reference, 'order': i.sales_order.reference if i.sales_order_id else '',
+                    'date': i.invoice_date, 'due': due, 'late': max((as_of - due).days, 0) if due else 0,
+                    'total': X.doc(i, i.total, as_of), 'settled': X.doc(i, (i.amount_paid or D0) + (i.amount_credited or D0), as_of),
+                    'out': o, 'status': i.status})
+    return out
+
+
+def report_customer_balances(f):
+    X = _Fx(f)
+    as_of = f['date_to']
+    g = defaultdict(lambda: {'n': 0, 'out': D0, 'late_amt': D0, 'max': 0})
+    cust = {}
+    for r in _receivables(f, X):
+        a = g[r['cust'].id]
+        cust[r['cust'].id] = r['cust']
+        a['n'] += 1
+        a['out'] += r['out']
+        if r['late'] > 0:
+            a['late_amt'] += r['out']
+        a['max'] = max(a['max'], r['late'])
+    total = sum((a['out'] for a in g.values()), D0)
+    late = sum((a['late_amt'] for a in g.values()), D0)
+    rows = []
+    for cid, a in sorted(g.items(), key=lambda x: -x[1]['out']):
+        c = cust[cid]
+        limit = X.fn(c.company_id, c.credit_limit, as_of)
+        rows.append([c.name, a['n'], a['out'], a['late_amt'], a['max'], limit, _pct(a['out'], limit) if limit else '', c.status.title().replace('_', ' ')])
+    if rows:
+        rows.append(['TOTAL', sum(r[1] for r in rows), total, late, max(r[4] for r in rows), '', '', ''])
+    over = sum(1 for r in rows[:-1] if r[6] != '' and r[6] > 100)
+    return {'title': _ccy_title(f'Customer Balances as at {as_of}', X),
+            'columns': ['Customer', 'Open invoices', 'Outstanding', 'Overdue amount', 'Oldest (days overdue)', 'Credit limit', 'Limit used %', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'outstanding': total, 'overdue': late, 'overdue_pct': _pct(late, total),
+                                      'customers': len(g), 'over_limit': over}}
+
+
+def report_open_invoices(f):
+    X = _Fx(f)
+    docs = sorted(_receivables(f, X), key=lambda r: (-r['late'], r['cust'].name))
+    rows = [[r['cust'].name, r['ref'], r['order'], r['date'], r['due'], r['late'], r['total'], r['settled'], r['out'], r['status']] for r in docs]
+    tot = sum((r['out'] for r in docs), D0)
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', sum((r['total'] for r in docs), D0), sum((r['settled'] for r in docs), D0), tot, ''])
+    return {'title': _ccy_title(f'Open Invoices as at {f["date_to"]}', X),
+            'columns': ['Customer', 'Invoice', 'Sales order', 'Invoice date', 'Due date', 'Days overdue', 'Total', 'Paid / credited', 'Outstanding', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'outstanding': tot, 'invoices': len(docs),
+                                      'overdue': sum((r['out'] for r in docs if r['late'] > 0), D0)}}
+
+
+def report_ar_aging_detail(f):
+    X = _Fx(f)
+    rows, tot = [], [D0] * 5
+    for r in sorted(_receivables(f, X), key=lambda r: (r['cust'].name, r['due'] or date.min)):
+        b = 0 if r['late'] <= 0 else 1 if r['late'] <= 30 else 2 if r['late'] <= 60 else 3 if r['late'] <= 90 else 4
+        cells = [D0] * 5
+        cells[b] = r['out']
+        tot[b] += r['out']
+        rows.append([r['cust'].name, r['ref'], r['due'], r['late'], *cells, r['out']])
+    if rows:
+        rows.append(['TOTAL', '', '', '', *tot, sum(tot, D0)])
+    return {'title': _ccy_title(f'Receivables Aging Detail as at {f["date_to"]}', X),
+            'columns': ['Customer', 'Invoice', 'Due date', 'Days overdue', 'Current', '1-30', '31-60', '61-90', '90+', 'Total'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'total': sum(tot, D0), 'current': tot[0], 'over_30': sum(tot[2:], D0), 'over_90': tot[4]}}
+
+
+def report_customer_receipts(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.Payment.objects.filter(company_id__in=f['company_ids'], direction='RECEIPT', status='POSTED', party_type='CUSTOMER',
+                                  payment_date__gte=df, payment_date__lte=dt).select_related('customer').order_by('-payment_date', '-id')
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    rows, by = [], _tally()
+    for p in qs:
+        amt = X.doc(p, p.amount, p.payment_date)
+        alloc = X.doc(p, p.allocated_amount, p.payment_date)
+        by[p.method] += amt
+        rows.append([p.payment_date, p.reference, p.customer.name if p.customer_id else '', p.method.title(),
+                     p.mpesa_reference or p.bank_reference, p.purpose.title().replace('_', ' '), amt, alloc, amt - alloc])
+    total, n = sum((r[6] for r in rows), D0), len(rows)
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', total, sum((r[7] for r in rows), D0), sum((r[8] for r in rows), D0)])
+    return {'title': _ccy_title(f'Customer Receipts, {df} to {dt}', X),
+            'columns': ['Date', 'Receipt', 'Customer', 'Method', 'Reference', 'Purpose', 'Amount', 'Applied to invoices', 'Not yet applied'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'received': total, 'count': n, 'unapplied': sum((r[8] for r in rows[:-1]), D0) if rows else D0,
+                                      'bank': by['BANK'], 'mpesa': by['MPESA'], 'cash': by['CASH']}}
+
+
+# ----------------------------------------------------------------------------------------------------- sales analysis
+def _sold(f):
+    qs = m.SalesInvoice.objects.filter(company_id__in=f['company_ids'], status__in=SOLD_STATUS) \
+        .select_related('customer', 'sales_order').prefetch_related('lines__product', 'lines__shipment')
+    df, dt = _period(f)
+    qs = qs.filter(invoice_date__gte=df, invoice_date__lte=dt)
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    if f['product']:
+        qs = qs.filter(lines__product_id=f['product']).distinct()
+    return qs
+
+
+def report_sales_by_customer(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'litres': D0, 'sales': D0, 'out': D0, 'paid': D0})
+    for i in _sold(f):
+        a = g[i.customer.name]
+        a['n'] += 1
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            a['litres'] += l.quantity
+            a['sales'] += X.doc(i, l.line_total, i.invoice_date)
+        a['out'] += X.doc(i, i.outstanding, i.invoice_date)
+        a['paid'] += X.doc(i, i.amount_paid, i.invoice_date)
+    total = sum((a['sales'] for a in g.values()), D0)
+    rows = [[k, a['n'], a['litres'], a['sales'], q2(a['sales'] / a['litres']) if a['litres'] else D0, a['paid'], a['out'], _pct(a['sales'], total)]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['sales'])]
+    if rows:
+        lit = sum((r[2] for r in rows), D0)
+        rows.append(['TOTAL', sum(r[1] for r in rows), lit, total, q2(total / lit) if lit else D0, sum((r[5] for r in rows), D0),
+                     sum((r[6] for r in rows), D0), Decimal(100)])
+    return {'title': _ccy_title(f'Sales by Customer, {df} to {dt}', X),
+            'columns': ['Customer', 'Invoices', 'Litres', 'Sales (before tax)', 'Average price per L', 'Paid', 'Outstanding', 'Share %'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'sales': total, 'customers': len(g), 'invoices': sum(a['n'] for a in g.values()),
+                                      'litres': sum((a['litres'] for a in g.values()), D0)}}
+
+
+def report_sales_by_product(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'litres': D0, 'sales': D0, 'inv': set(), 'cust': set()})
+    for i in _sold(f):
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            a = g[l.product.name]
+            a['litres'] += l.quantity
+            a['sales'] += X.doc(i, l.line_total, i.invoice_date)
+            a['inv'].add(i.id)
+            a['cust'].add(i.customer_id)
+    total = sum((a['sales'] for a in g.values()), D0)
+    rows = [[k, a['litres'], a['sales'], q2(a['sales'] / a['litres']) if a['litres'] else D0, len(a['inv']), len(a['cust']), _pct(a['sales'], total)]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['sales'])]
+    return {'title': _ccy_title(f'Sales by Product, {df} to {dt}', X),
+            'columns': ['Product', 'Litres', 'Sales (before tax)', 'Average price per L', 'Invoices', 'Customers', 'Share %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'sales': total, 'litres': sum((a['litres'] for a in g.values()), D0)}}
+
+
+def report_sales_by_destination(f):
+    """Sales by ship-to: where the fuel was delivered (shipment destination, else the order's delivery location)."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'litres': D0, 'sales': D0, 'cust': set(), 'trips': set()})
+    for i in _sold(f):
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            where = (l.shipment.destination if l.shipment_id and l.shipment.destination else '') or \
+                    (i.sales_order.delivery_location if i.sales_order_id and i.sales_order.delivery_location else '') or 'Not recorded'
+            a = g[where]
+            a['litres'] += l.quantity
+            a['sales'] += X.doc(i, l.line_total, i.invoice_date)
+            a['cust'].add(i.customer_id)
+            if l.shipment_id:
+                a['trips'].add(l.shipment_id)
+    total = sum((a['sales'] for a in g.values()), D0)
+    rows = [[k, a['litres'], a['sales'], q2(a['sales'] / a['litres']) if a['litres'] else D0, len(a['trips']), len(a['cust']), _pct(a['sales'], total)]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['sales'])]
+    return {'title': _ccy_title(f'Sales by Delivery Location, {df} to {dt}', X),
+            'columns': ['Delivered to', 'Litres', 'Sales (before tax)', 'Average price per L', 'Trips', 'Customers', 'Share %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'sales': total, 'locations': len(g)}}
+
+
+def _order_lines(f):
+    qs = m.SalesOrderLine.objects.filter(order__company_id__in=f['company_ids']).exclude(order__status__in=('DRAFT', 'CANCELLED')) \
+        .select_related('order__customer', 'product')
+    if f['customer']:
+        qs = qs.filter(order__customer_id=f['customer'])
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    return qs
+
+
+def report_open_sales_orders(f):
+    X = _Fx(f)
+    as_of = f['date_to']
+    g = {}
+    for l in _order_lines(f).filter(order__status__in=('APPROVED', 'IN_FULFILMENT')):
+        o = l.order
+        a = g.setdefault(o.id, {'o': o, 'prod': set(), 'ord': D0, 'del': D0, 'inv': D0, 'val': D0, 'open_val': D0})
+        a['prod'].add(l.product.name)
+        a['ord'] += l.quantity
+        a['del'] += l.delivered_quantity
+        a['inv'] += l.invoiced_quantity
+        a['val'] += X.doc(o, l.line_total, o.order_date)
+        a['open_val'] += X.doc(o, max(l.quantity - l.delivered_quantity, D0) * l.unit_price, o.order_date)
+    rows = []
+    for a in sorted(g.values(), key=lambda a: a['o'].order_date):
+        o = a['o']
+        rows.append([o.reference, o.customer.name, o.order_date, o.required_date or '', ', '.join(sorted(a['prod'])), a['ord'], a['del'],
+                     max(a['ord'] - a['del'], D0), a['val'], a['open_val'], (as_of - o.order_date).days, o.status.title().replace('_', ' ')])
+    return {'title': _ccy_title('Open Sales Orders', X),
+            'columns': ['Order', 'Customer', 'Order date', 'Required by', 'Product', 'Ordered L', 'Delivered L', 'Still to deliver L', 'Order value',
+                        'Value still to deliver', 'Days open', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'orders': len(rows), 'open_value': sum((r[9] for r in rows), D0),
+                                      'open_litres': sum((r[7] for r in rows), D0)}}
+
+
+def report_unbilled_deliveries(f):
+    """Fuel delivered but not yet invoiced: money we have earned and not billed."""
+    X = _Fx(f)
+    as_of = f['date_to']
+    rows = []
+    for l in _order_lines(f):
+        gap = l.delivered_quantity - l.invoiced_quantity
+        if gap <= 0:
+            continue
+        o = l.order
+        rows.append([o.reference, o.customer.name, l.product.name, l.delivered_quantity, l.invoiced_quantity, gap, l.unit_price,
+                     X.doc(o, gap * l.unit_price, as_of), (as_of - o.order_date).days])
+    rows.sort(key=lambda r: -r[7])
+    return {'title': _ccy_title('Delivered but Not Yet Invoiced', X),
+            'columns': ['Sales order', 'Customer', 'Product', 'Delivered L', 'Invoiced L', 'Not invoiced L', 'Unit price', 'Value to invoice', 'Order age (days)'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'value': sum((r[7] for r in rows), D0), 'litres': sum((r[5] for r in rows), D0), 'orders': len(rows)}}
+
+
+def report_customer_statement(f):
+    """One customer's account: invoices, credit notes and receipts with a running balance."""
+    if not f['customer']:
+        svc.err('Choose a customer to print a statement for.')
+    X = _Fx(f)
+    df, dt = _period(f)
+    cust = m.Customer.objects.get(pk=f['customer'], company_id__in=f['company_ids'])
+    ids = f['company_ids']
+    ev = []                                        # (date, order, type, reference, description, charge, payment)
+    for i in m.SalesInvoice.objects.filter(company_id__in=ids, customer=cust, status__in=SOLD_STATUS, invoice_date__lte=dt):
+        ev.append((i.invoice_date, 0, 'Invoice', i.reference, f'Due {i.due_date}' if i.due_date else '', X.doc(i, i.total, i.invoice_date), D0))
+    for c in m.SalesCreditNote.objects.filter(company_id__in=ids, invoice__customer=cust, status='POSTED', note_date__lte=dt):
+        ev.append((c.note_date, 1, 'Credit note', c.reference, c.reason, D0, X.doc(c, c.total, c.note_date)))
+    for p in m.Payment.objects.filter(company_id__in=ids, customer=cust, direction='RECEIPT', status='POSTED', payment_date__lte=dt):
+        ev.append((p.payment_date, 2, 'Receipt', p.reference, (p.mpesa_reference or p.bank_reference or p.method.title()), D0, X.doc(p, p.amount, p.payment_date)))
+    ev.sort(key=lambda e: (e[0], e[1]))
+    opening = sum((e[5] - e[6] for e in ev if e[0] < df), D0)
+    rows, bal = [[df, 'Opening balance', '', '', D0, D0, opening]], opening
+    charges = pays = D0
+    for d, _, typ, ref, desc, ch, pay in ev:
+        if d < df:
+            continue
+        bal += ch - pay
+        charges += ch
+        pays += pay
+        rows.append([d, typ, ref, desc, ch, pay, bal])
+    return {'title': _ccy_title(f'Customer Statement: {cust.name}, {df} to {dt}', X),
+            'columns': ['Date', 'Type', 'Reference', 'Details', 'Charges', 'Payments and credits', 'Balance'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'opening': opening, 'invoiced': charges, 'received': pays, 'closing': bal, 'customer': cust.name}}
+
+
+# ============================================================================================= registry
+def register(R):
+    F, Rr = svc._F, svc._R
+    AP = tuple(dict.fromkeys(tuple(F) + ('PROCUREMENT_MANAGER',)))
+    R.update({
+        'pl-comparison': (report_pl_comparison, F), 'balance-comparison': (report_balance_comparison, F),
+        'cash-flow-forecast': (report_cash_flow_forecast, F), 'fx-realized': (report_fx_realized, F),
+        'fx-unrealized': (report_fx_unrealized, F),
+        'vendor-balances': (report_vendor_balances, AP), 'unpaid-bills': (report_unpaid_bills, AP),
+        'ap-aging-detail': (report_ap_aging_detail, AP), 'purchases-by-vendor': (report_purchases_by_vendor, AP),
+        'purchases-by-product': (report_purchases_by_product, AP), 'open-purchase-orders': (report_open_purchase_orders, AP),
+        'po-vs-actual': (report_po_vs_actual, AP),
+        'haulier-performance': (report_haulier_performance, Rr), 'haulier-trips': (report_haulier_trips, Rr),
+        'trip-performance': (report_trip_performance, Rr), 'trip-trend': (report_trip_trend, Rr),
+        'driver-performance': (report_driver_performance, Rr),
+        'expense-by-category': (report_expense_by_category, Rr), 'expense-by-payee': (report_expense_by_payee, Rr),
+        'expense-trend': (report_expense_trend, Rr), 'expense-by-shipment': (report_expense_by_shipment, Rr),
+        'expense-by-vehicle': (report_expense_by_vehicle, Rr),
+    })
+    AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
+    R.update({
+        'customer-balances': (report_customer_balances, AR), 'open-invoices': (report_open_invoices, AR),
+        'ar-aging-detail': (report_ar_aging_detail, AR), 'customer-receipts': (report_customer_receipts, AR),
+        'customer-statement': (report_customer_statement, AR), 'unbilled-deliveries': (report_unbilled_deliveries, AR),
+        'sales-by-customer': (report_sales_by_customer, Rr), 'sales-by-product': (report_sales_by_product, Rr),
+        'sales-by-destination': (report_sales_by_destination, Rr), 'open-sales-orders': (report_open_sales_orders, Rr),
+    })
