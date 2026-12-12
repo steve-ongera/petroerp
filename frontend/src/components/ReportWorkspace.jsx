@@ -16,6 +16,11 @@ import api, { errorMessage } from '../services/api';
 /* ------------------------------------------------------------------ what each report is for */
 
 const INFO = {
+  'line-summary': ['Business line profitability', 'Export and transit, own fleet and haulage for hire side by side: trips, litres, revenue, cost, profit and margin. The total is the whole fuel trading result.'],
+  'line-trend': ['Profit by business line by month', 'Profit of each business line, month by month.'],
+  'line-by-product': ['Business line by product', 'Within each business line: litres, revenue and profit for each fuel.'],
+  'line-by-customer': ['Business line by customer', 'Within each business line: litres, revenue and profit for each customer.'],
+  'line-pl': ['Profit and loss by business line', 'The ledger profit and loss split by business line. Costs with no shipment (rent, salaries) stay in a shared column.'],
   'budget-vs-actual': ['Budget vs actual', 'Each revenue and expense account: what was planned, what happened, and the difference. A plus is good.'],
   'budget-pl': ['Profit and loss budget performance', 'Revenue, cost of sales, expenses and net profit against the plan.'],
   'budget-trend': ['Budget vs actual by month', 'Planned and actual profit month by month, to see where the year drifted.'],
@@ -113,6 +118,11 @@ const aboutOf = (n) => (INFO[n] ? INFO[n][1] : '');
 // label: column that names each row; measure: column to chart first; pick: how many measures to chart by default;
 // kind: bar | hbar | donut | line; kpis: [summary key, label, format] where format is money | pct | int | text.
 const META = {
+  'line-summary': { label: 'Business line', measure: 'Profit', kind: 'bar', kpis: [['revenue', 'Revenue', 'money'], ['profit', 'Profit', 'money'], ['margin_pct', 'Margin', 'pct'], ['trips', 'Trips', 'int'], ['litres', 'Litres delivered', 'int']] },
+  'line-trend': { label: 'Month', pick: 3, kind: 'line', kpis: [['export_and_transit', 'Export and transit', 'money'], ['own_fleet', 'Own fleet', 'money'], ['haulage_for_hire', 'Haulage for hire', 'money'], ['total', 'Total profit', 'money']] },
+  'line-by-product': { label: 'Product', measure: 'Profit', kind: 'hbar', kpis: [['revenue', 'Revenue', 'money'], ['profit', 'Profit', 'money'], ['rows', 'Lines shown', 'int']] },
+  'line-by-customer': { label: 'Customer', measure: 'Profit', kind: 'hbar', kpis: [['revenue', 'Revenue', 'money'], ['profit', 'Profit', 'money'], ['rows', 'Lines shown', 'int']] },
+  'line-pl': { label: 'Line', pick: 3, kind: 'bar', noNotes: true, kpis: [['revenue', 'Revenue', 'money'], ['net_profit', 'Net profit', 'money'], ['shared_cost', 'Shared costs', 'money']] },
   'budget-vs-actual': { label: 'Account', pick: 2, kind: 'bar', kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['costs_used_pct', 'Costs used', 'pct'], ['over_budget', 'Accounts over budget', 'int']] },
   'budget-pl': { label: 'Line', pick: 2, kind: 'bar', noNotes: true, kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['actual_margin_pct', 'Actual margin', 'pct']] },
   'budget-trend': { label: 'Month', pick: 2, kind: 'bar', kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['months_on_plan', 'Months on plan', 'int']] },
@@ -173,6 +183,8 @@ const META = {
 };
 const TRIP_FILTERS = ['period', 'customer', 'product', 'transporter', 'driver', 'vehicle', 'shipment'];
 const REPORT_FILTERS = {
+  'line-summary': ['period', 'customer', 'product'], 'line-trend': ['period', 'customer', 'product'],
+  'line-by-product': ['period', 'customer', 'product'], 'line-by-customer': ['period', 'customer', 'product'], 'line-pl': ['period'],
   'budget-vs-actual': ['period'], 'budget-pl': ['period'], 'budget-trend': ['period'], 'budget-forecast': ['asof'],
   'stock-status': ['asof', 'product'], 'stock-by-product': ['asof', 'product'], 'stock-by-depot': ['asof', 'product'], 'low-stock': ['asof', 'product'],
   'stock-movement-summary': ['period', 'product'], 'stock-valuation': ['product'], 'inventory-movement': ['period', 'product'], 'tank-reconciliation': ['period'],
@@ -217,6 +229,7 @@ const SELECTS = {
   days: ['Look ahead', [['30', '30 days'], ['60', '60 days'], ['90', '90 days'], ['180', '6 months']]],
 };
 const REPORT_ICON = {
+  'line-summary': 'bi-diagram-3', 'line-trend': 'bi-graph-up', 'line-by-product': 'bi-droplet-half', 'line-by-customer': 'bi-people', 'line-pl': 'bi-clipboard-data',
   'budget-vs-actual': 'bi-bullseye', 'budget-pl': 'bi-clipboard-data', 'budget-trend': 'bi-graph-up', 'budget-forecast': 'bi-binoculars',
   'stock-status': 'bi-fuel-pump', 'stock-by-product': 'bi-droplet-half', 'stock-by-depot': 'bi-houses', 'low-stock': 'bi-exclamation-triangle',
   'stock-movement-summary': 'bi-arrow-left-right', 'bank-balances': 'bi-bank2', 'cash-movement': 'bi-cash-stack', 'cash-trend': 'bi-graph-up',
