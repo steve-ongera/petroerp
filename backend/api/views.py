@@ -10,11 +10,12 @@ Security model (server-side):
   * posted / immutable records (journals, stock movements, audit logs, shipment history) expose no write verbs
 """
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.core.mail import EmailMessage
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
 
 from django.http import HttpResponse
@@ -1691,6 +1692,73 @@ class FixedAssetViewSet(make_viewset(m.FixedAsset, filters_=('category',), date_
 
 
 # ====================================================================== payroll / HR
+
+@route('budgets')
+class BudgetViewSet(make_viewset(m.Budget, filters_=('year', 'month', 'account'))):
+    """Monthly budget per profit-and-loss account. The entry screen reads and saves a whole year at once."""
+
+    def _entity(self, request, value):
+        try:
+            company = m.Company.objects.get(pk=value)
+        except (m.Company.DoesNotExist, ValueError, TypeError):
+            raise DRFValidationError({'company': 'Choose a company.'})
+        check_company(request.user, company)
+        return company
+
+    @staticmethod
+    def _year(value):
+        try:
+            y = int(value)
+        except (ValueError, TypeError):
+            raise DRFValidationError({'year': 'Choose a year.'})
+        if not 2000 <= y <= 2100:
+            raise DRFValidationError({'year': 'Choose a year between 2000 and 2100.'})
+        return y
+
+    @action(detail=False, methods=['get'], url_path='grid')
+    def grid(self, request):
+        company = self._entity(request, request.query_params.get('company'))
+        year = self._year(request.query_params.get('year'))
+        have = {}
+        for b in m.Budget.objects.filter(company=company, year=year):
+            have.setdefault(b.account_id, [0] * 12)[b.month - 1] = b.amount
+        accounts = m.Account.objects.filter(company=company, account_type__in=('REVENUE', 'EXPENSE'), is_postable=True, is_active=True).order_by('-account_type', 'code')
+        rows = [{'account': a.id, 'code': a.code, 'name': a.name, 'type': a.account_type, 'subtype': a.subtype,
+                 'months': have.get(a.id, [0] * 12)} for a in accounts]
+        return Response({'company': company.id, 'year': year, 'currency': 'USD', 'rows': rows})
+
+    @action(detail=False, methods=['post'], url_path='save-grid')
+    def save_grid(self, request):
+        company = self._entity(request, request.data.get('company'))
+        year = self._year(request.data.get('year'))
+        rows = request.data.get('rows')
+        if not isinstance(rows, list):
+            raise DRFValidationError({'rows': 'Send the budget rows.'})
+        ids = {a.id: a for a in m.Account.objects.filter(company=company, account_type__in=('REVENUE', 'EXPENSE'))}
+        saved = cleared = 0
+        with transaction.atomic():
+            for r in rows:
+                acc = ids.get(r.get('account'))
+                months = r.get('months') or []
+                if acc is None or len(months) != 12:
+                    raise DRFValidationError({'rows': 'Each row needs a revenue or expense account of this company and 12 monthly amounts.'})
+                for i, raw in enumerate(months, start=1):
+                    try:
+                        amt = Decimal(str(raw if raw not in (None, '') else 0))
+                    except InvalidOperation:
+                        raise DRFValidationError({'rows': f'"{raw}" is not a number ({acc.code}, month {i}).'})
+                    if amt < 0:
+                        raise DRFValidationError({'rows': f'Budgets cannot be negative ({acc.code}, month {i}).'})
+                    key = dict(company=company, year=year, month=i, account=acc)
+                    if amt == 0:
+                        cleared += m.Budget.objects.filter(**key).delete()[0]
+                    else:
+                        m.Budget.objects.update_or_create(**key, defaults={'amount': amt, 'currency_id': 'USD', 'created_by': request.user})
+                        saved += 1
+            svc.audit(request.user, 'BUDGET_SAVE', company=company.id, model_name='Budget', object_id=str(year),
+                      changes={'year': year, 'amounts_saved': saved, 'amounts_cleared': cleared})
+        return Response({'saved': saved, 'cleared': cleared})
+
 
 reg('leave-requests', m.LeaveRequest, simple_status=('APPROVED', 'REJECTED'), editable=('DRAFT',), filters_=('employee',))
 reg('payroll-configs', m.PayrollConfig)
