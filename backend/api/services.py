@@ -97,6 +97,7 @@ def next_reference(company, doc_type, on_date=None, short=False):
 
 # =========================================================== audit & notifications
 def audit(user, action, obj=None, changes=None, company=None, ip=None, model_name=None, object_id=None):
+    from .request_context import current_ip            # imported here to avoid import cycles
     return AuditLog.objects.create(
         user=user if getattr(user, 'pk', None) else None,
         company_id=company or getattr(obj, 'company_id', None),
@@ -104,7 +105,8 @@ def audit(user, action, obj=None, changes=None, company=None, ip=None, model_nam
         model_name=model_name or (obj.__class__.__name__ if obj is not None else ''),
         object_id=str(object_id or getattr(obj, 'pk', '') or ''),
         object_repr=str(obj)[:200] if obj is not None else '',
-        changes=json.loads(json.dumps(changes or {}, default=str)), ip_address=ip)
+        changes=json.loads(json.dumps(changes or {}, default=str)),
+        ip_address=ip or current_ip())
 
 
 def verify_audit_chain():

@@ -1930,8 +1930,8 @@ class AuditViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated, RolePermission]
     serializer_class = sz.AuditLogSerializer
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
-    filterset_fields = ['company', 'user', 'action', 'model_name']
-    search_fields = ['object_repr', 'object_id', 'action']
+    filterset_fields = ['company', 'user', 'action', 'model_name', 'ip_address']
+    search_fields = ['object_repr', 'object_id', 'action', 'ip_address']
 
     def get_queryset(self):
         ids = allowed(self.request.user)
