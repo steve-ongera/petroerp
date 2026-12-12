@@ -16,6 +16,26 @@ import api, { errorMessage } from '../services/api';
 /* ------------------------------------------------------------------ what each report is for */
 
 const INFO = {
+  'stock-status': ['Stock status', 'Every tank: litres now, how full it is, its minimum level and its value.'],
+  'stock-by-product': ['Stock by product', 'Litres and value held for each product, with the average cost per litre.'],
+  'stock-by-depot': ['Stock by depot', 'Litres and value held at each depot.'],
+  'low-stock': ['Low stock (reorder list)', 'Tanks at or below their minimum level, and the litres needed to fill them.'],
+  'stock-movement-summary': ['Stock movement summary', 'Per product: litres received, issued, transferred and adjusted in the period.'],
+  'bank-balances': ['Bank and cash balances', 'What each bank, M-Pesa and cash account holds in the books, and when it was last reconciled.'],
+  'cash-movement': ['Cash movement by account', 'Money in and out of each account in the period.'],
+  'cash-trend': ['Cash in and out by month', 'Month by month: money received, money paid out, and the running net.'],
+  'unmatched-bank': ['Unmatched bank transactions', 'Bank lines not yet matched to a payment, and how long they have waited.'],
+  'payroll-summary': ['Payroll summary', 'Each payroll run: gross pay, deductions, net pay and total cost to the company.'],
+  'employee-earnings': ['Employee earnings', 'What each employee earned in the period: basic, allowances, overtime, deductions and net.'],
+  'payroll-liabilities': ['Payroll liabilities', 'PAYE, pension and other amounts withheld or owed by the company, to pay over.'],
+  'payroll-trend': ['Payroll by month', 'Gross pay, net pay and employer cost for each month.'],
+  'adjusted-trial-balance': ['Adjusted trial balance', 'Every account as one debit or credit balance in USD. The two totals must match.'],
+  'account-listing': ['Account listing', 'The chart of accounts with each balance, and whether it can be posted to.'],
+  'journal-listing': ['Journal listing', 'Every journal in the period: date, source, amount and who posted it.'],
+  'audit-trail': ['Audit trail', 'Who created, changed or deleted what, and when.'],
+  'fixed-asset-listing': ['Fixed asset listing', 'Each asset with its cost, depreciation and net book value.'],
+  'income-tax': ['Income tax estimate', 'An estimate of income tax from the profit and loss. Check rates and allowances with your tax adviser.'],
+  'vat-summary': ['VAT summary', 'VAT charged on sales against VAT paid on purchases, per entity.'],
   'pl-comparison': ['Profit and loss comparison', 'This period against the one before it, line by line, with the change in USD and in %.'],
   'balance-comparison': ['Balance sheet comparison', 'What we own, owe and are worth now, against the earlier date.'],
   'cash-flow-forecast': ['Cash flow forecast', 'Week by week: cash we expect to collect and pay, from open invoices and bills.'],
@@ -89,6 +109,26 @@ const aboutOf = (n) => (INFO[n] ? INFO[n][1] : '');
 // label: column that names each row; measure: column to chart first; pick: how many measures to chart by default;
 // kind: bar | hbar | donut | line; kpis: [summary key, label, format] where format is money | pct | int | text.
 const META = {
+  'stock-status': { label: 'Tank', measure: 'Litres', kind: 'hbar', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['tanks', 'Tanks', 'int'], ['below_minimum', 'Below minimum', 'int']] },
+  'stock-by-product': { label: 'Product', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Products', 'int']] },
+  'stock-by-depot': { label: 'Depot', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Depots', 'int']] },
+  'low-stock': { label: 'Tank', measure: 'To fill the tank', kind: 'hbar', kpis: [['tanks', 'Tanks to refill', 'int'], ['to_fill', 'Litres to fill', 'int'], ['empty', 'Empty', 'int']] },
+  'stock-movement-summary': { label: 'Product', measure: 'Net change (L)', kind: 'bar', kpis: [['received', 'Litres received', 'int'], ['issued', 'Litres issued', 'int'], ['net', 'Net change (L)', 'int'], ['received_value', 'Value received', 'money'], ['issued_value', 'Value issued', 'money']] },
+  'bank-balances': { label: 'Account', measure: 'Balance (books)', kind: 'hbar', kpis: [['total', 'Total cash and bank', 'money'], ['accounts', 'Accounts', 'int'], ['never_reconciled', 'Never reconciled', 'int']] },
+  'cash-movement': { label: 'Account', pick: 2, kind: 'bar', kpis: [['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['net', 'Net', 'money'], ['receipts', 'Receipts', 'int'], ['payments', 'Payments', 'int']] },
+  'cash-trend': { label: 'Month', measure: 'Net', kind: 'line', kpis: [['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['net', 'Net', 'money']] },
+  'unmatched-bank': { label: 'Reference', measure: 'Money in', kind: 'hbar', kpis: [['count', 'Unmatched lines', 'int'], ['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['oldest_days', 'Oldest (days)', 'int']] },
+  'payroll-summary': { label: 'Payroll run', measure: 'Gross pay', kind: 'bar', kpis: [['gross', 'Gross pay', 'money'], ['net', 'Net pay', 'money'], ['employer', 'Employer cost', 'money'], ['total_cost', 'Total cost', 'money'], ['runs', 'Runs', 'int']] },
+  'employee-earnings': { label: 'Employee', measure: 'Gross', kind: 'hbar', kpis: [['gross', 'Gross pay', 'money'], ['net', 'Net pay', 'money'], ['employees', 'Employees', 'int'], ['average_gross', 'Average gross', 'money']] },
+  'payroll-liabilities': { label: 'Item', measure: 'Total to pay over', kind: 'donut', kpis: [['withheld', 'Withheld from employees', 'money'], ['employer', 'Paid by employer', 'money'], ['total', 'Total to pay over', 'money']] },
+  'payroll-trend': { label: 'Month', measure: 'Total cost', kind: 'line', kpis: [['total_cost', 'Total cost', 'money'], ['months', 'Months', 'int']] },
+  'adjusted-trial-balance': { label: 'Account', measure: 'Debit', kind: 'hbar', kpis: [['debit', 'Total debit', 'money'], ['credit', 'Total credit', 'money'], ['difference', 'Difference', 'money'], ['accounts', 'Accounts', 'int']] },
+  'account-listing': { label: 'Account', measure: 'Balance', kind: 'hbar', kpis: [['accounts', 'Accounts', 'int'], ['with_balance', 'With a balance', 'int'], ['inactive', 'Inactive', 'int']] },
+  'journal-listing': { label: 'Journal', measure: 'Amount', kind: 'bar', kpis: [['journals', 'Journals', 'int'], ['total', 'Total value', 'money'], ['reversed', 'Reversed', 'int']] },
+  'audit-trail': { label: 'Record', kind: 'bar', kpis: [['events', 'Events', 'int'], ['users', 'Users', 'int'], ['deletes', 'Deletions', 'int']] },
+  'fixed-asset-listing': { label: 'Name', measure: 'Net book value', kind: 'hbar', kpis: [['cost', 'Cost', 'money'], ['depreciation', 'Depreciation', 'money'], ['net_book_value', 'Net book value', 'money'], ['active', 'Active assets', 'int']] },
+  'income-tax': { label: 'Line', measure: 'Amount', kind: 'bar', noNotes: true, kpis: [['profit_before_tax', 'Profit before tax', 'money'], ['estimated_tax', 'Estimated tax', 'money'], ['profit_after_tax', 'Profit after tax', 'money'], ['effective_pct', 'Effective rate', 'pct']] },
+  'vat-summary': { label: 'Entity', pick: 2, kind: 'bar', kpis: [['output', 'VAT charged', 'money'], ['input', 'VAT paid', 'money'], ['net', 'Net VAT', 'money']] },
   'pl-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['revenue', 'Revenue', 'money'], ['gross_profit', 'Gross profit', 'money'], ['net_profit', 'Net profit', 'money'], ['margin_pct', 'Net margin', 'pct']] },
   'balance-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['assets', 'Assets', 'money'], ['liabilities', 'Liabilities', 'money'], ['equity', 'Equity', 'money']] },
   'cash-flow-forecast': { label: 'Period', measure: 'Closing cash', pick: 2, kind: 'bar', kpis: [['opening_cash', 'Cash now', 'money'], ['expected_collections', 'To collect', 'money'], ['expected_payments', 'To pay', 'money'], ['projected_cash', 'Projected cash', 'money'], ['lowest_cash', 'Lowest point', 'money']] },
@@ -125,6 +165,14 @@ const META = {
 };
 const TRIP_FILTERS = ['period', 'customer', 'product', 'transporter', 'driver', 'vehicle', 'shipment'];
 const REPORT_FILTERS = {
+  'stock-status': ['asof', 'product'], 'stock-by-product': ['asof', 'product'], 'stock-by-depot': ['asof', 'product'], 'low-stock': ['asof', 'product'],
+  'stock-movement-summary': ['period', 'product'], 'stock-valuation': ['product'], 'inventory-movement': ['period', 'product'], 'tank-reconciliation': ['period'],
+  'fuel-variance': ['period', 'product'],
+  'bank-balances': ['asof'], 'cash-movement': ['period'], 'cash-trend': ['period'], 'unmatched-bank': ['asof'],
+  'payroll-summary': ['period'], 'employee-earnings': ['period'], 'payroll-liabilities': ['period'], 'payroll-trend': ['period'],
+  'adjusted-trial-balance': ['asof'], 'account-listing': ['asof'], 'journal-listing': ['period'],
+  'audit-trail': ['period', 'model', 'action'], 'fixed-asset-listing': ['asof'], 'income-tax': ['period', 'taxrate'], 'vat-summary': ['period'],
+  'trial-balance': ['period'], 'bank-reconciliation': ['asof'], vat: ['period'],
   'pl-comparison': ['period', 'compare'], 'balance-comparison': ['period', 'compare'], 'cash-flow-forecast': ['days'],
   'fx-realized': ['period'], 'fx-unrealized': ['asof'], 'entity-profitability': ['period', 'country'],
   'vendor-balances': ['asof', 'supplier', 'transporter'], 'unpaid-bills': ['asof', 'supplier', 'transporter'],
@@ -156,9 +204,16 @@ const LOOKUP = {
 };
 const SELECTS = {
   compare: ['Compare with', [['previous', 'The period just before'], ['year', 'Same period last year']]],
+  action: ['Action', [['', 'Any action'], ['CREATE', 'Created'], ['UPDATE', 'Changed'], ['DELETE', 'Deleted'], ['POST', 'Posted'], ['REVERSE', 'Reversed']]],
   days: ['Look ahead', [['30', '30 days'], ['60', '60 days'], ['90', '90 days'], ['180', '6 months']]],
 };
 const REPORT_ICON = {
+  'stock-status': 'bi-fuel-pump', 'stock-by-product': 'bi-droplet-half', 'stock-by-depot': 'bi-houses', 'low-stock': 'bi-exclamation-triangle',
+  'stock-movement-summary': 'bi-arrow-left-right', 'bank-balances': 'bi-bank2', 'cash-movement': 'bi-cash-stack', 'cash-trend': 'bi-graph-up',
+  'unmatched-bank': 'bi-question-circle', 'payroll-summary': 'bi-wallet2', 'employee-earnings': 'bi-person-vcard', 'payroll-liabilities': 'bi-piggy-bank',
+  'payroll-trend': 'bi-bar-chart-line',
+  'adjusted-trial-balance': 'bi-list-columns-reverse', 'account-listing': 'bi-list-ol', 'journal-listing': 'bi-journal-text', 'audit-trail': 'bi-shield-check',
+  'fixed-asset-listing': 'bi-building-gear', 'income-tax': 'bi-percent', 'vat-summary': 'bi-receipt',
   'pl-comparison': 'bi-graph-up-arrow', 'balance-comparison': 'bi-bank', 'cash-flow-forecast': 'bi-cash-coin', 'fx-realized': 'bi-currency-exchange',
   'fx-unrealized': 'bi-arrow-left-right', 'entity-profitability': 'bi-buildings', 'vendor-balances': 'bi-people', 'unpaid-bills': 'bi-receipt',
   'ap-aging-detail': 'bi-hourglass-split', 'purchases-by-vendor': 'bi-shop', 'purchases-by-product': 'bi-fuel-pump', 'open-purchase-orders': 'bi-box-seam',
@@ -503,7 +558,7 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
   const [tick, setTick] = useState(0);
   const now = new Date();
   const blank = {
-    date_from: ymd(new Date(now.getFullYear(), 0, 1)), date_to: ymd(now), compare: 'previous', days: '90', country: '',
+    date_from: ymd(new Date(now.getFullYear(), 0, 1)), date_to: ymd(now), compare: 'previous', days: '90', country: '', model: '', action: '', taxrate: '30', account: '',
     product: '', customer: '', shipment: '', supplier: '', transporter: '', driver: '', vehicle: '', category: '',
   };
   const [filters, setFilters] = useState({ ...blank, ...(saved.filters || {}) });
@@ -640,7 +695,7 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
   /* plain-language insights on the first chosen measure */
   const notes = useMemo(() => {
     // On a statement (profit and loss) the lines are not parts of one whole, so shares would mislead.
-    if (!chart || !active.length || chart.all.length < 2 || A.structured) return [];
+    if (!chart || !active.length || chart.all.length < 2 || A.structured || meta.noNotes) return [];
     const c = active[0];
     const items = chart.all.map((it) => ({ label: it.label, v: it.vals[0] }));
     const total = items.reduce((s, x) => s + x.v, 0);
@@ -739,6 +794,7 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
     fset.includes('compare') && ['Compared with', (SELECTS.compare[1].find(([v]) => v === filters.compare) || [])[1]],
     fset.includes('days') && ['Looking ahead', `${filters.days} days`],
     fset.includes('country') && filters.country && ['Country', filters.country],
+    fset.includes('taxrate') && ['Tax rate', `${filters.taxrate}%`],
     ...fset.filter((k) => LOOKUP[k] && filters[k]).map((k) => [LOOKUP[k][0], nameOf(k, filters[k])]),
   ].filter(Boolean);
   const dirty = JSON.stringify(draft) !== JSON.stringify(filters);
@@ -815,13 +871,19 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
                   {fset.includes('asof') && (
                     <label>As at<input type="date" className="form-control" value={draft.date_to} onChange={(e) => setDraft({ ...draft, date_to: e.target.value })} /></label>
                   )}
-                  {['compare', 'days'].filter((k) => fset.includes(k)).map((k) => (
+                  {['compare', 'days', 'action'].filter((k) => fset.includes(k)).map((k) => (
                     <label key={k}>{SELECTS[k][0]}
                       <select className="form-select" value={draft[k]} onChange={(e) => setDraft({ ...draft, [k]: e.target.value })}>
                         {SELECTS[k][1].map(([v, text]) => <option key={v} value={v}>{text}</option>)}
                       </select>
                     </label>
                   ))}
+                  {fset.includes('model') && (
+                    <label>Record type<input className="form-control" placeholder="e.g. Shipment" value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} /></label>
+                  )}
+                  {fset.includes('taxrate') && (
+                    <label>Tax rate (%)<input type="number" min="0" max="100" step="0.5" className="form-control" value={draft.taxrate} onChange={(e) => setDraft({ ...draft, taxrate: e.target.value })} /></label>
+                  )}
                   {fset.includes('country') && (
                     <label>Country
                       <input className="form-control" list="rpt-countries" placeholder="All" value={draft.country} onChange={(e) => setDraft({ ...draft, country: e.target.value.toUpperCase() })} />

@@ -157,6 +157,10 @@ const NAV = [
     { label: 'Haulier performance', path: '/reports/hauliers',  roles: REPORTS,     page: 'reports/HaulierPerformance' },
     { label: 'Trip performance',    path: '/reports/trips',     roles: REPORTS,     page: 'reports/TripPerformance' },
     { label: 'Expense analysis',    path: '/reports/expenses',  roles: REPORTS,     page: 'reports/ExpenseAnalysis' },
+    { label: 'Accountant and tax',  path: '/reports/accountant', roles: FIN_REPORTS, page: 'reports/AccountantTax' },
+    { label: 'Inventory',           path: '/reports/inventory', roles: REPORTS,     page: 'reports/Inventory' },
+    { label: 'Banking',             path: '/reports/banking',   roles: FIN_REPORTS, page: 'reports/Banking' },
+    { label: 'Payroll',             path: '/reports/payroll',   roles: FIN_REPORTS, page: 'reports/Payroll' },
     { label: 'All reports',         path: '/reports',           roles: REPORTS,     page: 'reports/Reports' },
   ]},
 

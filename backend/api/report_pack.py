@@ -1124,6 +1124,422 @@ def report_customer_statement(f):
             'summary': {'currency': X.ccy, 'opening': opening, 'invoiced': charges, 'received': pays, 'closing': bal, 'customer': cust.name}}
 
 
+# ============================================================================================= 6. ACCOUNTANT AND TAX
+def _signed(a, d, c):
+    """Balance in the account's natural direction: assets and expenses by debit, the rest by credit."""
+    return (d - c) if a.account_type in ('ASSET', 'EXPENSE') else (c - d)
+
+
+def report_adjusted_trial_balance(f):
+    X = _Fx(f)
+    dt = f['date_to']
+    rows, td, tc = [], D0, D0
+    items = sorted(svc._account_balances(f['company_ids'], None, dt, None, False).items(), key=lambda x: (x[0].company_id, x[0].code))
+    for a, (d, c) in items:
+        if d == c:
+            continue
+        net = X.fn(a.company_id, d - c, dt)
+        deb, cre = (net, D0) if net > 0 else (D0, -net)
+        td, tc = td + deb, tc + cre
+        rows.append([X.company(a.company_id).code, a.code, a.name, a.account_type.title(), deb, cre])
+    if rows:
+        rows.append(['', '', 'TOTAL', '', td, tc])
+    return {'title': _ccy_title(f'Adjusted Trial Balance as at {dt}', X),
+            'columns': ['Entity', 'Code', 'Account', 'Type', 'Debit', 'Credit'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'debit': td, 'credit': tc, 'difference': td - tc, 'accounts': max(len(rows) - 1, 0),
+                        'balanced': abs(td - tc) < Decimal('0.05')}}
+
+
+def report_account_listing(f):
+    X = _Fx(f)
+    dt = f['date_to']
+    bal = {a.id: (a, d, c) for a, (d, c) in svc._account_balances(f['company_ids'], None, dt, None, False).items()}
+    rows = []
+    for a in m.Account.objects.filter(company_id__in=f['company_ids']).order_by('company_id', 'code'):
+        _, d, c = bal.get(a.id, (a, D0, D0))
+        rows.append([X.company(a.company_id).code, a.code, a.name, a.account_type.title(), a.subtype.replace('_', ' ').title(),
+                     X.fn(a.company_id, _signed(a, d, c), dt), 'Yes' if a.is_postable else 'Heading', 'Yes' if a.is_active else 'No'])
+    used = sum(1 for r in rows if r[5] != 0)
+    return {'title': _ccy_title(f'Account Listing as at {dt}', X),
+            'columns': ['Entity', 'Code', 'Account', 'Type', 'Subtype', 'Balance', 'Posting allowed', 'Active'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'accounts': len(rows), 'with_balance': used,
+                        'inactive': sum(1 for r in rows if r[7] == 'No')}}
+
+
+def report_journal_listing(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.Journal.objects.filter(company_id__in=f['company_ids'], date__gte=df, date__lte=dt).select_related('posted_by').order_by('-date', '-id')
+    if f['account']:
+        qs = qs.filter(lines__account_id=f['account']).distinct()
+    rows, tot = [], D0
+    for j in qs[:3000]:
+        amt = X.fn(j.company_id, j.total_debit, j.date)
+        tot += amt
+        rows.append([j.date, j.reference, j.source_type.replace('_', ' ').title() or 'Manual', j.description, amt,
+                     j.status.title(), str(j.posted_by) if j.posted_by_id else 'System'])
+    return {'title': _ccy_title(f'Journal Listing, {df} to {dt}', X),
+            'columns': ['Date', 'Journal', 'Source', 'Description', 'Amount', 'Status', 'Posted by'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'journals': len(rows), 'total': tot, 'reversed': sum(1 for r in rows if r[5] == 'Reversed'),
+                        'note': 'The newest 3000 journals are shown.' if len(rows) >= 3000 else ''}}
+
+
+def report_audit_trail(f):
+    df, dt = _period(f)
+    p = _p(f)
+    qs = m.AuditLog.objects.filter(Q(company_id__in=f['company_ids']) | Q(company__isnull=True),
+                                   created_at__date__gte=df, created_at__date__lte=dt).select_related('user', 'company').order_by('-created_at')
+    if p.get('model'):
+        qs = qs.filter(model_name__icontains=p['model'])
+    if p.get('action'):
+        qs = qs.filter(action__iexact=p['action'])
+    rows = []
+    for a in qs[:3000]:
+        ch = a.changes if isinstance(a.changes, dict) else {}
+        what = ', '.join(list(ch.keys())[:4]) + (' ...' if len(ch) > 4 else '')
+        rows.append([a.created_at.strftime('%Y-%m-%d %H:%M:%S'), str(a.user) if a.user_id else 'System', a.company.code if a.company_id else '',
+                     a.action.title(), a.model_name, a.object_repr or a.object_id, what])
+    users = {r[1] for r in rows}
+    return {'title': f'Audit Trail, {df} to {dt}',
+            'columns': ['When', 'User', 'Entity', 'Action', 'Record type', 'Record', 'What changed'], 'rows': rows,
+            'summary': {'events': len(rows), 'users': len(users), 'deletes': sum(1 for r in rows if r[3].lower().startswith('delet')),
+                        'note': 'The newest 3000 events are shown.' if len(rows) >= 3000 else ''}}
+
+
+def report_fixed_asset_listing(f):
+    X = _Fx(f)
+    dt = f['date_to']
+    qs = m.FixedAsset.objects.filter(company_id__in=f['company_ids'], acquisition_date__lte=dt).order_by('company_id', 'category', 'name')
+    rows, cost, dep = [], D0, D0
+    for a in qs:
+        c, d = X.fn(a.company_id, a.cost, dt), X.fn(a.company_id, a.accumulated_depreciation, dt)
+        active = a.status == 'ACTIVE'
+        if active:
+            cost, dep = cost + c, dep + d
+        rows.append([a.reference, a.name, X.company(a.company_id).code, a.category.title(), a.acquisition_date, c, d, c - d,
+                     a.useful_life_months, a.status.title()])
+    return {'title': _ccy_title(f'Fixed Asset Listing as at {dt}', X),
+            'columns': ['Asset', 'Name', 'Entity', 'Category', 'Acquired', 'Cost', 'Accumulated depreciation', 'Net book value', 'Life (months)', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'cost': cost, 'depreciation': dep, 'net_book_value': cost - dep,
+                                      'active': sum(1 for r in rows if r[9] == 'Active'), 'assets': len(rows)}}
+
+
+def report_income_tax(f):
+    """An ESTIMATE of income tax from the profit and loss. Rates and allowances must be checked by a tax professional."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    rate = Decimal(str(_p(f).get('taxrate') or 30))
+    rev, cogs, opex = _pl_parts(f, df, dt, X)
+    r, c, o = sum(rev.values(), D0), sum(cogs.values(), D0), sum(opex.values(), D0)
+    pbt = r - c - o
+    tax = q2(max(pbt, D0) * rate / 100)
+    rows = [['Revenue', r], ['Cost of sales', -c], ['Gross profit', r - c], ['Operating and finance expenses', -o],
+            ['Profit before tax', pbt], [f'Income tax at {rate}% (estimate)', -tax], ['Profit after tax', pbt - tax]]
+    return {'title': _ccy_title(f'Income Tax Estimate, {df} to {dt}', X), 'columns': ['Line', 'Amount'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'profit_before_tax': pbt, 'estimated_tax': tax, 'profit_after_tax': pbt - tax, 'rate': rate,
+                        'effective_pct': _pct(tax, pbt) if pbt > 0 else D0,
+                        'note': 'An estimate on accounting profit: no allowances, losses or disallowed costs. Confirm with your tax adviser.'}}
+
+
+def report_vat_summary(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    rows, out_t, in_t = [], D0, D0
+    for co in m.Company.objects.filter(id__in=f['company_ids']):
+        got = {}
+        for key in ('VAT_OUTPUT', 'VAT_INPUT'):
+            acc = m.AccountMapping.objects.filter(company=co, key=key).first()
+            if not acc:
+                continue
+            s = m.JournalLine.objects.filter(account=acc.account, journal__date__gte=df, journal__date__lte=dt) \
+                .aggregate(d=Sum('debit'), c=Sum('credit'))
+            got[key] = (s['c'] or D0) - (s['d'] or D0) if key == 'VAT_OUTPUT' else (s['d'] or D0) - (s['c'] or D0)
+        o, i = X.fn(co.id, got.get('VAT_OUTPUT', D0), dt), X.fn(co.id, got.get('VAT_INPUT', D0), dt)
+        out_t, in_t = out_t + o, in_t + i
+        rows.append([co.code, o, i, o - i, 'Payable' if o - i > 0 else 'Refundable' if o - i < 0 else 'Nil'])
+    return {'title': _ccy_title(f'VAT Summary, {df} to {dt}', X),
+            'columns': ['Entity', 'VAT charged on sales', 'VAT paid on purchases', 'Net VAT', 'Position'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'output': out_t, 'input': in_t, 'net': out_t - in_t}}
+
+
+# ============================================================================================= 7. INVENTORY
+_IN = ('OPENING', 'RECEIPT', 'TRANSFER_IN', 'RETURN_IN', 'ADJ_IN')
+_OUT = ('ISSUE', 'TRANSFER_OUT', 'RETURN_OUT', 'ADJ_OUT')
+
+
+def _stock(f, X):
+    """One row per tank that holds or can hold fuel, with its current litres and value in the reporting currency."""
+    dt = f['date_to']
+    qs = m.StockBalance.objects.filter(company_id__in=f['company_ids']).select_related('tank__depot', 'product', 'company')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    out = []
+    for b in qs:
+        cap, low = b.tank.capacity or D0, b.tank.min_level or D0
+        out.append({'b': b, 'depot': b.tank.depot.name, 'tank': b.tank.code if hasattr(b.tank, 'code') else str(b.tank),
+                    'product': b.product.name, 'litres': b.quantity, 'cap': cap, 'low': low,
+                    'value': X.fn(b.company_id, b.value, dt), 'status': b.tank.status})
+    return out
+
+
+def report_stock_status(f):
+    X = _Fx(f)
+    rows, lit, val, below = [], D0, D0, 0
+    for s in sorted(_stock(f, X), key=lambda s: (s['depot'], s['tank'])):
+        fill = _pct(s['litres'], s['cap'])
+        flag = 'Below minimum' if s['litres'] <= s['low'] and s['low'] else ('Empty' if not s['litres'] else 'OK')
+        below += flag == 'Below minimum'
+        lit, val = lit + s['litres'], val + s['value']
+        rows.append([s['depot'], s['tank'], s['product'], s['litres'], s['cap'], fill, s['low'], s['value'],
+                     q2(s['value'] / s['litres']) if s['litres'] else D0, flag])
+    return {'title': _ccy_title(f'Stock Status as at {f["date_to"]}', X),
+            'columns': ['Depot', 'Tank', 'Product', 'Litres', 'Capacity', 'Full %', 'Minimum level', 'Value', 'Cost per litre', 'Status'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'litres': lit, 'value': val, 'tanks': len(rows), 'below_minimum': below,
+                        'note': 'Stock is the current balance held in each tank.'}}
+
+
+def _stock_group(f, key, title, first):
+    X = _Fx(f)
+    acc = defaultdict(lambda: [D0, D0, D0, set()])
+    for s in _stock(f, X):
+        a = acc[s[key]]
+        a[0] += s['litres']; a[1] += s['value']; a[2] += s['cap']; a[3].add(s['tank'])
+    rows = [[k, a[0], a[1], q2(a[1] / a[0]) if a[0] else D0, a[2], _pct(a[0], a[2]), len(a[3])]
+            for k, a in sorted(acc.items(), key=lambda x: -x[1][1])]
+    lit, val = sum((r[1] for r in rows), D0), sum((r[2] for r in rows), D0)
+    if rows:
+        rows.append(['TOTAL', lit, val, q2(val / lit) if lit else D0, sum((r[4] for r in rows), D0), '', sum(r[6] for r in rows)])
+    return {'title': _ccy_title(f'{title} as at {f["date_to"]}', X),
+            'columns': [first, 'Litres', 'Value', 'Cost per litre', 'Capacity', 'Full %', 'Tanks'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'litres': lit, 'value': val, 'groups': max(len(rows) - 1, 0)}}
+
+
+def report_stock_by_product(f):
+    return _stock_group(f, 'product', 'Stock by Product', 'Product')
+
+
+def report_stock_by_depot(f):
+    return _stock_group(f, 'depot', 'Stock by Depot', 'Depot')
+
+
+def report_low_stock(f):
+    """The reorder list: tanks at or below their minimum level, and the litres needed to fill them."""
+    X = _Fx(f)
+    rows, need = [], D0
+    for s in _stock(f, X):
+        if s['status'] != 'ACTIVE' or not s['low'] or s['litres'] > s['low']:
+            continue
+        gap = max(s['cap'] - s['litres'], D0)
+        need += gap
+        rows.append([s['depot'], s['tank'], s['product'], s['litres'], s['low'], s['low'] - s['litres'], gap,
+                     'Empty' if not s['litres'] else 'Below minimum'])
+    rows.sort(key=lambda r: r[3] - r[4])
+    return {'title': f'Low Stock, reorder list as at {f["date_to"]}',
+            'columns': ['Depot', 'Tank', 'Product', 'Litres now', 'Minimum level', 'Short of minimum', 'To fill the tank', 'Status'], 'rows': rows,
+            'summary': {'tanks': len(rows), 'to_fill': need, 'empty': sum(1 for r in rows if r[7] == 'Empty')}}
+
+
+def report_stock_movement_summary(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.StockMovement.objects.filter(company_id__in=f['company_ids'], movement_date__gte=df, movement_date__lte=dt).select_related('product')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    acc = defaultdict(lambda: {'rec': D0, 'iss': D0, 'tin': D0, 'tout': D0, 'adj': D0, 'rv': D0, 'iv': D0})
+    for mv in qs:
+        a, q = acc[mv.product.name], mv.quantity
+        if mv.movement_type in ('RECEIPT', 'OPENING', 'RETURN_IN'):
+            a['rec'] += q; a['rv'] += X.fn(mv.company_id, mv.total_cost, mv.movement_date)
+        elif mv.movement_type in ('ISSUE', 'RETURN_OUT'):
+            a['iss'] += q; a['iv'] += X.fn(mv.company_id, mv.total_cost, mv.movement_date)
+        elif mv.movement_type == 'TRANSFER_IN':
+            a['tin'] += q
+        elif mv.movement_type == 'TRANSFER_OUT':
+            a['tout'] += q
+        elif mv.movement_type == 'ADJ_IN':
+            a['adj'] += q
+        elif mv.movement_type == 'ADJ_OUT':
+            a['adj'] -= q
+    rows = [[k, a['rec'], a['iss'], a['tin'], a['tout'], a['adj'], a['rec'] + a['tin'] + a['adj'] - a['iss'] - a['tout'], a['rv'], a['iv']]
+            for k, a in sorted(acc.items())]
+    tot = [sum((r[i] for r in rows), D0) for i in range(1, 9)]
+    if rows:
+        rows.append(['TOTAL'] + tot)
+    return {'title': _ccy_title(f'Stock Movement Summary, {df} to {dt}', X),
+            'columns': ['Product', 'Received (L)', 'Issued (L)', 'Transfers in (L)', 'Transfers out (L)', 'Adjustments (L)', 'Net change (L)', 'Value received', 'Value issued'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'received': tot[0], 'issued': tot[1], 'net': tot[5], 'received_value': tot[6], 'issued_value': tot[7],
+                                      'products': max(len(rows) - 1, 0)}}
+
+
+# ============================================================================================= 8. BANKING
+def _bank_amt(X, ba, amount, on):
+    """An amount in the bank account's own currency, in the reporting currency."""
+    if not amount:
+        return D0
+    if ba.currency_id == X.ccy:
+        return q2(Decimal(amount))
+    if ba.currency_id == X.company(ba.company_id).functional_currency_id:
+        return X.fn(ba.company_id, amount, on)
+    return q2(Decimal(amount) * svc.get_rate(ba.currency_id, X.ccy, on)[0])
+
+
+def report_bank_balances(f):
+    X = _Fx(f)
+    dt = f['date_to']
+    rows, tot = [], D0
+    for ba in m.BankAccount.objects.filter(company_id__in=f['company_ids'], is_active=True).select_related('gl_account', 'currency').order_by('company_id', 'account_type', 'name'):
+        s = m.JournalLine.objects.filter(account_id=ba.gl_account_id, journal__date__lte=dt).aggregate(d=Sum('debit'), c=Sum('credit'))
+        bal = X.fn(ba.company_id, (s['d'] or D0) - (s['c'] or D0), dt)
+        rec = m.BankReconciliation.objects.filter(bank_account=ba, statement_date__lte=dt).order_by('-statement_date', '-id').first()
+        tot += bal
+        rows.append([X.company(ba.company_id).code, ba.name, ba.account_type.title(), ba.bank_name or '', ba.currency_id, bal,
+                     rec.statement_date if rec else '', rec.difference if rec else '', rec.status.title() if rec else 'Never'])
+    if rows:
+        rows.append(['', 'TOTAL', '', '', '', tot, '', '', ''])
+    return {'title': _ccy_title(f'Bank and Cash Balances as at {dt}', X),
+            'columns': ['Entity', 'Account', 'Type', 'Bank', 'Account currency', 'Balance (books)', 'Last reconciled', 'Difference then', 'Reconciliation'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': tot, 'accounts': max(len(rows) - 1, 0),
+                        'never_reconciled': sum(1 for r in rows if r[8] == 'Never')}}
+
+
+def _payments(f, X, df, dt):
+    qs = m.Payment.objects.filter(company_id__in=f['company_ids'], status='POSTED', payment_date__gte=df, payment_date__lte=dt) \
+        .select_related('bank_account', 'customer', 'supplier', 'transporter')
+    return [(p, X.doc(p, p.amount, p.payment_date)) for p in qs]
+
+
+def report_cash_movement(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    acc = defaultdict(lambda: [D0, D0, 0, 0])
+    for p, amt in _payments(f, X, df, dt):
+        a = acc[(X.company(p.company_id).code, p.bank_account.name, p.method.title())]
+        if p.direction == 'RECEIPT':
+            a[0] += amt; a[2] += 1
+        else:
+            a[1] += amt; a[3] += 1
+    rows = [[k[0], k[1], k[2], a[0], a[1], a[0] - a[1], a[2], a[3]] for k, a in sorted(acc.items())]
+    tot = [sum((r[i] for r in rows), D0) for i in (3, 4, 5, 6, 7)]
+    if rows:
+        rows.append(['', 'TOTAL', '', *tot])
+    return {'title': _ccy_title(f'Cash Movement by Account, {df} to {dt}', X),
+            'columns': ['Entity', 'Account', 'Method', 'Money in', 'Money out', 'Net', 'Receipts', 'Payments'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'money_in': tot[0], 'money_out': tot[1], 'net': tot[2], 'receipts': tot[3], 'payments': tot[4]}}
+
+
+def report_cash_trend(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    mi, mo = _tally(), _tally()
+    for p, amt in _payments(f, X, df, dt):
+        (mi if p.direction == 'RECEIPT' else mo)[_month(p.payment_date)] += amt
+    rows, run = [], D0
+    for mth in _months(df, dt):
+        run += mi[mth] - mo[mth]
+        rows.append([mth, mi[mth], mo[mth], mi[mth] - mo[mth], run])
+    ti, to = sum(mi.values(), D0), sum(mo.values(), D0)
+    return {'title': _ccy_title(f'Cash In and Out by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Money in', 'Money out', 'Net', 'Running net'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'money_in': ti, 'money_out': to, 'net': ti - to, 'months': len(rows)}}
+
+
+def report_unmatched_bank(f):
+    X = _Fx(f)
+    dt = f['date_to']
+    qs = m.BankTransaction.objects.filter(company_id__in=f['company_ids'], status='UNMATCHED', txn_date__lte=dt) \
+        .select_related('bank_account__currency').order_by('txn_date', 'id')
+    rows, tin, tout = [], D0, D0
+    for t in qs[:3000]:
+        i, o = _bank_amt(X, t.bank_account, t.money_in, t.txn_date), _bank_amt(X, t.bank_account, t.money_out, t.txn_date)
+        tin, tout = tin + i, tout + o
+        rows.append([t.txn_date, t.bank_account.name, t.reference, t.description, i, o, (dt - t.txn_date).days])
+    return {'title': _ccy_title(f'Unmatched Bank Transactions as at {dt}', X),
+            'columns': ['Date', 'Account', 'Reference', 'Description', 'Money in', 'Money out', 'Days waiting'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'count': len(rows), 'money_in': tin, 'money_out': tout,
+                        'oldest_days': max((r[6] for r in rows), default=0)}}
+
+
+# ============================================================================================= 9. PAYROLL
+def _slips(f, df, dt):
+    return m.Payslip.objects.filter(run__company_id__in=f['company_ids'], run__status='POSTED', run__period_end__gte=df, run__period_end__lte=dt) \
+        .select_related('run', 'employee__department')
+
+
+def report_payroll_summary(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    acc = defaultdict(lambda: [D0] * 5 + [0])
+    for s in _slips(f, df, dt):
+        k, a = s.run.period_end, acc[(s.run.reference, s.run.period_start, s.run.period_end)]
+        for i, v in enumerate((s.gross, s.total_deductions, s.net_pay, s.total_employer)):
+            a[i] += X.fn(s.run.company_id, v, k)
+        a[4] += X.fn(s.run.company_id, s.gross + s.total_employer, k)
+        a[5] += 1
+    rows = [[k[0], k[1], k[2], a[5], a[0], a[1], a[2], a[3], a[4]] for k, a in sorted(acc.items(), key=lambda x: x[0][2])]
+    tot = [sum((r[i] for r in rows), D0) for i in range(4, 9)]
+    if rows:
+        rows.append(['TOTAL', '', '', '', *tot])
+    return {'title': _ccy_title(f'Payroll Summary, {df} to {dt}', X),
+            'columns': ['Payroll run', 'From', 'To', 'Employees', 'Gross pay', 'Deductions', 'Net pay', 'Employer cost', 'Total cost'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'gross': tot[0], 'deductions': tot[1], 'net': tot[2], 'employer': tot[3], 'total_cost': tot[4],
+                        'runs': max(len(rows) - 1, 0)}}
+
+
+def report_employee_earnings(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    acc = defaultdict(lambda: [D0] * 6 + [0])
+    for s in _slips(f, df, dt):
+        k, a = s.run.period_end, acc[s.employee_id]
+        for i, v in enumerate((s.basic, s.allowances, s.overtime, s.gross, s.total_deductions, s.net_pay)):
+            a[i] += X.fn(s.run.company_id, v, k)
+        a[6] += 1
+    emp = {e.id: e for e in m.Employee.objects.filter(id__in=list(acc)).select_related('department')}
+    rows = [[emp[i].full_name, emp[i].job_title or '', emp[i].department.name if emp[i].department_id else '', a[6], *a[:6]]
+            for i, a in sorted(acc.items(), key=lambda x: -x[1][3])]
+    tot = [sum((r[i] for r in rows), D0) for i in range(4, 10)]
+    if rows:
+        rows.append(['TOTAL', '', '', '', *tot])
+    return {'title': _ccy_title(f'Employee Earnings, {df} to {dt}', X),
+            'columns': ['Employee', 'Job title', 'Department', 'Payslips', 'Basic', 'Allowances', 'Overtime', 'Gross', 'Deductions', 'Net pay'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'gross': tot[3], 'net': tot[5], 'employees': max(len(rows) - 1, 0),
+                        'average_gross': q2(tot[3] / (len(rows) - 1)) if len(rows) > 1 else D0}}
+
+
+def report_payroll_liabilities(f):
+    """What payroll deductions and employer contributions the company owes to others (PAYE, pension, insurance ...)."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    acc = defaultdict(lambda: [D0, D0])
+    for s in _slips(f, df, dt):
+        k = s.run.period_end
+        for code, v in (s.deductions or {}).items():
+            acc[code][0] += X.fn(s.run.company_id, Decimal(str(v)), k)
+        for code, v in (s.employer_contributions or {}).items():
+            acc[code][1] += X.fn(s.run.company_id, Decimal(str(v)), k)
+    rows = [[c, a[0], a[1], a[0] + a[1]] for c, a in sorted(acc.items(), key=lambda x: -(x[1][0] + x[1][1]))]
+    tot = [sum((r[i] for r in rows), D0) for i in (1, 2, 3)]
+    if rows:
+        rows.append(['TOTAL', *tot])
+    return {'title': _ccy_title(f'Payroll Liabilities, {df} to {dt}', X),
+            'columns': ['Item', 'Withheld from employees', 'Paid by employer', 'Total to pay over'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'withheld': tot[0], 'employer': tot[1], 'total': tot[2], 'items': max(len(rows) - 1, 0)}}
+
+
+def report_payroll_trend(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g, n, e, c = _tally(), _tally(), _tally(), defaultdict(int)
+    for s in _slips(f, df, dt):
+        k, mth = s.run.period_end, _month(s.run.period_end)
+        g[mth] += X.fn(s.run.company_id, s.gross, k); n[mth] += X.fn(s.run.company_id, s.net_pay, k)
+        e[mth] += X.fn(s.run.company_id, s.total_employer, k); c[mth] += 1
+    rows = [[mth, c[mth], g[mth], n[mth], e[mth], g[mth] + e[mth]] for mth in _months(df, dt)]
+    return {'title': _ccy_title(f'Payroll by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Payslips', 'Gross pay', 'Net pay', 'Employer cost', 'Total cost'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total_cost': sum((r[5] for r in rows), D0), 'months': len(rows)}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -1142,6 +1558,16 @@ def register(R):
         'expense-by-category': (report_expense_by_category, Rr), 'expense-by-payee': (report_expense_by_payee, Rr),
         'expense-trend': (report_expense_trend, Rr), 'expense-by-shipment': (report_expense_by_shipment, Rr),
         'expense-by-vehicle': (report_expense_by_vehicle, Rr),
+        'adjusted-trial-balance': (report_adjusted_trial_balance, F), 'account-listing': (report_account_listing, F),
+        'journal-listing': (report_journal_listing, F), 'audit-trail': (report_audit_trail, F),
+        'fixed-asset-listing': (report_fixed_asset_listing, F), 'income-tax': (report_income_tax, F), 'vat-summary': (report_vat_summary, F),
+        'stock-status': (report_stock_status, Rr), 'stock-by-product': (report_stock_by_product, Rr),
+        'stock-by-depot': (report_stock_by_depot, Rr), 'low-stock': (report_low_stock, Rr),
+        'stock-movement-summary': (report_stock_movement_summary, Rr),
+        'bank-balances': (report_bank_balances, F), 'cash-movement': (report_cash_movement, F), 'cash-trend': (report_cash_trend, F),
+        'unmatched-bank': (report_unmatched_bank, F),
+        'payroll-summary': (report_payroll_summary, F), 'employee-earnings': (report_employee_earnings, F),
+        'payroll-liabilities': (report_payroll_liabilities, F), 'payroll-trend': (report_payroll_trend, F),
     })
     AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
     R.update({

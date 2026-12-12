@@ -1708,6 +1708,23 @@ class FixedAsset(Doc):
     def net_book_value(self): return self.cost - self.accumulated_depreciation
 
 
+class Budget(Stamped):
+    """What the company plans to earn or spend on one profit-and-loss account in one month (entered in USD)."""
+    company = FK('Company')
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    account = FK('Account')
+    currency = FK('Currency', default='USD')
+    amount = Money()
+    notes = Char(200)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['company', 'year', 'month', 'account'], name='budget_uniq')]
+        ordering = ['company', 'year', 'month', 'account']
+
+    def __str__(self): return f'{self.account} {self.year}-{self.month:02d}'
+
+
 class AssetDepreciation(Stamped):
     company = FK('Company')
     asset = FK('FixedAsset')
