@@ -1,10 +1,12 @@
 /**
  * Audit trail.
- * - GET /audit-logs/          readOnly (filter by company, user, action, model_name; search)
+ * - GET /audit-logs/          readOnly (filter by company, user, action, model_name, ip_address; search)
  * - GET /audit-logs/verify/   verify_audit_chain() ? { ok, tampered_ids }
  *
  * Audit log entries are immutable and hash-chained: each row hashes the previous hash.
  * Any tampering (or re-ordered rows) shows up in the verify endpoint.
+ * Each entry records the client IP of the request that caused it (blank for old entries
+ * and for background jobs that run without a request).
  * Paging is server-side (50 per page), so this page keeps its own pager.
  */
 import { useCallback, useEffect, useState } from 'react';
@@ -20,6 +22,7 @@ const ACTIONS = [
   'SUBMIT_APPROVAL', 'APPROVAL_APPROVED', 'APPROVAL_REJECTED',
   'POST_PAYMENT', 'APPROVE_PAYMENT', 'POST_EXPENSE', 'POST_PURCHASE_INVOICE',
   'POST_SALES_INVOICE', 'SHIPMENT_STATUS', 'RECEIVE_GOODS', 'FINAL_COST_SHEET',
+  'IMPORT_PO_COSTS', 'BUDGET_SAVE',
 ];
 
 function fmtDateTime(v) {
@@ -80,7 +83,6 @@ export default function AuditLog() {
       {/* ---------- Page header ---------- */}
       <div className="page-header">
         <div className="page-header__lead">
-          
           <div className="page-header__text">
             <h1 className="page-title">Audit log</h1>
             <p className="page-subtitle">Append-only, hash-chained history of every change</p>
@@ -123,7 +125,7 @@ export default function AuditLog() {
             <input
               type="text"
               className="form-control"
-              placeholder="Search object, id, action..."
+              placeholder="Search object, id, action, IP address..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               aria-label="Search audit log"
@@ -204,7 +206,7 @@ export default function AuditLog() {
                     <th>Action</th>
                     <th>Model</th>
                     <th>Object</th>
-                    <th>IP</th>
+                    <th>IP address</th>
                     <th className="text-center" style={{ width: '5rem' }}>Actions</th>
                   </tr>
                 </thead>
@@ -218,7 +220,7 @@ export default function AuditLog() {
                       <td className="cell-name" style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {r.object_repr || `#${r.object_id}`}
                       </td>
-                      <td>{r.ip_address || '—'}</td>
+                      <td className="cell-mono" style={{ whiteSpace: 'nowrap' }}>{r.ip_address || '—'}</td>
                       <td onClick={(e) => e.stopPropagation()}>
                         <div className="row-actions">
                           <button className="btn btn-icon" title="Details" aria-label="Details" onClick={() => setDetails(r)}>
@@ -260,12 +262,16 @@ export default function AuditLog() {
         >
           <h6 className="modal-section-title"><i className="bi bi-info-circle" aria-hidden="true"></i>Entry</h6>
           <div className="kv">
+            <div className="kv__item"><div className="kv__label">Entry #</div><div className="kv__value cell-mono">{details.id}</div></div>
             <div className="kv__item"><div className="kv__label">When</div><div className="kv__value">{fmtDateTime(details.created_at)}</div></div>
             <div className="kv__item"><div className="kv__label">User</div><div className="kv__value">{details.user_label || details.user || '—'}</div></div>
+            <div className="kv__item"><div className="kv__label">IP address</div><div className="kv__value cell-mono">{details.ip_address || '—'}</div></div>
+            <div className="kv__item"><div className="kv__label">Action</div><div className="kv__value cell-mono">{details.action}</div></div>
+            <div className="kv__item"><div className="kv__label">Company</div><div className="kv__value">{details.company_label || details.company || '—'}</div></div>
             <div className="kv__item"><div className="kv__label">Model</div><div className="kv__value cell-mono">{details.model_name}</div></div>
             <div className="kv__item"><div className="kv__label">Object id</div><div className="kv__value cell-mono">{details.object_id}</div></div>
-            <div className="kv__item"><div className="kv__label">IP</div><div className="kv__value">{details.ip_address || '—'}</div></div>
             <div className="kv__item"><div className="kv__label">Hash</div><div className="kv__value cell-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{details.hash}</div></div>
+            <div className="kv__item"><div className="kv__label">Previous hash</div><div className="kv__value cell-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{details.prev_hash || '—'}</div></div>
           </div>
           {details.changes && Object.keys(details.changes).length > 0 && (
             <>
