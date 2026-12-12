@@ -1540,6 +1540,193 @@ def report_payroll_trend(f):
             'summary': {'currency': X.ccy, 'total_cost': sum((r[5] for r in rows), D0), 'months': len(rows)}}
 
 
+# ============================================================================================= 10. BUDGET
+_CAT_ORDER = {'Revenue': 0, 'Cost of sales': 1, 'Expenses': 2}
+
+
+def _category(a):
+    if a.account_type == 'REVENUE':
+        return 'Revenue'
+    return 'Cost of sales' if a.subtype == 'COGS' else 'Expenses'
+
+
+def _month_bounds(mth, df, dt):
+    y, n = int(mth[:4]), int(mth[5:])
+    start = date(y, n, 1)
+    end = (date(y + 1, 1, 1) if n == 12 else date(y, n + 1, 1)) - timedelta(days=1)
+    return max(start, df), min(end, dt)
+
+
+def _budgets(f, X, months):
+    """{(account_id, 'YYYY-MM'): amount in the reporting currency} and {account_id: Account}."""
+    want = {(int(k[:4]), int(k[5:])) for k in months}
+    out, accs = defaultdict(lambda: D0), {}
+    qs = m.Budget.objects.filter(company_id__in=f['company_ids'], year__in={y for y, _ in want}).select_related('account')
+    for b in qs:
+        if (b.year, b.month) not in want or not b.amount:
+            continue
+        on = date(b.year, b.month, 1)
+        amt = q2(b.amount) if b.currency_id == X.ccy else q2(b.amount * svc.get_rate(b.currency_id, X.ccy, on)[0])
+        out[(b.account_id, f'{b.year}-{b.month:02d}')] += amt
+        accs[b.account_id] = b.account
+    return out, accs
+
+
+def _actuals(f, X, months, df, dt):
+    """{(account_id, 'YYYY-MM'): actual in the reporting currency, in the account's natural direction}."""
+    out, accs = defaultdict(lambda: D0), {}
+    for mth in months:
+        s, e = _month_bounds(mth, df, dt)
+        if s > e:
+            continue
+        for a, (d, c) in svc._account_balances(f['company_ids'], s, e, ('REVENUE', 'EXPENSE'), True).items():
+            if d == c:
+                continue
+            k = X.f(a.company_id, e)
+            out[(a.id, mth)] += q2((c - d) * k) if a.account_type == 'REVENUE' else q2((d - c) * k)
+            accs[a.id] = a
+    return out, accs
+
+
+def _fav(cat, budget, actual):
+    """Variance as 'good is positive': revenue above plan, or costs below plan."""
+    return actual - budget if cat == 'Revenue' else budget - actual
+
+
+def _bva(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    months = _months(df, dt)
+    bud, ba = _budgets(f, X, months)
+    act, aa = _actuals(f, X, months, df, dt)
+    accs = {**ba, **aa}
+    per = {}
+    for (aid, _m), v in bud.items():
+        per.setdefault(aid, [D0, D0])[0] += v
+    for (aid, _m), v in act.items():
+        per.setdefault(aid, [D0, D0])[1] += v
+    return X, df, dt, months, accs, per, bool(bud)
+
+
+def _totals(accs, per):
+    t = {c: [D0, D0] for c in _CAT_ORDER}
+    for aid, (b, a) in per.items():
+        c = _category(accs[aid])
+        t[c][0] += b; t[c][1] += a
+    rb, ra = t['Revenue']
+    cb, ca = t['Cost of sales']
+    eb, ea = t['Expenses']
+    return t, (rb - cb - eb, ra - ca - ea)
+
+
+_NO_BUDGET = 'No budget has been entered for this period. Enter one under Budget entry.'
+
+
+def report_budget_vs_actual(f):
+    X, df, dt, months, accs, per, has = _bva(f)
+    rows = []
+    for aid in sorted(per, key=lambda i: (_CAT_ORDER[_category(accs[i])], accs[i].code)):
+        b, a = per[aid]
+        cat = _category(accs[aid])
+        v = _fav(cat, b, a) if b else None
+        if cat == 'Revenue':
+            st = 'No budget' if not b else ('On or above plan' if a >= b else 'Behind plan')
+        else:
+            st = 'No budget' if not b else ('Within budget' if a <= b else 'Over budget')
+        rows.append([cat, accs[aid].name, b, a, v, _pct(v, b) if b else None, st])
+    t, (pb, pa) = _totals(accs, per)
+    eb = t['Cost of sales'][0] + t['Expenses'][0]
+    ea = t['Cost of sales'][1] + t['Expenses'][1]
+    return {'title': _ccy_title(f'Budget vs Actual, {df} to {dt}', X),
+            'columns': ['Group', 'Account', 'Budget', 'Actual', 'Variance (+ is good)', 'Variance %', 'Status'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'budget_revenue': t['Revenue'][0], 'actual_revenue': t['Revenue'][1],
+                        'budget_costs': eb, 'actual_costs': ea, 'budget_profit': pb, 'actual_profit': pa, 'profit_variance': (pa - pb) if has else D0,
+                        'costs_used_pct': _pct(ea, eb) if eb else D0,
+                        'over_budget': sum(1 for r in rows if r[6] == 'Over budget'),
+                        'note': '' if has else _NO_BUDGET}}
+
+
+def report_budget_pl(f):
+    X, df, dt, months, accs, per, has = _bva(f)
+    t, (pb, pa) = _totals(accs, per)
+    rb, ra = t['Revenue']; cb, ca = t['Cost of sales']; eb, ea = t['Expenses']
+
+    def line(name, b, a, good_up):
+        v = ((a - b) if good_up else (b - a)) if b else None
+        return [name, b, a, v, _pct(v, b) if b else None]
+    rows = [line('Revenue', rb, ra, True), line('Cost of sales', cb, ca, False), line('Gross profit', rb - cb, ra - ca, True),
+            line('Expenses', eb, ea, False), line('Net profit', pb, pa, True)]
+    return {'title': _ccy_title(f'Profit and Loss Budget Performance, {df} to {dt}', X),
+            'columns': ['Line', 'Budget', 'Actual', 'Variance (+ is good)', 'Variance %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'budget_profit': pb, 'actual_profit': pa, 'profit_variance': (pa - pb) if has else D0,
+                        'budget_margin_pct': _pct(pb, rb) if rb else D0, 'actual_margin_pct': _pct(pa, ra) if ra else D0,
+                        'note': '' if has else _NO_BUDGET}}
+
+
+def report_budget_trend(f):
+    X, df, dt, months, accs, per, has = _bva(f)
+    bud, _ = _budgets(f, X, months)
+    act, _ = _actuals(f, X, months, df, dt)
+    allacc = {**accs}
+
+    def month_totals(src, mth):
+        r = c = D0
+        for (aid, k), v in src.items():
+            if k != mth:
+                continue
+            if allacc[aid].account_type == 'REVENUE':
+                r += v
+            else:
+                c += v
+        return r, c
+    rows = []
+    for mth in months:
+        br, bc = month_totals(bud, mth)
+        ar, ac = month_totals(act, mth)
+        rows.append([mth, br - bc, ar - ac, ((ar - ac) - (br - bc)) if has else None, br, ar, bc, ac])
+    tb, ta = sum((r[1] for r in rows), D0), sum((r[2] for r in rows), D0)
+    best = max((r for r in rows if r[3] is not None), key=lambda r: r[3], default=None)
+    return {'title': _ccy_title(f'Budget vs Actual by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Budget profit', 'Actual profit', 'Variance (+ is good)', 'Budget revenue', 'Actual revenue', 'Budget costs', 'Actual costs'],
+            'rows': rows,
+            'summary': {'currency': X.ccy, 'budget_profit': tb, 'actual_profit': ta, 'profit_variance': (ta - tb) if has else D0,
+                        'months_on_plan': sum(1 for r in rows if r[3] is not None and r[3] >= 0), 'months': len(rows),
+                        'best_month': best[0] if best and has else '', 'note': '' if has else _NO_BUDGET}}
+
+
+def report_budget_forecast(f):
+    """Full-year outlook: what has really happened so far, plus the budget for the months still to come."""
+    X = _Fx(f)
+    dt = f['date_to']
+    y = dt.year
+    start = date(y, 1, 1)
+    all_m, done = _months(start, date(y, 12, 31)), _months(start, dt)
+    left = [k for k in all_m if k not in done]
+    bud, ba = _budgets(f, X, all_m)
+    act, aa = _actuals(f, X, done, start, dt)
+    accs = {**ba, **aa}
+    rows, per = [], {}
+    for aid in accs:
+        year_b = sum((v for (i, _k), v in bud.items() if i == aid), D0)
+        rest_b = sum((v for (i, k), v in bud.items() if i == aid and k in left), D0)
+        so_far = sum((v for (i, _k), v in act.items() if i == aid), D0)
+        if not (year_b or so_far or rest_b):
+            continue
+        fc = so_far + rest_b
+        per[aid] = (year_b, fc)
+        cat = _category(accs[aid])
+        v = _fav(cat, year_b, fc) if year_b else None
+        rows.append((_CAT_ORDER[cat], accs[aid].code, [cat, accs[aid].name, year_b, fc, so_far, rest_b, v, _pct(v, year_b) if year_b else None]))
+    rows = [r[2] for r in sorted(rows, key=lambda r: (r[0], r[1]))]
+    t, (pb, pf) = _totals(accs, per)
+    return {'title': _ccy_title(f'Full-Year Forecast vs Budget, {y} (actual to {dt})', X),
+            'columns': ['Group', 'Account', 'Full-year budget', 'Forecast', 'Actual to date', 'Budget for remaining months', 'Variance (+ is good)', 'Variance %'],
+            'rows': rows,
+            'summary': {'currency': X.ccy, 'year': y, 'budget_profit': pb, 'forecast_profit': pf, 'profit_variance': (pf - pb) if bud else D0,
+                        'months_left': len(left), 'budget_revenue': t['Revenue'][0], 'forecast_revenue': t['Revenue'][1],
+                        'note': '' if bud else _NO_BUDGET}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -1568,6 +1755,8 @@ def register(R):
         'unmatched-bank': (report_unmatched_bank, F),
         'payroll-summary': (report_payroll_summary, F), 'employee-earnings': (report_employee_earnings, F),
         'payroll-liabilities': (report_payroll_liabilities, F), 'payroll-trend': (report_payroll_trend, F),
+        'budget-vs-actual': (report_budget_vs_actual, F), 'budget-pl': (report_budget_pl, F),
+        'budget-trend': (report_budget_trend, F), 'budget-forecast': (report_budget_forecast, F),
     })
     AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
     R.update({
