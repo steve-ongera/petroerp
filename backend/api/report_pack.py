@@ -1727,6 +1727,127 @@ def report_budget_forecast(f):
                         'note': '' if bud else _NO_BUDGET}}
 
 
+# ============================================================================================= 11. BUSINESS LINES
+# Which business line a shipment belongs to. Change the rule here and every business-line report follows it.
+LINE_EXPORT, LINE_OWN, LINE_HIRE = 'Export and transit', 'Own fleet', 'Haulage for hire'
+LINES = (LINE_EXPORT, LINE_OWN, LINE_HIRE)
+_SHARED = 'Shared (not linked to a shipment)'
+
+
+def _line_of(shipment_type, truck_ownership):
+    if shipment_type == 'EXPORT':
+        return LINE_EXPORT
+    return LINE_OWN if truck_ownership == 'OWNED' else LINE_HIRE
+
+
+def _line_trips(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    ships = _trips(f, df, dt)
+    dl, sheets = _trip_facts(ships)
+    return X, df, dt, [(_line_of(s.shipment_type, s.truck_ownership), _trip_row(s, dl, sheets, X)) for s in ships]
+
+
+def _line_row(label, a):
+    return [label, int(a['n']), a['delivered'], a['rev'], a['cost'], a['profit'], _pct(a['profit'], a['rev']),
+            q2(a['profit'] / a['delivered']) if a['delivered'] else D0, a['short']]
+
+
+def report_line_summary(f):
+    X, df, dt, trips = _line_trips(f)
+    g = defaultdict(_tally)
+    for line, r in trips:
+        _acc(g[line], r)
+    rows = [_line_row(line, g[line]) for line in LINES if line in g]
+    tot = _tally()
+    for line in g:
+        for k in ('n', 'delivered', 'rev', 'cost', 'profit', 'short', 'loaded'):
+            tot[k] += g[line][k]
+    if rows:
+        rows.append(_line_row('TOTAL', tot))
+    best = max((r for r in rows[:-1]), key=lambda r: r[5], default=None)
+    return {'title': _ccy_title(f'Profitability by Business Line, {df} to {dt}', X),
+            'columns': ['Business line', 'Trips', 'Delivered L', 'Revenue', 'Cost', 'Profit', 'Margin %', 'Profit per litre', 'Shortage L'],
+            'rows': rows,
+            'summary': {'currency': X.ccy, 'trips': int(tot['n']), 'litres': tot['delivered'], 'revenue': tot['rev'], 'profit': tot['profit'],
+                        'margin_pct': _pct(tot['profit'], tot['rev']), 'best_line': best[0] if best else ''}}
+
+
+def report_line_trend(f):
+    X, df, dt, trips = _line_trips(f)
+    cell = defaultdict(_tally)
+    for line, r in trips:
+        cell[(_month(r['on']), line)]['p'] += r['profit']
+    rows = []
+    for mth in _months(df, dt):
+        vals = [cell[(mth, ln)]['p'] for ln in LINES]
+        rows.append([mth, *vals, sum(vals, D0)])
+    tot = [sum((r[i] for r in rows), D0) for i in range(1, 5)]
+    return {'title': _ccy_title(f'Profit by Business Line by Month, {df} to {dt}', X),
+            'columns': ['Month', *LINES, 'Total'], 'rows': rows,
+            'summary': {'currency': X.ccy, **{ln.lower().replace(' ', '_'): tot[i] for i, ln in enumerate(LINES)}, 'total': tot[3]}}
+
+
+def _line_split(f, title, key):
+    X, df, dt, trips = _line_trips(f)
+    g = defaultdict(_tally)
+    for line, r in trips:
+        _acc(g[(line, key(r['s']))], r)
+    order = {ln: i for i, ln in enumerate(LINES)}
+    rows = [[k[0], k[1], int(a['n']), a['delivered'], a['rev'], a['profit'], _pct(a['profit'], a['rev']),
+             q2(a['profit'] / a['delivered']) if a['delivered'] else D0]
+            for k, a in sorted(g.items(), key=lambda x: (order[x[0][0]], -x[1]['profit']))]
+    return X, df, dt, rows, {'currency': X.ccy, 'rows': len(rows), 'profit': sum((r[5] for r in rows), D0), 'revenue': sum((r[4] for r in rows), D0)}
+
+
+def report_line_by_product(f):
+    X, df, dt, rows, summ = _line_split(f, 'Product', lambda s: s.product.name if s.product_id else 'Unspecified')
+    return {'title': _ccy_title(f'Business Line by Product, {df} to {dt}', X),
+            'columns': ['Business line', 'Product', 'Trips', 'Delivered L', 'Revenue', 'Profit', 'Margin %', 'Profit per litre'], 'rows': rows, 'summary': summ}
+
+
+def report_line_by_customer(f):
+    X, df, dt, rows, summ = _line_split(f, 'Customer', lambda s: str(s.customer) if s.customer_id else 'Unspecified')
+    return {'title': _ccy_title(f'Business Line by Customer, {df} to {dt}', X),
+            'columns': ['Business line', 'Customer', 'Trips', 'Delivered L', 'Revenue', 'Profit', 'Margin %', 'Profit per litre'], 'rows': rows, 'summary': summ}
+
+
+def report_line_pl(f):
+    """Profit and loss from the ledger, split by business line through the shipment on each journal line."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.JournalLine.objects.filter(journal__company_id__in=f['company_ids'], journal__date__gte=df, journal__date__lte=dt,
+                                      journal__is_closing=False, account__account_type__in=('REVENUE', 'EXPENSE'))
+    agg = list(qs.values('account__account_type', 'account__subtype', 'account__company_id', 'shipment_id').annotate(d=Sum('debit'), c=Sum('credit')))
+    ships = {s['id']: _line_of(s['shipment_type'], s['truck_ownership'])
+             for s in m.Shipment.objects.filter(id__in={a['shipment_id'] for a in agg if a['shipment_id']}).values('id', 'shipment_type', 'truck_ownership')}
+    cols = [*LINES, _SHARED]
+    cell = defaultdict(_tally)
+    k = {}
+    for a in agg:
+        co = a['account__company_id']
+        k.setdefault(co, X.f(co, dt))
+        line = ships.get(a['shipment_id'], _SHARED) if a['shipment_id'] else _SHARED
+        if a['account__account_type'] == 'REVENUE':
+            cell[line]['rev'] += q2((a['c'] - a['d']) * k[co])
+        elif a['account__subtype'] == 'COGS':
+            cell[line]['cogs'] += q2((a['d'] - a['c']) * k[co])
+        else:
+            cell[line]['opex'] += q2((a['d'] - a['c']) * k[co])
+
+    def row(label, fn):
+        v = [fn(cell[c]) for c in cols]
+        return [label, *v, sum(v, D0)]
+    rows = [row('Revenue', lambda c: c['rev']), row('Cost of sales', lambda c: c['cogs']),
+            row('Gross profit', lambda c: c['rev'] - c['cogs']), row('Expenses', lambda c: c['opex']),
+            row('Net profit', lambda c: c['rev'] - c['cogs'] - c['opex'])]
+    net = rows[-1]
+    return {'title': _ccy_title(f'Profit and Loss by Business Line, {df} to {dt}', X),
+            'columns': ['Line', *cols, 'Total'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'revenue': rows[0][-1], 'net_profit': net[-1], 'shared_cost': cell[_SHARED]['cogs'] + cell[_SHARED]['opex'],
+                        'note': 'Costs with no shipment (rent, salaries and so on) are shown in the shared column, not spread across the lines.'}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -1757,6 +1878,9 @@ def register(R):
         'payroll-liabilities': (report_payroll_liabilities, F), 'payroll-trend': (report_payroll_trend, F),
         'budget-vs-actual': (report_budget_vs_actual, F), 'budget-pl': (report_budget_pl, F),
         'budget-trend': (report_budget_trend, F), 'budget-forecast': (report_budget_forecast, F),
+        'line-summary': (report_line_summary, Rr), 'line-trend': (report_line_trend, Rr),
+        'line-by-product': (report_line_by_product, Rr), 'line-by-customer': (report_line_by_customer, Rr),
+        'line-pl': (report_line_pl, F),
     })
     AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
     R.update({
