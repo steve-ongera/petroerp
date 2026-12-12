@@ -16,6 +16,10 @@ import api, { errorMessage } from '../services/api';
 /* ------------------------------------------------------------------ what each report is for */
 
 const INFO = {
+  'budget-vs-actual': ['Budget vs actual', 'Each revenue and expense account: what was planned, what happened, and the difference. A plus is good.'],
+  'budget-pl': ['Profit and loss budget performance', 'Revenue, cost of sales, expenses and net profit against the plan.'],
+  'budget-trend': ['Budget vs actual by month', 'Planned and actual profit month by month, to see where the year drifted.'],
+  'budget-forecast': ['Full-year forecast', 'Actual so far plus the budget for the months still to come, against the full-year budget.'],
   'stock-status': ['Stock status', 'Every tank: litres now, how full it is, its minimum level and its value.'],
   'stock-by-product': ['Stock by product', 'Litres and value held for each product, with the average cost per litre.'],
   'stock-by-depot': ['Stock by depot', 'Litres and value held at each depot.'],
@@ -109,6 +113,10 @@ const aboutOf = (n) => (INFO[n] ? INFO[n][1] : '');
 // label: column that names each row; measure: column to chart first; pick: how many measures to chart by default;
 // kind: bar | hbar | donut | line; kpis: [summary key, label, format] where format is money | pct | int | text.
 const META = {
+  'budget-vs-actual': { label: 'Account', pick: 2, kind: 'bar', kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['costs_used_pct', 'Costs used', 'pct'], ['over_budget', 'Accounts over budget', 'int']] },
+  'budget-pl': { label: 'Line', pick: 2, kind: 'bar', noNotes: true, kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['actual_margin_pct', 'Actual margin', 'pct']] },
+  'budget-trend': { label: 'Month', pick: 2, kind: 'bar', kpis: [['budget_profit', 'Planned profit', 'money'], ['actual_profit', 'Actual profit', 'money'], ['profit_variance', 'Difference', 'money'], ['months_on_plan', 'Months on plan', 'int']] },
+  'budget-forecast': { label: 'Account', pick: 2, kind: 'bar', kpis: [['budget_profit', 'Budgeted profit', 'money'], ['forecast_profit', 'Forecast profit', 'money'], ['profit_variance', 'Difference', 'money'], ['months_left', 'Months left', 'int']] },
   'stock-status': { label: 'Tank', measure: 'Litres', kind: 'hbar', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['tanks', 'Tanks', 'int'], ['below_minimum', 'Below minimum', 'int']] },
   'stock-by-product': { label: 'Product', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Products', 'int']] },
   'stock-by-depot': { label: 'Depot', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Depots', 'int']] },
@@ -165,6 +173,7 @@ const META = {
 };
 const TRIP_FILTERS = ['period', 'customer', 'product', 'transporter', 'driver', 'vehicle', 'shipment'];
 const REPORT_FILTERS = {
+  'budget-vs-actual': ['period'], 'budget-pl': ['period'], 'budget-trend': ['period'], 'budget-forecast': ['asof'],
   'stock-status': ['asof', 'product'], 'stock-by-product': ['asof', 'product'], 'stock-by-depot': ['asof', 'product'], 'low-stock': ['asof', 'product'],
   'stock-movement-summary': ['period', 'product'], 'stock-valuation': ['product'], 'inventory-movement': ['period', 'product'], 'tank-reconciliation': ['period'],
   'fuel-variance': ['period', 'product'],
@@ -208,6 +217,7 @@ const SELECTS = {
   days: ['Look ahead', [['30', '30 days'], ['60', '60 days'], ['90', '90 days'], ['180', '6 months']]],
 };
 const REPORT_ICON = {
+  'budget-vs-actual': 'bi-bullseye', 'budget-pl': 'bi-clipboard-data', 'budget-trend': 'bi-graph-up', 'budget-forecast': 'bi-binoculars',
   'stock-status': 'bi-fuel-pump', 'stock-by-product': 'bi-droplet-half', 'stock-by-depot': 'bi-houses', 'low-stock': 'bi-exclamation-triangle',
   'stock-movement-summary': 'bi-arrow-left-right', 'bank-balances': 'bi-bank2', 'cash-movement': 'bi-cash-stack', 'cash-trend': 'bi-graph-up',
   'unmatched-bank': 'bi-question-circle', 'payroll-summary': 'bi-wallet2', 'employee-earnings': 'bi-person-vcard', 'payroll-liabilities': 'bi-piggy-bank',
