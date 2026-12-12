@@ -571,6 +571,12 @@ const bankReconciliations = readOnly('bank-reconciliations');
 
 // ------------------------------------------------------------------ general ledger, assets, payroll
 const accounts = crud('accounts');
+/** Monthly budget per profit-and-loss account (amounts in USD). grid = one company and year; saveGrid saves the whole year at once. */
+const budgets = {
+  ...crud('budgets'),
+  grid: (company, year) => get('/budgets/grid/', { company, year }),
+  saveGrid: (body) => post('/budgets/save-grid/', body),
+};
 const journals = {
   ...plain('journals'),
   /** body: { company, date, description, lines: [{ account, debit, credit, narration?, shipment? }] } - must balance. */
@@ -701,7 +707,7 @@ const api = {
   exportDeclarations, complianceChecks, tripAdvances,
   // finance
   expenseCategories, expenses, payments, bankAccounts, bankTransactions, bankReconciliations, accounts, journals,
-  fixedAssets, employees, leaveRequests, payrollConfigs, payrollRuns,
+  fixedAssets, budgets, employees, leaveRequests, payrollConfigs, payrollRuns,
   // group
   intercompany, consolidationRuns, group,
   // control & intelligence
