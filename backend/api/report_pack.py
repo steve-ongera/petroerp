@@ -2019,6 +2019,387 @@ def report_income_tax_detail(f):
                         'note': 'An estimate. The tax is worked on the whole period profit, so a loss month is set against profit months. Confirm with your tax adviser.'}}
 
 
+
+# ============================================================================================= 13. SALES BUDGET
+def _sales_plan(f, df, dt):
+    months = {(int(x[:4]), int(x[5:])) for x in _months(df, dt)}
+    qs = m.SalesBudget.objects.filter(company_id__in=f['company_ids'], year__gte=df.year, year__lte=dt.year).select_related('product', 'customer')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    return [b for b in qs if (b.year, b.month) in months]
+
+
+def _sales_actual(f, X):
+    """(month, product, customer, litres, sales before tax) for every sold invoice line in the period."""
+    out = []
+    for i in _sold(f):
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            out.append((i.invoice_date.strftime('%Y-%m'), l.product, i.customer, l.quantity, X.doc(i, l.line_total, i.invoice_date)))
+    return out
+
+
+_NO_SALES_BUDGET = 'No sales budget has been entered for this period. Enter one under Sales budget entry.'
+
+
+def _sales_bva_rows(names, plan, act, order):
+    rows = []
+    for k in sorted(names, key=order):
+        pl, a = plan[k], act[k]
+        has = bool(pl[0] or pl[1])
+        rows.append([names[k], pl[0], a[0], a[0] - pl[0] if has else '', _pct(a[0], pl[0]) if pl[0] else '',
+                     pl[1], a[1], a[1] - pl[1] if has else '', _pct(a[1], pl[1]) if pl[1] else ''])
+    return rows
+
+
+_SBVA_COLS = ['Planned litres', 'Actual litres', 'Litres difference', 'Litres achieved %', 'Planned revenue', 'Actual revenue', 'Revenue difference', 'Revenue achieved %']
+
+
+def _sbva_total(rows):
+    if not rows:
+        return {'planned_litres': D0, 'actual_litres': D0, 'planned_revenue': D0, 'actual_revenue': D0, 'achievement_pct': D0, 'note': _NO_SALES_BUDGET}
+    pl, al = sum((r[1] for r in rows), D0), sum((r[2] for r in rows), D0)
+    pr, ar = sum((r[5] for r in rows), D0), sum((r[6] for r in rows), D0)
+    rows.append(['TOTAL', pl, al, al - pl if pl else '', _pct(al, pl) if pl else '', pr, ar, ar - pr if pr else '', _pct(ar, pr) if pr else ''])
+    s = {'planned_litres': pl, 'actual_litres': al, 'planned_revenue': pr, 'actual_revenue': ar, 'achievement_pct': _pct(ar, pr) if pr else D0}
+    if not pr:
+        s['note'] = _NO_SALES_BUDGET
+    return s
+
+
+def report_sales_budget_vs_actual(f):
+    """Planned against actual litres and revenue for each product."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    plan, act, names = defaultdict(lambda: [D0, D0]), defaultdict(lambda: [D0, D0]), {}
+    for b in _sales_plan(f, df, dt):
+        plan[b.product_id][0] += b.litres; plan[b.product_id][1] += b.amount; names[b.product_id] = b.product.name
+    for _mth, p, _c, q, s in _sales_actual(f, X):
+        act[p.id][0] += q; act[p.id][1] += s; names[p.id] = p.name
+    rows = _sales_bva_rows(names, plan, act, lambda k: -max(plan[k][1], act[k][1]))
+    s = _sbva_total(rows)
+    return {'title': f'Sales Budget vs Actual by Product, {df} to {dt} (USD)', 'columns': ['Product', *_SBVA_COLS], 'rows': rows, 'summary': {'currency': 'USD', **s}}
+
+
+def report_sales_budget_by_customer(f):
+    """Planned against actual for each customer. A product plan that is not split by customer shows on its own line."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    plan, act, names = defaultdict(lambda: [D0, D0]), defaultdict(lambda: [D0, D0]), {}
+    for b in _sales_plan(f, df, dt):
+        k = b.customer_id or 0
+        plan[k][0] += b.litres; plan[k][1] += b.amount
+        names[k] = b.customer.name if b.customer_id else 'Not split by customer'
+    for _mth, _p_, c, q, s in _sales_actual(f, X):
+        act[c.id][0] += q; act[c.id][1] += s; names[c.id] = c.name
+    rows = _sales_bva_rows(names, plan, act, lambda k: (k == 0, -max(plan[k][1], act[k][1])))
+    s = _sbva_total(rows)                        # appends the TOTAL row; actuals count every customer, the unsplit line adds plan only
+    for r in rows:
+        if r[0] == 'Not split by customer':
+            r[2] = r[3] = r[4] = r[6] = r[7] = r[8] = ''
+    return {'title': f'Sales Budget vs Actual by Customer, {df} to {dt} (USD)', 'columns': ['Customer', *_SBVA_COLS], 'rows': rows, 'summary': {'currency': 'USD', **s}}
+
+
+def report_sales_budget_trend(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    plan = defaultdict(lambda: [D0, D0])
+    for b in _sales_plan(f, df, dt):
+        k = f'{b.year}-{b.month:02d}'
+        plan[k][0] += b.litres; plan[k][1] += b.amount
+    act = defaultdict(lambda: [D0, D0])
+    for mth, _p_, _c, q, s in _sales_actual(f, X):
+        act[mth][0] += q; act[mth][1] += s
+    rows = []
+    for mth in _months(df, dt):
+        pl, a = plan[mth], act[mth]
+        rows.append([mth, pl[0], a[0], _pct(a[0], pl[0]) if pl[0] else '', pl[1], a[1], _pct(a[1], pl[1]) if pl[1] else ''])
+    pr, ar = sum((r[4] for r in rows), D0), sum((r[5] for r in rows), D0)
+    pl_, al_ = sum((r[1] for r in rows), D0), sum((r[2] for r in rows), D0)
+    rows.append(['TOTAL', pl_, al_, _pct(al_, pl_) if pl_ else '', pr, ar, _pct(ar, pr) if pr else ''])
+    s = {'currency': 'USD', 'planned_revenue': pr, 'actual_revenue': ar, 'achievement_pct': _pct(ar, pr) if pr else D0,
+         'months_on_plan': sum(1 for r in rows[:-1] if r[6] != '' and r[6] >= 100)}
+    if not pr:
+        s['note'] = _NO_SALES_BUDGET
+    return {'title': f'Sales Budget vs Actual by Month, {df} to {dt} (USD)',
+            'columns': ['Month', 'Planned litres', 'Actual litres', 'Litres achieved %', 'Planned revenue', 'Actual revenue', 'Revenue achieved %'],
+            'rows': rows, 'summary': s}
+
+
+# ============================================================================================= 14. PRICING AND QUOTATIONS
+def _to_rep(X, company_id, currency_id, amount, on):
+    """A price in its own currency into the reporting currency. A currency other than USD is taken as the company's own."""
+    if not amount:
+        return D0
+    return q2(Decimal(amount)) if currency_id == X.ccy else X.fn(company_id, amount, on)
+
+
+def _buy_lines(f, df, dt):
+    qs = m.PurchaseInvoiceLine.objects.filter(invoice__company_id__in=f['company_ids'], invoice__status__in=('POSTED', 'PART_PAID', 'PAID'),
+                                              invoice__invoice_date__gte=df, invoice__invoice_date__lte=dt).select_related('invoice', 'product')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    return qs
+
+
+def report_price_vs_market(f):
+    """What we paid, what we charged and what the market price was, for each product."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    sell, buy, mk, names = defaultdict(lambda: [D0, D0]), defaultdict(lambda: [D0, D0]), defaultdict(list), {}
+    for _mth, p, _c, q, s in _sales_actual(f, X):
+        sell[p.id][0] += q; sell[p.id][1] += s; names[p.id] = p.name
+    for l in _buy_lines(f, df, dt):
+        buy[l.product_id][0] += l.quantity; buy[l.product_id][1] += X.doc(l.invoice, l.line_total, l.invoice.invoice_date); names[l.product_id] = l.product.name
+    qs = m.MarketPrice.objects.filter(company_id__in=f['company_ids'], reference_date__gte=df, reference_date__lte=dt).select_related('product')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    for r in qs:
+        mk[r.product_id].append(_to_rep(X, r.company_id, r.currency_id, r.base_price, r.reference_date)); names[r.product_id] = r.product.name
+    rows = []
+    for pid in sorted(names, key=lambda k: names[k]):
+        sp = q2(sell[pid][1] / sell[pid][0]) if sell[pid][0] else ''
+        bp = q2(buy[pid][1] / buy[pid][0]) if buy[pid][0] else ''
+        mp = q2(sum(mk[pid], D0) / len(mk[pid])) if mk[pid] else ''
+        margin = sp - bp if sp != '' and bp != '' else ''
+        rows.append([names[pid], mp, bp, sp, margin, _pct(margin, sp) if margin != '' and sp else '',
+                     sp - mp if sp != '' and mp != '' else '', sell[pid][0]])
+    tl = sum((sell[k][0] for k in sell), D0)
+    ts = sum((sell[k][1] for k in sell), D0)
+    tb = sum((buy[k][1] for k in buy), D0)
+    tbl = sum((buy[k][0] for k in buy), D0)
+    s = {'currency': X.ccy, 'selling_price': q2(ts / tl) if tl else D0, 'buying_price': q2(tb / tbl) if tbl else D0,
+         'litres_sold': tl, 'products': len(rows)}
+    s['margin_per_litre'] = s['selling_price'] - s['buying_price'] if tl and tbl else D0
+    return {'title': _ccy_title(f'Our Prices against the Market, {df} to {dt}', X),
+            'columns': ['Product', 'Market price per L', 'Our buying price per L', 'Our selling price per L', 'Margin per L', 'Margin %',
+                        'Selling vs market per L', 'Litres sold'], 'rows': rows, 'summary': s}
+
+
+def report_margin_trend(f):
+    """Average buying price, selling price and margin per litre, month by month."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    sell, buy = defaultdict(lambda: [D0, D0]), defaultdict(lambda: [D0, D0])
+    for mth, _p_, _c, q, s in _sales_actual(f, X):
+        sell[mth][0] += q; sell[mth][1] += s
+    for l in _buy_lines(f, df, dt):
+        k = l.invoice.invoice_date.strftime('%Y-%m')
+        buy[k][0] += l.quantity; buy[k][1] += X.doc(l.invoice, l.line_total, l.invoice.invoice_date)
+    rows = []
+    for mth in _months(df, dt):
+        sp = q2(sell[mth][1] / sell[mth][0]) if sell[mth][0] else ''
+        bp = q2(buy[mth][1] / buy[mth][0]) if buy[mth][0] else ''
+        mg = sp - bp if sp != '' and bp != '' else ''
+        rows.append([mth, sell[mth][0], bp, sp, mg, _pct(mg, sp) if mg != '' and sp else ''])
+    good = [r[4] for r in rows if r[4] != '']
+    s = {'currency': X.ccy, 'average_margin_per_litre': q2(sum(good, D0) / len(good)) if good else D0,
+         'best_month_margin': max(good) if good else D0, 'worst_month_margin': min(good) if good else D0, 'months': len(rows)}
+    return {'title': _ccy_title(f'Margin per Litre by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Litres sold', 'Average buying price per L', 'Average selling price per L', 'Margin per L', 'Margin %'],
+            'rows': rows, 'summary': s}
+
+
+def report_supplier_price_comparison(f):
+    """The price each supplier quotes for each product, against the cheapest."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.SupplierPrice.objects.filter(company_id__in=f['company_ids'], effective_date__lte=dt).select_related('supplier', 'product') \
+        .order_by('effective_date', 'id')
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    if _p(f).get('supplier'):
+        qs = qs.filter(supplier_id=_p(f)['supplier'])
+    g = defaultdict(list)
+    for r in qs:
+        g[(r.product.name, r.supplier.name)].append((r.effective_date, _to_rep(X, r.company_id, r.currency_id, r.price, r.effective_date), r.source))
+    cheapest = {}
+    for (prod, _sup), pts in g.items():
+        last = pts[-1][1]
+        if last and (prod not in cheapest or last < cheapest[prod]):
+            cheapest[prod] = last
+    rows = []
+    for (prod, sup), pts in sorted(g.items()):
+        last = pts[-1]
+        inp = [p[1] for p in pts if df <= p[0] <= dt]
+        rows.append([prod, sup, last[1], last[0], last[2].title(), min(inp) if inp else '', max(inp) if inp else '',
+                     q2(sum(inp, D0) / len(inp)) if inp else '', len(inp),
+                     _pct(last[1] - cheapest[prod], cheapest[prod]) if cheapest.get(prod) else ''])
+    return {'title': _ccy_title(f'Supplier Price Comparison as at {dt}', X),
+            'columns': ['Product', 'Supplier', 'Latest price per L', 'Since', 'Source', 'Lowest in period', 'Highest in period',
+                        'Average in period', 'Price changes in period', 'Above cheapest %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'prices': len(rows), 'suppliers': len({r[1] for r in rows}), 'products': len({r[0] for r in rows}),
+                        'dearest_above_cheapest_pct': max((r[9] for r in rows if r[9] != ''), default=D0)}}
+
+
+def report_sales_quotations(f):
+    """Every sales quotation in the period with its result, and the share that were won."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.SalesQuotation.objects.filter(company_id__in=f['company_ids'], quote_date__gte=df, quote_date__lte=dt).select_related('customer', 'product') \
+        .order_by('-quote_date', '-id')
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    rows, cnt, val = [], defaultdict(int), defaultdict(lambda: D0)
+    for q in qs[:3000]:
+        v = X.doc(q, q.quantity * q.selling_price, q.quote_date)
+        cnt[q.status] += 1; val[q.status] += v
+        rows.append([q.quote_date, q.reference, q.customer.name, q.product.name, q.quantity, X.doc(q, q.selling_price, q.quote_date), v,
+                     X.doc(q, q.expected_profit, q.quote_date), q.valid_until or '', q.status.title()])
+    won = cnt['ACCEPTED'] + cnt['CONVERTED']
+    decided = won + cnt['REJECTED'] + cnt['EXPIRED']
+    return {'title': _ccy_title(f'Sales Quotations, {df} to {dt}', X),
+            'columns': ['Date', 'Quotation', 'Customer', 'Product', 'Litres', 'Price per L', 'Quoted value', 'Expected profit', 'Valid until', 'Status'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'quotations': len(rows), 'won': won, 'win_rate_pct': _pct(Decimal(won), Decimal(decided)) if decided else D0,
+                                      'value_won': val['ACCEPTED'] + val['CONVERTED'], 'value_open': val['DRAFT'] + val['SENT']}}
+
+
+def report_contract_vs_market(f):
+    """The price in each customer contract against the latest market price."""
+    X = _Fx(f)
+    dt = f['date_to']
+    latest = {}
+    for r in m.MarketPrice.objects.filter(company_id__in=f['company_ids'], reference_date__lte=dt).order_by('reference_date', 'id'):
+        latest[(r.company_id, r.product_id)] = (_to_rep(X, r.company_id, r.currency_id, r.base_price, r.reference_date), r.reference_date)
+    qs = m.CustomerContract.objects.filter(company_id__in=f['company_ids'], status='ACTIVE', valid_from__lte=dt).select_related('customer', 'product') \
+        .filter(Q(valid_to__isnull=True) | Q(valid_to__gte=dt))
+    if f['customer']:
+        qs = qs.filter(customer_id=f['customer'])
+    if f['product']:
+        qs = qs.filter(product_id=f['product'])
+    rows = []
+    for c in qs.order_by('customer__name'):
+        price = X.doc(c, c.price_per_litre, dt)
+        mp = latest.get((c.company_id, c.product_id))
+        diff = price - mp[0] if mp else ''
+        rows.append([c.customer.name, c.reference, c.product.name, c.pricing_method.title().replace('_', ' '), price, mp[0] if mp else '',
+                     diff, _pct(diff, mp[0]) if mp and mp[0] else '', c.contract_quantity, c.valid_to or ''])
+    return {'title': _ccy_title(f'Customer Contract Prices against the Market as at {dt}', X),
+            'columns': ['Customer', 'Contract', 'Product', 'Pricing', 'Contract price per L', 'Latest market price per L', 'Difference per L',
+                        'Difference %', 'Contract litres', 'Valid to'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'contracts': len(rows), 'below_market': sum(1 for r in rows if r[6] != '' and r[6] < 0),
+                        'above_market': sum(1 for r in rows if r[6] != '' and r[6] > 0)}}
+
+
+# ============================================================================================= 15. APPROVALS AND CREDIT CONTROL
+def _approval_usd(X, req, on):
+    t = req.target
+    if t is not None and getattr(t, 'currency_id', None) and hasattr(t, 'exchange_rate'):
+        return X.doc(t, req.amount, on)
+    return X.fn(req.company_id, req.amount, on)
+
+
+def report_approvals_pending(f):
+    """Requests waiting for a decision, the oldest first."""
+    X = _Fx(f)
+    dt = f['date_to']
+    qs = m.ApprovalRequest.objects.filter(company_id__in=f['company_ids'], status='PENDING').select_related('created_by').order_by('created_at')
+    rows, tot = [], D0
+    for r in qs[:2000]:
+        d = r.created_at.date()
+        amt = _approval_usd(X, r, d)
+        tot += amt
+        rows.append([d, max((dt - d).days, 0), r.doc_type, r.summary, amt, (r.created_by.get_full_name() or r.created_by.username) if r.created_by_id else ''])
+    return {'title': _ccy_title(f'Approvals Waiting as at {dt}', X),
+            'columns': ['Submitted', 'Waiting (days)', 'Type', 'Summary', 'Amount', 'Submitted by'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'waiting': len(rows), 'value': tot, 'oldest_days': max((r[1] for r in rows), default=0),
+                        'over_3_days': sum(1 for r in rows if r[1] > 3)}}
+
+
+def report_approvals_turnaround(f):
+    """How many requests each document type raised, how they were decided and how long it took."""
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'ok': 0, 'no': 0, 'open': 0, 'hrs': []})
+    for r in m.ApprovalRequest.objects.filter(company_id__in=f['company_ids'], created_at__date__gte=df, created_at__date__lte=dt):
+        a = g[r.doc_type]
+        a['n'] += 1
+        if r.status == 'APPROVED':
+            a['ok'] += 1
+        elif r.status == 'REJECTED':
+            a['no'] += 1
+        elif r.status == 'PENDING':
+            a['open'] += 1
+        if r.decided_at:
+            a['hrs'].append(Decimal((r.decided_at - r.created_at).total_seconds()) / 3600)
+    rows = []
+    for k, a in sorted(g.items(), key=lambda x: -x[1]['n']):
+        rows.append([k, a['n'], a['ok'], a['no'], a['open'], _pct(Decimal(a['ok']), Decimal(a['n'] - a['open'])) if a['n'] - a['open'] else '',
+                     q2(sum(a['hrs'], D0) / len(a['hrs'])) if a['hrs'] else '', q2(max(a['hrs'])) if a['hrs'] else ''])
+    if rows:
+        allh = [h for a in g.values() for h in a['hrs']]
+        rows.append(['TOTAL', sum(r[1] for r in rows), sum(r[2] for r in rows), sum(r[3] for r in rows), sum(r[4] for r in rows), '',
+                     q2(sum(allh, D0) / len(allh)) if allh else '', q2(max(allh)) if allh else ''])
+    t = rows[-1] if rows else [0] * 8
+    return {'title': f'Approval Turnaround, {df} to {dt}',
+            'columns': ['Document type', 'Requests', 'Approved', 'Rejected', 'Still waiting', 'Approved %', 'Average hours to decide', 'Slowest (hours)'],
+            'rows': rows, 'summary': {'requests': t[1], 'approved': t[2], 'rejected': t[3], 'waiting': t[4], 'average_hours': t[6] or D0}}
+
+
+def report_credit_exceptions(f):
+    """Customers at or over their credit limit, or on hold or blocked."""
+    X = _Fx(f)
+    as_of = f['date_to']
+    g = defaultdict(lambda: {'out': D0, 'late': D0, 'max': 0})
+    cust = {}
+    for r in _receivables(f, X):
+        a = g[r['cust'].id]
+        cust[r['cust'].id] = r['cust']
+        a['out'] += r['out']
+        if r['late'] > 0:
+            a['late'] += r['out']
+        a['max'] = max(a['max'], r['late'])
+    for c in m.Customer.objects.filter(company_id__in=f['company_ids']).exclude(status='ACTIVE'):
+        cust[c.id] = c
+        g[c.id]
+    rows = []
+    for cid, c in cust.items():
+        a = g[cid]
+        limit = X.fn(c.company_id, c.credit_limit, as_of)
+        used = _pct(a['out'], limit) if limit else ''
+        flags = []
+        if limit and a['out'] > limit:
+            flags.append('Over limit')
+        elif used != '' and used >= 80:
+            flags.append('Near limit')
+        if c.status != 'ACTIVE':
+            flags.append(c.status.title().replace('_', ' '))
+        if not flags:
+            continue
+        rows.append([c.name, c.status.title().replace('_', ' '), limit, a['out'], used, max(a['out'] - limit, D0) if limit else '',
+                     a['late'], a['max'], ', '.join(flags)])
+    rows.sort(key=lambda r: -(r[4] if r[4] != '' else -1))
+    return {'title': _ccy_title(f'Credit Exceptions as at {as_of}', X),
+            'columns': ['Customer', 'Status', 'Credit limit', 'Outstanding', 'Limit used %', 'Over limit by', 'Overdue amount', 'Oldest (days overdue)', 'Flag'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'customers': len(rows), 'over_limit': sum(1 for r in rows if 'Over limit' in r[8]),
+                                      'near_limit': sum(1 for r in rows if 'Near limit' in r[8]), 'on_hold_or_blocked': sum(1 for r in rows if r[1] in ('On Hold', 'Blocked')),
+                                      'over_limit_amount': sum((r[5] for r in rows if r[5] != ''), D0)}}
+
+
+def report_contracts_expiring(f):
+    """Customer, supplier and haulier contracts that have ended or end soon."""
+    as_of = f['date_to']
+    days = max(7, min(int(_p(f).get('days') or 90), 365))
+    horizon = as_of + timedelta(days=days)
+    co = f['company_ids']
+    out = []
+    for c in m.CustomerContract.objects.filter(company_id__in=co, status='ACTIVE', valid_to__isnull=False, valid_to__lte=horizon).select_related('customer', 'product'):
+        out.append(['Customer', c.customer.name, c.reference, c.product.name, c.valid_to])
+    for c in m.SupplierContract.objects.filter(company_id__in=co, status='ACTIVE', end_date__isnull=False, end_date__lte=horizon).select_related('supplier', 'product'):
+        out.append(['Supplier', c.supplier.name, c.reference, c.product.name if c.product_id else '', c.end_date])
+    for c in m.TransporterContract.objects.filter(company_id__in=co, status='ACTIVE', end_date__isnull=False, end_date__lte=horizon).select_related('transporter'):
+        out.append(['Haulier', c.transporter.name, c.reference, '', c.end_date])
+    out.sort(key=lambda r: r[4])
+    rows = [[*r, (r[4] - as_of).days, 'Ended, still marked active' if r[4] < as_of else 'Ends soon'] for r in out]
+    return {'title': f'Contracts Ending within {days} Days of {as_of}',
+            'columns': ['Contract with', 'Name', 'Contract', 'Product', 'Ends', 'Days left', 'Status'], 'rows': rows,
+            'summary': {'contracts': len(rows), 'already_ended': sum(1 for r in rows if r[5] < 0), 'ending_in_30_days': sum(1 for r in rows if 0 <= r[5] <= 30)}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -2051,6 +2432,13 @@ def register(R):
         'mileage-summary': (report_mileage_summary, Rr), 'mileage-detail': (report_mileage_detail, Rr),
         'deposit-detail': (report_deposit_detail, F), 'payments-detail': (report_payments_detail, F),
         'reconciliation-history': (report_reconciliation_history, F), 'income-tax-detail': (report_income_tax_detail, F),
+        'sales-budget-vs-actual': (report_sales_budget_vs_actual, F), 'sales-budget-by-customer': (report_sales_budget_by_customer, F),
+        'sales-budget-trend': (report_sales_budget_trend, F),
+        'price-vs-market': (report_price_vs_market, F), 'margin-trend': (report_margin_trend, F),
+        'supplier-price-comparison': (report_supplier_price_comparison, F), 'sales-quotations': (report_sales_quotations, F),
+        'contract-vs-market': (report_contract_vs_market, F),
+        'approvals-pending': (report_approvals_pending, F), 'approvals-turnaround': (report_approvals_turnaround, F),
+        'credit-exceptions': (report_credit_exceptions, F), 'contracts-expiring': (report_contracts_expiring, F),
         'budget-vs-actual': (report_budget_vs_actual, F), 'budget-pl': (report_budget_pl, F),
         'budget-trend': (report_budget_trend, F), 'budget-forecast': (report_budget_forecast, F),
         'line-summary': (report_line_summary, Rr), 'line-trend': (report_line_trend, Rr),
