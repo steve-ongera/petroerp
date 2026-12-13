@@ -1725,6 +1725,32 @@ class Budget(Stamped):
     def __str__(self): return f'{self.account} {self.year}-{self.month:02d}'
 
 
+class SalesBudget(Stamped):
+    """Litres the company plans to sell of one product in one month, at one price in USD, optionally for one customer."""
+    company = FK('Company')
+    year = models.PositiveSmallIntegerField()
+    month = models.PositiveSmallIntegerField()
+    product = FK('Product')
+    customer = OFK('Customer')
+    litres = Qty()
+    price = Price()                      # USD per litre
+    notes = Char(200)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['company', 'year', 'month', 'product', 'customer'], name='salesbudget_cust_uniq',
+                                    condition=Q(customer__isnull=False)),
+            models.UniqueConstraint(fields=['company', 'year', 'month', 'product'], name='salesbudget_all_uniq',
+                                    condition=Q(customer__isnull=True)),
+        ]
+        ordering = ['company', 'year', 'month', 'product']
+
+    @property
+    def amount(self): return q2(self.litres * self.price)
+
+    def __str__(self): return f'{self.product} {self.year}-{self.month:02d}'
+
+
 class AssetDepreciation(Stamped):
     company = FK('Company')
     asset = FK('FixedAsset')
