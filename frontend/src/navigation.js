@@ -164,6 +164,9 @@ const NAV = [
     { label: 'Business lines',      path: '/reports/business-lines', roles: REPORTS, page: 'reports/BusinessLines' },
     { label: 'Budget vs actual',    path: '/reports/budget',    roles: FIN_REPORTS, page: 'reports/BudgetPerformance' },
     { label: 'Budget entry',        path: '/reports/budget-entry', roles: FIN_REPORTS, page: 'reports/BudgetEntry' },
+    { label: 'Sales budget entry',  path: '/reports/sales-budget-entry', roles: FIN_REPORTS, page: 'reports/SalesBudgetEntry' },
+    { label: 'Pricing and quotations', path: '/reports/pricing', roles: FIN_REPORTS, page: 'reports/PricingQuotations' },
+    { label: 'Approvals and credit', path: '/reports/controls', roles: FIN_REPORTS, page: 'reports/ApprovalsCredit' },
     { label: 'All reports',         path: '/reports',           roles: REPORTS,     page: 'reports/Reports' },
   ]},
 

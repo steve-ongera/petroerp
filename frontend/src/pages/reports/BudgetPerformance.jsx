@@ -5,15 +5,18 @@
  */
 import ReportWorkspace from '../../components/ReportWorkspace';
 
-const REPORTS = ['budget-vs-actual', 'budget-pl', 'budget-trend', 'budget-forecast'];
-const LOOKUPS = [];
+const REPORTS = [
+  'budget-vs-actual', 'budget-pl', 'budget-trend', 'budget-forecast',
+  'sales-budget-vs-actual', 'sales-budget-by-customer', 'sales-budget-trend',
+];
+const LOOKUPS = ['customer', 'product'];
 
 export default function BudgetPerformance() {
   return (
     <ReportWorkspace
       title="Budget vs Actual"
       icon="bi-bullseye"
-      subtitle="Plan against what really happened, and the full-year outlook, in USD"
+      subtitle="Money and sales plan against what really happened, and the full-year outlook, in USD"
       storeKey="budget"
       reports={REPORTS}
       lookups={LOOKUPS}
