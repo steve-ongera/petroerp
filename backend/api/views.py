@@ -1760,6 +1760,69 @@ class BudgetViewSet(make_viewset(m.Budget, filters_=('year', 'month', 'account')
         return Response({'saved': saved, 'cleared': cleared})
 
 
+@route('sales-budgets')
+class SalesBudgetViewSet(make_viewset(m.SalesBudget, filters_=('year', 'month', 'product', 'customer'))):
+    """Monthly sales plan in litres and USD per product, optionally per customer. The entry screen reads and saves a whole year."""
+
+    @action(detail=False, methods=['get'], url_path='grid')
+    def grid(self, request):
+        company = BudgetViewSet._entity(self, request, request.query_params.get('company'))
+        year = BudgetViewSet._year(request.query_params.get('year'))
+        lines = {}
+        for b in m.SalesBudget.objects.filter(company=company, year=year).select_related('product', 'customer').order_by('product__name', 'customer__name', 'month'):
+            ln = lines.setdefault((b.product_id, b.customer_id), {
+                'product': b.product_id, 'product_name': b.product.name, 'customer': b.customer_id,
+                'customer_name': b.customer.name if b.customer_id else '', 'price': b.price, 'litres': [0] * 12})
+            ln['litres'][b.month - 1] = b.litres
+            if b.price:
+                ln['price'] = b.price
+        return Response({'company': company.id, 'year': year, 'currency': 'USD', 'lines': list(lines.values())})
+
+    @action(detail=False, methods=['post'], url_path='save-grid')
+    def save_grid(self, request):
+        company = BudgetViewSet._entity(self, request, request.data.get('company'))
+        year = BudgetViewSet._year(request.data.get('year'))
+        lines = request.data.get('lines')
+        if not isinstance(lines, list):
+            raise DRFValidationError({'lines': 'Send the sales budget lines.'})
+        products = {p.id: p for p in m.Product.objects.all()}
+        customers = {c.id: c for c in m.Customer.objects.filter(company=company)}
+        seen, todo = set(), []
+        for n, ln in enumerate(lines, start=1):
+            prod = products.get(ln.get('product'))
+            cust_id = ln.get('customer') or None
+            if prod is None:
+                raise DRFValidationError({'lines': f'Line {n}: choose a product.'})
+            if cust_id is not None and cust_id not in customers:
+                raise DRFValidationError({'lines': f'Line {n}: that customer does not belong to this company.'})
+            if (prod.id, cust_id) in seen:
+                raise DRFValidationError({'lines': f'Line {n}: {prod.name} is entered twice for the same customer.'})
+            seen.add((prod.id, cust_id))
+            months = ln.get('litres') or []
+            if len(months) != 12:
+                raise DRFValidationError({'lines': f'Line {n}: send 12 monthly litre amounts.'})
+            try:
+                price = Decimal(str(ln.get('price') if ln.get('price') not in (None, '') else 0))
+                litres = [Decimal(str(x if x not in (None, '') else 0)) for x in months]
+            except InvalidOperation:
+                raise DRFValidationError({'lines': f'Line {n}: litres and price must be numbers.'})
+            if price < 0 or any(x < 0 for x in litres):
+                raise DRFValidationError({'lines': f'Line {n}: litres and price cannot be negative.'})
+            todo.append((prod, cust_id, price, litres))
+        saved = 0
+        with transaction.atomic():
+            m.SalesBudget.objects.filter(company=company, year=year).delete()
+            for prod, cust_id, price, litres in todo:
+                for i, q in enumerate(litres, start=1):
+                    if q:
+                        m.SalesBudget.objects.create(company=company, year=year, month=i, product=prod, customer_id=cust_id,
+                                                     litres=q, price=price, created_by=request.user)
+                        saved += 1
+            svc.audit(request.user, 'SALES_BUDGET_SAVE', company=company.id, model_name='SalesBudget', object_id=str(year),
+                      changes={'year': year, 'lines': len(todo), 'months_saved': saved})
+        return Response({'saved': saved, 'lines': len(todo)})
+
+
 reg('leave-requests', m.LeaveRequest, simple_status=('APPROVED', 'REJECTED'), editable=('DRAFT',), filters_=('employee',))
 reg('payroll-configs', m.PayrollConfig)
 
