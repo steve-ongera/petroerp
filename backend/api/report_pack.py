@@ -1848,6 +1848,177 @@ def report_line_pl(f):
                         'note': 'Costs with no shipment (rent, salaries and so on) are shown in the shared column, not spread across the lines.'}}
 
 
+
+# ============================================================================================= 12. DETAIL REPORTS
+def report_payroll_item_detail(f):
+    """Each payroll item (basic pay, allowances, PAYE, NSSF and so on): how many payslips, how many people and how much."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    acc = defaultdict(lambda: [D0, 0, set()])
+    gross = D0
+    for s in _slips(f, df, dt):
+        k, co = s.run.period_end, s.run.company_id
+        gross += X.fn(co, s.gross, k)
+        lines = [((0, 'Basic pay'), 'Earning', s.basic), ((0, 'Allowances'), 'Earning', s.allowances), ((0, 'Overtime'), 'Earning', s.overtime)]
+        lines += [((1, n), 'Deduction', Decimal(str(v or 0))) for n, v in (s.deductions or {}).items()]
+        lines += [((2, f'{n} (employer)'), 'Employer cost', Decimal(str(v or 0))) for n, v in (s.employer_contributions or {}).items()]
+        for key, kind, v in lines:
+            if v:
+                a = acc[key + (kind,)]
+                a[0] += X.fn(co, v, k); a[1] += 1; a[2].add(s.employee_id)
+    rows = [[key[1], key[2], a[1], len(a[2]), a[0], _pct(a[0], gross)] for key, a in sorted(acc.items())]
+    earn = sum((r[4] for r in rows if r[1] == 'Earning'), D0)
+    ded = sum((r[4] for r in rows if r[1] == 'Deduction'), D0)
+    return {'title': _ccy_title(f'Payroll Item Detail, {df} to {dt}', X),
+            'columns': ['Payroll item', 'Type', 'Payslips', 'Employees', 'Amount', '% of gross pay'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'earnings': earn, 'deductions': ded, 'items': len(rows), 'gross': gross}}
+
+
+def report_payroll_transactions(f):
+    """One row per posted payslip, with a column for each deduction (PAYE, NSSF and so on)."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    slips = list(_slips(f, df, dt).order_by('-run__period_end', 'employee__full_name')[:3000])
+    names = sorted({n for s in slips for n, v in (s.deductions or {}).items() if Decimal(str(v or 0))})
+    rows, tot = [], None
+    for s in slips:
+        k, co = s.run.period_end, s.run.company_id
+        v = [X.fn(co, x, k) for x in (s.basic, s.allowances, s.overtime, s.gross)]
+        v += [X.fn(co, Decimal(str((s.deductions or {}).get(n) or 0)), k) for n in names]
+        v += [X.fn(co, s.total_deductions, k), X.fn(co, s.net_pay, k)]
+        tot = v if tot is None else [a + b for a, b in zip(tot, v)]
+        rows.append([k, s.run.reference, s.employee.full_name, s.employee.department.name if s.employee.department_id else '', *v])
+    if rows:
+        rows.append(['', 'TOTAL', '', '', *tot])
+    return {'title': _ccy_title(f'Payroll Transaction Detail, {df} to {dt}', X),
+            'columns': ['Period end', 'Payroll run', 'Employee', 'Department', 'Basic', 'Allowances', 'Overtime', 'Gross', *names, 'Total deductions', 'Net pay'],
+            'rows': rows, 'summary': {'currency': X.ccy, 'payslips': len(rows) - 1 if rows else 0, 'gross': tot[3] if tot else D0, 'net': tot[-1] if tot else D0}}
+
+
+def _own_trips(f, df, dt):
+    return [s for s in _trips(f, df, dt) if s.vehicle_id]
+
+
+def report_mileage_summary(f):
+    """Distance and fuel use of our own trucks, with the fuel norm of each truck."""
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'km': D0, 'used': D0, 'issued': D0})
+    veh = {}
+    for s in _own_trips(f, df, dt):
+        a = g[s.vehicle_id]
+        veh[s.vehicle_id] = s.vehicle
+        a['n'] += 1; a['km'] += s.distance_km or D0
+        a['used'] += s.fuel_used_litres or D0; a['issued'] += s.fuel_issued_litres or D0
+    logged = {r['vehicle_id']: r['l'] or D0 for r in m.VehicleExpense.objects.filter(
+        company_id__in=f['company_ids'], expense_date__gte=df, expense_date__lte=dt, vehicle_id__in=list(g)).values('vehicle_id').annotate(l=Sum('litres'))}
+    rows = []
+    for vid, a in sorted(g.items(), key=lambda x: -x[1]['km']):
+        v = veh[vid]
+        kpl = q2(a['km'] / a['used']) if a['used'] else ''
+        norm = v.fuel_norm_km_per_litre or ''
+        var = _pct(kpl - norm, norm) if kpl != '' and norm else ''
+        rows.append([v.registration_number, f'{v.make} {v.model}'.strip(), a['n'], a['km'], a['issued'], a['used'], logged.get(vid, D0),
+                     kpl, norm, var, v.odometer_km or D0])
+    km = sum((r[3] for r in rows), D0)
+    trips = sum(r[2] for r in rows)
+    if rows:
+        rows.append(['TOTAL', '', trips, km, sum((r[4] for r in rows), D0), sum((r[5] for r in rows), D0),
+                     sum((r[6] for r in rows), D0), '', '', '', ''])
+    return {'title': f'Mileage Summary, {df} to {dt}',
+            'columns': ['Truck', 'Make and model', 'Trips', 'Distance km', 'Fuel issued L', 'Fuel used L', 'Fuel bought L', 'Actual km per L',
+                        'Norm km per L', 'Against norm %', 'Odometer km'], 'rows': rows,
+            'summary': {'trucks': max(len(rows) - 1, 0), 'trips': trips, 'distance_km': km,
+                        'note': 'Own trucks only. Hired trucks are measured in the haulier reports.'}}
+
+
+def report_mileage_detail(f):
+    """Every trip of our own trucks: route, distance, fuel and km per litre."""
+    df, dt = _period(f)
+    rows, km = [], D0
+    for s in _own_trips(f, df, dt)[:3000]:
+        used = s.fuel_used_litres or D0
+        km += s.distance_km or D0
+        rows.append([s.loading_date or s.created_at.date(), s.reference, s.vehicle.registration_number, s.driver.full_name if s.driver_id else '',
+                     f'{s.origin or "-"} to {s.destination or "-"}', s.distance_km or D0, s.fuel_issued_litres or D0, used,
+                     q2((s.distance_km or D0) / used) if used else '', s.vehicle.fuel_norm_km_per_litre or ''])
+    return {'title': f'Mileage Detail, {df} to {dt}',
+            'columns': ['Date', 'Shipment', 'Truck', 'Driver', 'Route', 'Distance km', 'Fuel issued L', 'Fuel used L', 'Actual km per L', 'Norm km per L'],
+            'rows': rows, 'summary': {'trips': len(rows), 'distance_km': km}}
+
+
+def _payment_lines(f, direction):
+    X = _Fx(f)
+    df, dt = _period(f)
+    rows, tot = [], D0
+    for p, amt in sorted(_payments(f, X, df, dt), key=lambda x: (x[0].payment_date, x[0].id)):
+        if p.direction != direction:
+            continue
+        who = (p.customer.name if p.customer_id else p.supplier.name if p.supplier_id else p.transporter.name if p.transporter_id else p.payee) or ''
+        tot += amt
+        rows.append([p.payment_date, p.reference, p.bank_account.name, who, p.method.title(), p.mpesa_reference or p.bank_reference or '',
+                     p.purpose.title().replace('_', ' '), amt])
+    if rows:
+        rows.append(['', 'TOTAL', '', '', '', '', '', tot])
+    return X, df, dt, rows, tot
+
+
+def report_deposit_detail(f):
+    """Money received, one line per receipt, with the account it went into and the bank or M-Pesa reference."""
+    X, df, dt, rows, tot = _payment_lines(f, 'RECEIPT')
+    return {'title': _ccy_title(f'Deposit Detail, {df} to {dt}', X),
+            'columns': ['Date', 'Receipt', 'Deposited into', 'Received from', 'Method', 'Reference', 'Purpose', 'Amount'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': tot, 'receipts': max(len(rows) - 1, 0)}}
+
+
+def report_payments_detail(f):
+    """Money paid out by bank, M-Pesa and cash, with the cheque, transfer or M-Pesa number."""
+    X, df, dt, rows, tot = _payment_lines(f, 'PAYMENT')
+    return {'title': _ccy_title(f'Payments Made (Cheque and Transfer Detail), {df} to {dt}', X),
+            'columns': ['Date', 'Payment', 'Paid from', 'Paid to', 'Method', 'Cheque / transfer / M-Pesa no.', 'Purpose', 'Amount'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'total': tot, 'payments': max(len(rows) - 1, 0)}}
+
+
+def report_reconciliation_history(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.BankReconciliation.objects.filter(bank_account__company_id__in=f['company_ids'], statement_date__gte=df, statement_date__lte=dt) \
+        .select_related('bank_account').order_by('-statement_date', '-id')
+    rows = []
+    for r in qs[:2000]:
+        ba = r.bank_account
+        rows.append([r.statement_date, ba.name, r.status.title(), _bank_amt(X, ba, r.statement_balance, r.statement_date),
+                     _bank_amt(X, ba, r.book_balance, r.statement_date), _bank_amt(X, ba, r.difference, r.statement_date), r.unmatched_count, r.notes or ''])
+    return {'title': _ccy_title(f'Reconciliation History, {df} to {dt}', X),
+            'columns': ['Statement date', 'Account', 'Status', 'Statement balance', 'Book balance', 'Difference', 'Unmatched lines', 'Notes'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'reconciliations': len(rows), 'open': sum(1 for r in rows if r[2] == 'Open'),
+                        'with_difference': sum(1 for r in rows if r[5])}}
+
+
+def report_income_tax_detail(f):
+    """The income tax estimate month by month."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    rate = Decimal(str(_p(f).get('taxrate') or 30))
+    rows, T = [], [D0] * 5
+    for mth in _months(df, dt):
+        a, b = _month_bounds(mth, df, dt)
+        rev, cogs, opex = _pl_parts(f, a, b, X)
+        r, c, o = sum(rev.values(), D0), sum(cogs.values(), D0), sum(opex.values(), D0)
+        pbt = r - c - o
+        tax = q2(max(pbt, D0) * rate / 100)
+        T = [x + y for x, y in zip(T, [r, c, o, pbt, tax])]
+        rows.append([mth, r, c, o, pbt, tax, pbt - tax])
+    year_tax = q2(max(T[3], D0) * rate / 100)
+    if year_tax != T[4]:
+        # the tax is worked on the whole period's profit, so a loss month is set against the profit months
+        rows.append(['Set-off of loss months', '', '', '', '', year_tax - T[4], T[4] - year_tax])
+    rows.append(['TOTAL', *T[:4], year_tax, T[3] - year_tax])
+    return {'title': _ccy_title(f'Income Tax Estimate by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Revenue', 'Cost of sales', 'Expenses', 'Profit before tax', f'Tax at {rate}% (month)', 'Profit after tax'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'profit_before_tax': T[3], 'estimated_tax': year_tax, 'profit_after_tax': T[3] - year_tax,
+                        'note': 'An estimate. The tax is worked on the whole period profit, so a loss month is set against profit months. Confirm with your tax adviser.'}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -1876,6 +2047,10 @@ def register(R):
         'unmatched-bank': (report_unmatched_bank, F),
         'payroll-summary': (report_payroll_summary, F), 'employee-earnings': (report_employee_earnings, F),
         'payroll-liabilities': (report_payroll_liabilities, F), 'payroll-trend': (report_payroll_trend, F),
+        'payroll-item-detail': (report_payroll_item_detail, F), 'payroll-transactions': (report_payroll_transactions, F),
+        'mileage-summary': (report_mileage_summary, Rr), 'mileage-detail': (report_mileage_detail, Rr),
+        'deposit-detail': (report_deposit_detail, F), 'payments-detail': (report_payments_detail, F),
+        'reconciliation-history': (report_reconciliation_history, F), 'income-tax-detail': (report_income_tax_detail, F),
         'budget-vs-actual': (report_budget_vs_actual, F), 'budget-pl': (report_budget_pl, F),
         'budget-trend': (report_budget_trend, F), 'budget-forecast': (report_budget_forecast, F),
         'line-summary': (report_line_summary, Rr), 'line-trend': (report_line_trend, Rr),

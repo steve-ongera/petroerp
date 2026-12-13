@@ -7,7 +7,7 @@ import ReportWorkspace from '../../components/ReportWorkspace';
 
 const REPORTS = [
   'adjusted-trial-balance', 'account-listing', 'journal-listing', 'audit-trail',
-  'fixed-asset-listing', 'income-tax', 'vat-summary', 'bank-reconciliation',
+  'fixed-asset-listing', 'income-tax', 'income-tax-detail', 'vat-summary', 'bank-reconciliation',
 ];
 const LOOKUPS = [];
 

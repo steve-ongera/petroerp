@@ -10,7 +10,7 @@
  * Every figure comes from GET /reports/<name>/ in USD. Charts are plain SVG, so nothing new has to be installed.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApp } from '../context/AppContext';
+import { useApp, useAuth } from '../context/AppContext';
 import api, { errorMessage } from '../services/api';
 
 /* ------------------------------------------------------------------ what each report is for */
@@ -34,16 +34,22 @@ const INFO = {
   'cash-movement': ['Cash movement by account', 'Money in and out of each account in the period.'],
   'cash-trend': ['Cash in and out by month', 'Month by month: money received, money paid out, and the running net.'],
   'unmatched-bank': ['Unmatched bank transactions', 'Bank lines not yet matched to a payment, and how long they have waited.'],
+  'deposit-detail': ['Deposit detail', 'Every receipt: the date, who paid, the account it went into, the method and the bank or M-Pesa reference.'],
+  'payments-detail': ['Payments made (cheque and transfer detail)', 'Every payment out: who was paid, from which account, and the cheque, transfer or M-Pesa number.'],
+  'reconciliation-history': ['Reconciliation history', 'Each bank reconciliation: statement balance, book balance, the difference and the lines left unmatched.'],
   'payroll-summary': ['Payroll summary', 'Each payroll run: gross pay, deductions, net pay and total cost to the company.'],
   'employee-earnings': ['Employee earnings', 'What each employee earned in the period: basic, allowances, overtime, deductions and net.'],
   'payroll-liabilities': ['Payroll liabilities', 'PAYE, pension and other amounts withheld or owed by the company, to pay over.'],
   'payroll-trend': ['Payroll by month', 'Gross pay, net pay and employer cost for each month.'],
+  'payroll-item-detail': ['Payroll item detail', 'Each payroll item (basic pay, allowances, PAYE, NSSF and so on): payslips, people and the amount, as a share of gross pay.'],
+  'payroll-transactions': ['Payroll transaction detail', 'One line per payslip: basic, allowances, overtime, gross, each deduction (PAYE, NSSF and so on) and net pay.'],
   'adjusted-trial-balance': ['Adjusted trial balance', 'Every account as one debit or credit balance in USD. The two totals must match.'],
   'account-listing': ['Account listing', 'The chart of accounts with each balance, and whether it can be posted to.'],
   'journal-listing': ['Journal listing', 'Every journal in the period: date, source, amount and who posted it.'],
   'audit-trail': ['Audit trail', 'Who created, changed or deleted what, and when.'],
   'fixed-asset-listing': ['Fixed asset listing', 'Each asset with its cost, depreciation and net book value.'],
   'income-tax': ['Income tax estimate', 'An estimate of income tax from the profit and loss. Check rates and allowances with your tax adviser.'],
+  'income-tax-detail': ['Income tax estimate by month', 'The income tax estimate month by month, with the set-off of loss months.'],
   'vat-summary': ['VAT summary', 'VAT charged on sales against VAT paid on purchases, per entity.'],
   'pl-comparison': ['Profit and loss comparison', 'This period against the one before it, line by line, with the change in USD and in %.'],
   'balance-comparison': ['Balance sheet comparison', 'What we own, owe and are worth now, against the earlier date.'],
@@ -62,6 +68,8 @@ const INFO = {
   'trip-performance': ['Trip performance', 'Every trip with route, time, shortage and profit.'],
   'trip-trend': ['Trip trend', 'Trips, profit, transit time and shortages month by month.'],
   'driver-performance': ['Driver performance', 'Trips, distance, on-time delivery, shortages and profit per driver.'],
+  'mileage-summary': ['Mileage summary', 'Distance and fuel use of each of our own trucks, against the truck\'s fuel norm.'],
+  'mileage-detail': ['Mileage detail', 'Every trip of our own trucks: route, distance, fuel and kilometres per litre.'],
   'expense-by-category': ['Expenses by category', 'Where the money goes: fuel, border, repairs and the rest.'],
   'expense-by-payee': ['Expenses by payee', 'Who we paid the most.'],
   'expense-trend': ['Expense trend', 'Spending by group, month by month.'],
@@ -136,16 +144,22 @@ const META = {
   'cash-movement': { label: 'Account', pick: 2, kind: 'bar', kpis: [['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['net', 'Net', 'money'], ['receipts', 'Receipts', 'int'], ['payments', 'Payments', 'int']] },
   'cash-trend': { label: 'Month', measure: 'Net', kind: 'line', kpis: [['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['net', 'Net', 'money']] },
   'unmatched-bank': { label: 'Reference', measure: 'Money in', kind: 'hbar', kpis: [['count', 'Unmatched lines', 'int'], ['money_in', 'Money in', 'money'], ['money_out', 'Money out', 'money'], ['oldest_days', 'Oldest (days)', 'int']] },
+  'deposit-detail': { label: 'Received from', measure: 'Amount', kind: 'hbar', kpis: [['total', 'Total received', 'money'], ['receipts', 'Receipts', 'int']] },
+  'payments-detail': { label: 'Paid to', measure: 'Amount', kind: 'hbar', kpis: [['total', 'Total paid out', 'money'], ['payments', 'Payments', 'int']] },
+  'reconciliation-history': { label: 'Account', measure: 'Statement balance', kind: 'bar', noNotes: true, kpis: [['reconciliations', 'Reconciliations', 'int'], ['open', 'Still open', 'int'], ['with_difference', 'With a difference', 'int']] },
   'payroll-summary': { label: 'Payroll run', measure: 'Gross pay', kind: 'bar', kpis: [['gross', 'Gross pay', 'money'], ['net', 'Net pay', 'money'], ['employer', 'Employer cost', 'money'], ['total_cost', 'Total cost', 'money'], ['runs', 'Runs', 'int']] },
   'employee-earnings': { label: 'Employee', measure: 'Gross', kind: 'hbar', kpis: [['gross', 'Gross pay', 'money'], ['net', 'Net pay', 'money'], ['employees', 'Employees', 'int'], ['average_gross', 'Average gross', 'money']] },
   'payroll-liabilities': { label: 'Item', measure: 'Total to pay over', kind: 'donut', kpis: [['withheld', 'Withheld from employees', 'money'], ['employer', 'Paid by employer', 'money'], ['total', 'Total to pay over', 'money']] },
   'payroll-trend': { label: 'Month', measure: 'Total cost', kind: 'line', kpis: [['total_cost', 'Total cost', 'money'], ['months', 'Months', 'int']] },
+  'payroll-item-detail': { label: 'Payroll item', measure: 'Amount', kind: 'hbar', kpis: [['earnings', 'Earnings', 'money'], ['deductions', 'Deductions', 'money'], ['items', 'Payroll items', 'int']] },
+  'payroll-transactions': { label: 'Employee', measure: 'Net pay', kind: 'hbar', kpis: [['payslips', 'Payslips', 'int'], ['gross', 'Gross pay', 'money'], ['net', 'Net pay', 'money']] },
   'adjusted-trial-balance': { label: 'Account', measure: 'Debit', kind: 'hbar', kpis: [['debit', 'Total debit', 'money'], ['credit', 'Total credit', 'money'], ['difference', 'Difference', 'money'], ['accounts', 'Accounts', 'int']] },
   'account-listing': { label: 'Account', measure: 'Balance', kind: 'hbar', kpis: [['accounts', 'Accounts', 'int'], ['with_balance', 'With a balance', 'int'], ['inactive', 'Inactive', 'int']] },
   'journal-listing': { label: 'Journal', measure: 'Amount', kind: 'bar', kpis: [['journals', 'Journals', 'int'], ['total', 'Total value', 'money'], ['reversed', 'Reversed', 'int']] },
   'audit-trail': { label: 'Record', kind: 'bar', kpis: [['events', 'Events', 'int'], ['users', 'Users', 'int'], ['deletes', 'Deletions', 'int']] },
   'fixed-asset-listing': { label: 'Name', measure: 'Net book value', kind: 'hbar', kpis: [['cost', 'Cost', 'money'], ['depreciation', 'Depreciation', 'money'], ['net_book_value', 'Net book value', 'money'], ['active', 'Active assets', 'int']] },
   'income-tax': { label: 'Line', measure: 'Amount', kind: 'bar', noNotes: true, kpis: [['profit_before_tax', 'Profit before tax', 'money'], ['estimated_tax', 'Estimated tax', 'money'], ['profit_after_tax', 'Profit after tax', 'money'], ['effective_pct', 'Effective rate', 'pct']] },
+  'income-tax-detail': { label: 'Month', measure: 'Profit before tax', kind: 'line', noNotes: true, kpis: [['profit_before_tax', 'Profit before tax', 'money'], ['estimated_tax', 'Estimated tax', 'money'], ['profit_after_tax', 'Profit after tax', 'money']] },
   'vat-summary': { label: 'Entity', pick: 2, kind: 'bar', kpis: [['output', 'VAT charged', 'money'], ['input', 'VAT paid', 'money'], ['net', 'Net VAT', 'money']] },
   'pl-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['revenue', 'Revenue', 'money'], ['gross_profit', 'Gross profit', 'money'], ['net_profit', 'Net profit', 'money'], ['margin_pct', 'Net margin', 'pct']] },
   'balance-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['assets', 'Assets', 'money'], ['liabilities', 'Liabilities', 'money'], ['equity', 'Equity', 'money']] },
@@ -165,6 +179,8 @@ const META = {
   'trip-performance': { label: 'Shipment', measure: 'Profit', kind: 'hbar', kpis: [['trips', 'Trips', 'int'], ['revenue', 'Revenue', 'money'], ['profit', 'Profit', 'money'], ['margin_pct', 'Margin', 'pct'], ['shortage_pct', 'Shortage', 'pct']] },
   'trip-trend': { label: 'Month', measure: 'Profit', kind: 'line', kpis: [['trips', 'Trips', 'int'], ['revenue', 'Revenue', 'money'], ['profit', 'Profit', 'money']] },
   'driver-performance': { label: 'Driver', measure: 'Profit', kind: 'hbar', kpis: [['drivers', 'Drivers', 'int'], ['trips', 'Trips', 'int']] },
+  'mileage-summary': { label: 'Truck', measure: 'Distance km', kind: 'hbar', kpis: [['trucks', 'Trucks', 'int'], ['trips', 'Trips', 'int'], ['distance_km', 'Distance km', 'int']] },
+  'mileage-detail': { label: 'Shipment', measure: 'Distance km', kind: 'hbar', kpis: [['trips', 'Trips', 'int'], ['distance_km', 'Distance km', 'int']] },
   'expense-by-category': { label: 'Category', measure: 'Amount', kind: 'donut', kpis: [['total', 'Total expenses', 'money'], ['count', 'Expenses', 'int'], ['categories', 'Categories', 'int']] },
   'expense-by-payee': { label: 'Payee', measure: 'Amount', kind: 'hbar', kpis: [['total', 'Total paid', 'money'], ['payees', 'Payees', 'int']] },
   'expense-trend': { label: 'Month', measure: 'Total', kind: 'line', kpis: [['total', 'Total expenses', 'money'], ['months', 'Months', 'int']] },
@@ -191,6 +207,8 @@ const REPORT_FILTERS = {
   'fuel-variance': ['period', 'product'],
   'bank-balances': ['asof'], 'cash-movement': ['period'], 'cash-trend': ['period'], 'unmatched-bank': ['asof'],
   'payroll-summary': ['period'], 'employee-earnings': ['period'], 'payroll-liabilities': ['period'], 'payroll-trend': ['period'],
+  'payroll-item-detail': ['period'], 'payroll-transactions': ['period'], 'deposit-detail': ['period'], 'payments-detail': ['period'],
+  'reconciliation-history': ['period'], 'income-tax-detail': ['period', 'taxrate'],
   'adjusted-trial-balance': ['asof'], 'account-listing': ['asof'], 'journal-listing': ['period'],
   'audit-trail': ['period', 'model', 'action'], 'fixed-asset-listing': ['asof'], 'income-tax': ['period', 'taxrate'], 'vat-summary': ['period'],
   'trial-balance': ['period'], 'bank-reconciliation': ['asof'], vat: ['period'],
@@ -202,6 +220,7 @@ const REPORT_FILTERS = {
   'open-purchase-orders': ['asof', 'supplier', 'product'], 'po-vs-actual': ['period', 'supplier', 'product'],
   'haulier-performance': ['period', 'transporter', 'customer', 'product'], 'haulier-trips': ['period', 'transporter', 'shipment'],
   'trip-performance': TRIP_FILTERS, 'trip-trend': TRIP_FILTERS, 'driver-performance': TRIP_FILTERS,
+  'mileage-summary': TRIP_FILTERS, 'mileage-detail': TRIP_FILTERS,
   'expense-by-category': ['period', 'category', 'product', 'shipment', 'vehicle'], 'expense-by-payee': ['period', 'category', 'product', 'shipment', 'vehicle'],
   'expense-trend': ['period', 'category', 'product', 'shipment', 'vehicle'], 'expense-by-shipment': ['period', 'category', 'product', 'vehicle'],
   'expense-by-vehicle': ['period', 'category', 'product'],
@@ -235,6 +254,8 @@ const REPORT_ICON = {
   'stock-movement-summary': 'bi-arrow-left-right', 'bank-balances': 'bi-bank2', 'cash-movement': 'bi-cash-stack', 'cash-trend': 'bi-graph-up',
   'unmatched-bank': 'bi-question-circle', 'payroll-summary': 'bi-wallet2', 'employee-earnings': 'bi-person-vcard', 'payroll-liabilities': 'bi-piggy-bank',
   'payroll-trend': 'bi-bar-chart-line',
+  'payroll-item-detail': 'bi-list-check', 'payroll-transactions': 'bi-journal-text', 'deposit-detail': 'bi-box-arrow-in-down', 'payments-detail': 'bi-box-arrow-up',
+  'reconciliation-history': 'bi-clock-history', 'income-tax-detail': 'bi-calendar3', 'mileage-summary': 'bi-speedometer2', 'mileage-detail': 'bi-signpost-split',
   'adjusted-trial-balance': 'bi-list-columns-reverse', 'account-listing': 'bi-list-ol', 'journal-listing': 'bi-journal-text', 'audit-trail': 'bi-shield-check',
   'fixed-asset-listing': 'bi-building-gear', 'income-tax': 'bi-percent', 'vat-summary': 'bi-receipt',
   'pl-comparison': 'bi-graph-up-arrow', 'balance-comparison': 'bi-bank', 'cash-flow-forecast': 'bi-cash-coin', 'fx-realized': 'bi-currency-exchange',
@@ -571,6 +592,8 @@ const KIND_TIPS = {
 
 export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-line', reports, lookups = [], storeKey }) {
   const { companyParams, activeCompanyObj, notify } = useApp();
+  const { user } = useAuth();
+  const [pdfBusy, setPdfBusy] = useState(false);
   const saved = useMemo(() => readStore(storeKey), [storeKey]);
   const [allowed, setAllowed] = useState([]);
   const [loadingList, setLoadingList] = useState(true);
@@ -795,6 +818,35 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
       await api.reports.download(selected, paramsFor(filters), fmt);
     } catch (err) { notify(errorMessage(err), 'error'); }
   };
+  // The PDF is drawn here from what the page already shows, in the same letterhead style as the other documents.
+  const exportPdf = async () => {
+    if (!data) return;
+    setPdfBusy(true);
+    try {
+      const { buildReportPdf } = await import('../utils/reportPdf');   // loaded only when needed
+      const sum = data.summary || {};
+      const role = user?.role_name || user?.role || '';
+      const who = [user?.name || user?.username, role && `(${role})`].filter(Boolean).join(' ');
+      const { doc, fileName } = await buildReportPdf({
+        title: data.title || labelOf(selected),
+        description: aboutOf(selected),
+        company: activeCompanyObj || { name: 'All entities' },
+        filters: [['Entity', activeCompanyObj ? activeCompanyObj.name : 'All entities'], ...activeChips],
+        currency: typeof sum.currency === 'string' ? sum.currency : '',
+        kpis,
+        notes,
+        columns: A.cols,
+        rows: A.rows,
+        kinds: A.kinds,
+        numeric: A.info.map((c) => c.isNum),
+        fmt: (v, j) => { const n = toNum(v); return n !== null && A.info[j] && A.info[j].isNum ? fmtNum(n, A.info[j]) : String(v); },
+      }, { generatedBy: who });
+      doc.save(fileName);
+    } catch (err) {
+      console.error('Report PDF error:', err);
+      notify('Failed to generate the PDF.', 'error');
+    } finally { setPdfBusy(false); }
+  };
   const exportCsv = () => {
     const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const text = [A.cols.map(esc).join(','), ...view.map((i) => A.rows[i].map(esc).join(','))].join('\n');
@@ -841,7 +893,7 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
           {selected && (
             <>
               <button className="btn btn-secondary" onClick={() => exportFile('xlsx')} title="Download as an Excel file"><i className="bi bi-file-earmark-excel"></i> Excel</button>
-              <button className="btn btn-secondary" onClick={() => exportFile('pdf')} title="Download as a PDF"><i className="bi bi-file-earmark-pdf"></i> PDF</button>
+              <button className="btn btn-secondary" onClick={exportPdf} disabled={!data || pdfBusy} title="Download as a PDF"><i className={`bi ${pdfBusy ? 'bi-hourglass-split' : 'bi-file-earmark-pdf'}`}></i> PDF</button>
               <button className="btn btn-secondary" onClick={exportCsv} disabled={!hasData} title="Download what is shown in the table"><i className="bi bi-filetype-csv"></i> CSV</button>
               <button className="btn btn-primary" onClick={() => setTick((t) => t + 1)} disabled={loading}><i className="bi bi-arrow-clockwise"></i> {loading ? 'Running...' : 'Refresh'}</button>
             </>

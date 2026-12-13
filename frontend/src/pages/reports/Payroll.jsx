@@ -10,6 +10,8 @@ const REPORTS = [
   'employee-earnings',
   'payroll-liabilities',
   'payroll-trend',
+  'payroll-item-detail',
+  'payroll-transactions',
 ];
 const LOOKUPS = [];
 

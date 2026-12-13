@@ -10,6 +10,9 @@ const REPORTS = [
   'cash-movement',
   'cash-trend',
   'unmatched-bank',
+  'deposit-detail',
+  'payments-detail',
+  'reconciliation-history',
   'bank-reconciliation',
 ];
 const LOOKUPS = [];
