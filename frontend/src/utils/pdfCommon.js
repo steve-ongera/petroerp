@@ -90,7 +90,7 @@ const fit = (doc, img, maxW, maxH) => {
   return { w, h };
 };
 
-/** Logo, a divider, company name and contact lines, the document title on the right, and a rule. Drawn on every page. */
+/** Logo, a divider, company name and contact lines, the document title on the right, and a rule. Draws on the current page. */
 export const drawHeader = (doc, { company = {}, logo, title, subtitle }) => {
   const W = doc.internal.pageSize.getWidth();
   const co = withDetails(company);
@@ -116,6 +116,12 @@ export const drawHeader = (doc, { company = {}, logo, title, subtitle }) => {
   }
   doc.setDrawColor(...NAVY); doc.setLineWidth(0.6);
   doc.line(MARGIN, 24, W - MARGIN, 24);
+};
+
+/** Letterhead on the first page only. */
+export const drawFirstPageHeader = (doc, opts) => {
+  doc.setPage(1);
+  drawHeader(doc, opts);
 };
 
 /** Footer with the verification code and "Page x of y" on every page. Call once, after all content. */

@@ -6,13 +6,13 @@
  *   buildHaulierInvoicePdf({ invoice, booking, company })                   -> { doc, number }
  *   buildDeliveryNotePdf({ delivery, shipment, lines, compliance, haulier, company }) -> { doc, number }
  *
- * Every builder takes (pack, { generatedBy, logo? }). Each PDF has the logo and company details, a QR code, a
+ * Every builder takes (pack, { generatedBy, logo? }). Each PDF has the logo and company details (first page only), a QR code, a
  * verification code and "Page x of y" on every page, a USED BY / GIVEN TO box, and signature lines where a
  * document is signed. Amounts are shown in the document's own currency.
  */
 import autoTable from 'jspdf-autotable';
 import {
-  BORDER, GREY, MARGIN, MUTED, NAVY, TEXT, checksum, day, drawFooters, drawHeader, loadLogo, money, newDoc,
+  BORDER, GREY, MARGIN, MUTED, NAVY, TEXT, checksum, day, drawFirstPageHeader, drawFooters, loadLogo, money, newDoc,
   newNumber, num, pretty, qrImage, qty, sectionBar, stamp, tableStyles, withDetails,
 } from './pdfCommon';
 
@@ -102,12 +102,9 @@ const signatureBlock = (doc, y, boxes) => {
   return top + 36;
 };
 
+/** Letterhead on the first page only, then the footer (code and "Page x of y") on every page. */
 const finish = (doc, { company, label, code, generatedBy, logo, title, subtitle }) => {
-  const total = doc.internal.getNumberOfPages();
-  for (let p = 1; p <= total; p += 1) {
-    doc.setPage(p);
-    drawHeader(doc, { company, logo, title, subtitle });
-  }
+  drawFirstPageHeader(doc, { company, logo, title, subtitle });
   drawFooters(doc, { company, label, code, generatedBy, generatedAt: new Date().toLocaleString('en-GB') });
 };
 

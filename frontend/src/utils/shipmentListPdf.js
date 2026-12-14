@@ -9,7 +9,7 @@
  */
 import autoTable from 'jspdf-autotable';
 import {
-  GREY, MARGIN, MUTED, NAVY, TEXT, checksum, day, drawFooters, drawHeader, loadLogo, money, newDoc, newNumber, num,
+  GREY, MARGIN, MUTED, NAVY, TEXT, checksum, day, drawFirstPageHeader, drawFooters, loadLogo, money, newDoc, newNumber, num,
   pretty, qrImage, qty, tableStyles,
 } from './pdfCommon';
 
@@ -70,11 +70,8 @@ export async function buildShipmentListPdf(pack, opts = {}) {
     footStyles: { fillColor: GREY, textColor: TEXT, fontStyle: 'bold' }, showFoot: 'lastPage',
   });
 
-  const total = doc.internal.getNumberOfPages();
-  for (let p = 1; p <= total; p += 1) {
-    doc.setPage(p);
-    drawHeader(doc, { company: co, logo, title: 'SHIPMENT LIST', subtitle: generatedAt });
-  }
+  // letterhead on the first page only, footers on every page
+  drawFirstPageHeader(doc, { company: co, logo, title: 'SHIPMENT LIST', subtitle: generatedAt });
   drawFooters(doc, { company: co, label: 'Shipment list', code, generatedBy: opts.generatedBy, generatedAt });
   return { doc, number };
 }

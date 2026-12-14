@@ -9,11 +9,11 @@
  *
  * Sections: summary + result, parties, truck and driver, products and loading, deliveries, haulier, invoices,
  * cash, costs and how the result is worked out, DOCUMENT REGISTER (who used each document and who it was given to),
- * status history, signatures. Every page has the logo, a QR code on the first page and a verification code.
+ * status history, signatures. The first page has the logo and a QR code; every page has the verification code.
  */
 import autoTable from 'jspdf-autotable';
 import {
-  BORDER, GREY, MARGIN, MUTED, NAVY, TEXT, checksum, dash, day, drawFooters, drawHeader, loadLogo, money, newDoc,
+  BORDER, GREY, MARGIN, MUTED, NAVY, TEXT, checksum, dash, day, drawFirstPageHeader, drawFooters, loadLogo, money, newDoc,
   newNumber, num, pretty, qrImage, qty, sectionBar, stamp, tableStyles, withDetails,
 } from './pdfCommon';
 
@@ -294,12 +294,8 @@ export async function buildShipmentFilePdf(pack, opts = {}) {
   doc.setFont('helvetica', 'normal'); doc.setFontSize(6.5); doc.setTextColor(...MUTED);
   doc.text(opts.generatedBy || '', MARGIN, y + 24); doc.text('Name, signature and date', MARGIN + 62, y + 24);
 
-  // ------------------------------------------------------------------ header and footer on every page
-  const total = doc.internal.getNumberOfPages();
-  for (let p = 1; p <= total; p += 1) {
-    doc.setPage(p);
-    drawHeader(doc, { company: co, logo, title: 'SHIPMENT FILE', subtitle: text(sh.reference) });
-  }
+  // ------------------------------------------------------------------ letterhead on the first page only, footer on every page
+  drawFirstPageHeader(doc, { company: co, logo, title: 'SHIPMENT FILE', subtitle: text(sh.reference) });
   drawFooters(doc, { company: co, label: `Shipment ${text(sh.reference)}`, code, generatedBy: opts.generatedBy, generatedAt });
   return { doc, number };
 }

@@ -1,7 +1,7 @@
 /**
- * Clean PDF of one report, in the same letterhead style as the document PDFs: logo, company details, title and
- * period, QR code and verification code, a row of key figures, a short "what stands out" note, one tidy table
- * with right-aligned figures and bold totals, and a footer with the code and "Page x of y" on every page.
+ * Clean PDF of one report, in the same letterhead style as the document PDFs: logo, company details (first page
+ * only), title and period, QR code and verification code, a row of key figures, a short "what stands out" note, one
+ * tidy table with right-aligned figures and bold totals, and a footer with the code and "Page x of y" on every page.
  * Put in src/utils/. Built in the browser from the report the page already shows (nothing is asked of the server).
  *
  * buildReportPdf({
@@ -13,7 +13,7 @@
 import autoTable from 'jspdf-autotable';
 import {
   NAVY, GREY, BORDER, TEXT, MUTED, MARGIN, newDoc, loadLogo, qrImage, checksum, newNumber, withDetails,
-  drawHeader, drawFooters, tableStyles, sectionBar, dash,
+  drawFirstPageHeader, drawFooters, tableStyles, sectionBar, dash,
 } from './pdfCommon';
 
 const GOOD = [22, 120, 70];
@@ -165,12 +165,8 @@ export async function buildReportPdf(report, opts = {}) {
     });
   }
 
-  /* the letterhead goes on every page, then the footers */
-  const total = doc.internal.getNumberOfPages();
-  for (let p = 1; p <= total; p += 1) {
-    doc.setPage(p);
-    drawHeader(doc, { company: co, logo, title: 'REPORT', subtitle: period ? `${period[1]}` : generatedAt.slice(0, 10) });
-  }
+  /* the letterhead goes on the first page only, then the footers on every page */
+  drawFirstPageHeader(doc, { company: co, logo, title: 'REPORT', subtitle: period ? `${period[1]}` : generatedAt.slice(0, 10) });
   const label = (() => {
     const s = String(report.title || 'Report');
     const max = landscape ? 60 : 22;
