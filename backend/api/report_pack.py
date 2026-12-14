@@ -2400,6 +2400,675 @@ def report_contracts_expiring(f):
             'summary': {'contracts': len(rows), 'already_ended': sum(1 for r in rows if r[5] < 0), 'ending_in_30_days': sum(1 for r in rows if 0 <= r[5] <= 30)}}
 
 
+# ============================================================================================= fleet, advances, credits, group
+LEAVE_ENTITLEMENT_DAYS = 21          # statutory minimum annual leave in Kenya; shown in the leave balance note
+
+
+def _usd(X, company_id, currency_id, amount, on):
+    """An amount in a document's own currency (blank = the entity's own currency) in the reporting currency."""
+    if not amount:
+        return D0
+    on = svc.as_date(on)
+    fc = X.company(company_id).functional_currency_id
+    cur = currency_id or fc
+    if cur == X.ccy:
+        return q2(Decimal(amount))
+    if cur == fc:
+        return X.fn(company_id, amount, on)
+    r = m.ExchangeRate.objects.filter(from_currency_id=cur, to_currency_id=X.ccy, rate_date__lte=on).order_by('-rate_date', '-id').first()
+    if r and r.rate:
+        return q2(Decimal(amount) * r.rate)
+    r = m.ExchangeRate.objects.filter(from_currency_id=X.ccy, to_currency_id=cur, rate_date__lte=on).order_by('-rate_date', '-id').first()
+    if r and r.rate:
+        return q2(Decimal(amount) / r.rate)
+    return X.fn(company_id, amount, on)
+
+
+def _horizon(f, default=60):
+    try:
+        return max(7, min(int(_p(f).get('days') or default), 365))
+    except (TypeError, ValueError):
+        return default
+
+
+def _expiry_status(left, horizon):
+    if left < 0:
+        return 'Expired'
+    if left <= 30:
+        return 'Due within 30 days'
+    if left <= horizon:
+        return 'Due soon'
+    return 'Valid'
+
+
+def _nice(v):
+    return (v or '').replace('_', ' ').capitalize()
+
+
+# ---------------------------------------------------------------------------------------------- fleet compliance
+def report_fleet_compliance(f):
+    """Truck insurance, inspections, vehicle documents and driver licences that have expired or expire soon."""
+    as_of, co = f['date_to'], f['company_ids']
+    hz = _horizon(f)
+    limit = as_of + timedelta(days=hz)
+    items, missing = [], 0
+    for v in m.Vehicle.objects.filter(company_id__in=co).exclude(status='INACTIVE'):
+        for label, d in (('Truck insurance', v.insurance_expiry), ('Truck inspection', v.inspection_expiry)):
+            if d is None:
+                missing += 1
+            elif d <= limit:
+                items.append([label, v.registration_number, '', d])
+    for d in m.VehicleDocument.objects.filter(company_id__in=co, expiry_date__isnull=False, expiry_date__lte=limit).select_related('vehicle'):
+        items.append([f'Truck {_nice(d.doc_type).lower()}', d.vehicle.registration_number, d.number, d.expiry_date])
+    for d in m.Driver.objects.filter(company_id__in=co, employment_status='ACTIVE'):
+        if d.licence_expiry is None:
+            missing += 1
+        elif d.licence_expiry <= limit:
+            items.append(['Driver licence', d.full_name, d.licence_number, d.licence_expiry])
+    items.sort(key=lambda r: r[3])
+    rows = [[r[0], r[1], r[2], r[3], (r[3] - as_of).days, _expiry_status((r[3] - as_of).days, hz)] for r in items]
+    return {'title': f'Fleet Compliance Expiry within {hz} Days of {as_of}',
+            'columns': ['Item', 'Truck or driver', 'Number', 'Expires', 'Days left', 'Status'], 'rows': rows,
+            'summary': {'items': len(rows), 'expired': sum(1 for r in rows if r[4] < 0),
+                        'due_in_30_days': sum(1 for r in rows if 0 <= r[4] <= 30), 'dates_missing': missing,
+                        'note': 'Trucks that are inactive and drivers who are not active are left out. "Dates missing" counts trucks and drivers with no expiry date recorded.'}}
+
+
+def report_vehicle_documents(f):
+    """Every vehicle document on file with its expiry."""
+    as_of, hz = f['date_to'], _horizon(f)
+    rows = []
+    qs = m.VehicleDocument.objects.filter(company_id__in=f['company_ids']).select_related('vehicle').order_by('vehicle__registration_number', 'doc_type')
+    for d in qs:
+        left = (d.expiry_date - as_of).days if d.expiry_date else ''
+        rows.append([d.vehicle.registration_number, _nice(d.doc_type), d.number, d.expiry_date or '', left,
+                     _expiry_status(left, hz) if left != '' else 'No expiry date', 'Yes' if d.file else 'No'])
+    return {'title': f'Vehicle Documents as at {as_of}',
+            'columns': ['Truck', 'Document', 'Number', 'Expires', 'Days left', 'Status', 'File uploaded'], 'rows': rows,
+            'summary': {'documents': len(rows), 'expired': sum(1 for r in rows if r[4] != '' and r[4] < 0),
+                        'no_file': sum(1 for r in rows if r[6] == 'No')}}
+
+
+def _maint_usd(X, r):
+    return _usd(X, r.company_id, r.currency_id, r.cost, r.maintenance_date)
+
+
+def report_maintenance_due(f):
+    """The last service of each kind per truck, and when the next one is due."""
+    as_of, hz, X = f['date_to'], _horizon(f), _Fx(f)
+    limit = as_of + timedelta(days=hz)
+    latest = {}
+    qs = m.VehicleMaintenance.objects.filter(company_id__in=f['company_ids']).select_related('vehicle').order_by('-maintenance_date', '-id')
+    for r in qs:
+        latest.setdefault((r.vehicle_id, r.maintenance_type), r)
+    rows = []
+    for r in latest.values():
+        if r.next_due_date and r.next_due_date <= limit and r.vehicle.status != 'INACTIVE':
+            left = (r.next_due_date - as_of).days
+            rows.append([r.vehicle.registration_number, _nice(r.maintenance_type), r.maintenance_date, r.next_due_date, left,
+                         'Overdue' if left < 0 else ('Due within 30 days' if left <= 30 else 'Due soon'), _maint_usd(X, r), r.odometer_km or ''])
+    rows.sort(key=lambda x: x[4])
+    return {'title': _ccy_title(f'Maintenance Due within {hz} Days of {as_of}', X),
+            'columns': ['Truck', 'Kind', 'Last done', 'Next due', 'Days left', 'Status', 'Last cost', 'Odometer km'], 'rows': rows,
+            'summary': {'due': len(rows), 'overdue': sum(1 for r in rows if r[4] < 0),
+                        'due_in_30_days': sum(1 for r in rows if 0 <= r[4] <= 30),
+                        'note': 'Only trucks with a "next due" date on their last service record are listed.'}}
+
+
+def report_maintenance_history(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    rows = []
+    qs = m.VehicleMaintenance.objects.filter(company_id__in=f['company_ids'], maintenance_date__gte=df, maintenance_date__lte=dt) \
+        .select_related('vehicle').order_by('-maintenance_date', '-id')
+    for r in qs:
+        rows.append([r.maintenance_date, r.vehicle.registration_number, _nice(r.maintenance_type), r.description, r.vendor,
+                     r.odometer_km or '', _maint_usd(X, r), r.next_due_date or ''])
+    total = sum((r[6] for r in rows), D0)
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', total, ''])
+    return {'title': _ccy_title(f'Maintenance History, {df} to {dt}', X),
+            'columns': ['Date', 'Truck', 'Kind', 'What was done', 'Workshop', 'Odometer km', 'Cost', 'Next due'], 'rows': rows,
+            'summary': {'jobs': max(len(rows) - 1, 0), 'cost': total}}
+
+
+def report_maintenance_cost(f):
+    """Maintenance, repairs and tyres per truck, with the cost per kilometre driven."""
+    df, dt = _period(f)
+    X = _Fx(f)
+    g = defaultdict(lambda: {'maint': D0, 'repair': D0, 'jobs': 0, 'trips': 0, 'km': D0})
+    veh = {}
+    for r in m.VehicleMaintenance.objects.filter(company_id__in=f['company_ids'], maintenance_date__gte=df, maintenance_date__lte=dt).select_related('vehicle'):
+        a = g[r.vehicle_id]; veh[r.vehicle_id] = r.vehicle
+        a['maint'] += _maint_usd(X, r); a['jobs'] += 1
+    for r in m.VehicleExpense.objects.filter(company_id__in=f['company_ids'], expense_date__gte=df, expense_date__lte=dt,
+                                             expense_type__in=('REPAIR', 'TYRES')).select_related('vehicle'):
+        a = g[r.vehicle_id]; veh[r.vehicle_id] = r.vehicle
+        a['repair'] += X.fn(r.company_id, r.amount, r.expense_date)
+    for s in _own_trips(f, df, dt):
+        a = g[s.vehicle_id]; veh[s.vehicle_id] = s.vehicle
+        a['trips'] += 1; a['km'] += s.distance_km or D0
+    rows = []
+    for vid, a in sorted(g.items(), key=lambda x: -(x[1]['maint'] + x[1]['repair'])):
+        tot = a['maint'] + a['repair']
+        rows.append([veh[vid].registration_number, a['jobs'], a['maint'], a['repair'], tot, a['trips'], a['km'],
+                     q2(tot / a['km']) if a['km'] else ''])
+    if rows:
+        km = sum((r[6] for r in rows), D0); tot = sum((r[4] for r in rows), D0)
+        rows.append(['TOTAL', sum(r[1] for r in rows), sum((r[2] for r in rows), D0), sum((r[3] for r in rows), D0), tot,
+                     sum(r[5] for r in rows), km, q2(tot / km) if km else ''])
+    return {'title': _ccy_title(f'Maintenance Cost per Truck, {df} to {dt}', X),
+            'columns': ['Truck', 'Service jobs', 'Maintenance', 'Repairs and tyres logged', 'Total', 'Trips', 'Distance km', 'Cost per km'],
+            'rows': rows,
+            'summary': {'trucks': max(len(rows) - 1, 0), 'total_cost': rows[-1][4] if rows else D0,
+                        'note': 'Maintenance records and repair or tyre expenses logged against the truck. Distance is from our own trips.'}}
+
+
+def report_fleet_overview(f):
+    """One line per truck: status, papers, driver and use."""
+    df, dt = _period(f)
+    as_of, co = f['date_to'], f['company_ids']
+    drivers = {}
+    for a in m.VehicleAssignment.objects.filter(company_id__in=co, status='ACTIVE').select_related('driver').order_by('start_at'):
+        drivers[a.vehicle_id] = a.driver.full_name
+    use = defaultdict(lambda: [0, D0])
+    for s in _own_trips(f, df, dt):
+        use[s.vehicle_id][0] += 1; use[s.vehicle_id][1] += s.distance_km or D0
+    rows = []
+    for v in m.Vehicle.objects.filter(company_id__in=co).order_by('registration_number'):
+        left = [(d - as_of).days for d in (v.insurance_expiry, v.inspection_expiry) if d]
+        rows.append([v.registration_number, f'{v.make} {v.model}'.strip(), _nice(v.ownership), _nice(v.status), v.odometer_km or '',
+                     v.insurance_expiry or '', v.inspection_expiry or '', min(left) if left else '', drivers.get(v.id, ''),
+                     use[v.id][0], use[v.id][1]])
+    return {'title': f'Fleet Overview, {df} to {dt}',
+            'columns': ['Truck', 'Make and model', 'Ownership', 'Status', 'Odometer km', 'Insurance expires', 'Inspection expires',
+                        'Days to nearest expiry', 'Driver now', 'Trips', 'Distance km'], 'rows': rows,
+            'summary': {'trucks': len(rows), 'available': sum(1 for r in rows if r[3] == 'Available'),
+                        'on_trip': sum(1 for r in rows if r[3] == 'On trip'), 'in_maintenance': sum(1 for r in rows if r[3] == 'Maintenance'),
+                        'papers_expired': sum(1 for r in rows if r[7] != '' and r[7] < 0)}}
+
+
+# ---------------------------------------------------------------------------------------------- trip advances and border
+def _advances(f):
+    return m.TripAdvance.objects.filter(company_id__in=f['company_ids']).select_related('shipment', 'recipient', 'company').prefetch_related('lines')
+
+
+def _adv_facts(a, X):
+    on = _day(a.paid_at) or a.created_at.date()
+    paid = _usd(X, a.company_id, a.currency_id, a.paid_amount, on)
+    spent = _usd(X, a.company_id, a.currency_id, sum((l.actual_amount or D0 for l in a.lines.all()), D0), on)
+    back = _usd(X, a.company_id, a.currency_id, a.returned_amount, on)
+    return paid, spent, back
+
+
+def _adv_who(a):
+    return a.recipient.full_name if a.recipient_id else (a.recipient_name or 'Not named')
+
+
+def report_advances_outstanding(f):
+    """Advances given to drivers that are not yet accounted for."""
+    as_of, X = f['date_to'], _Fx(f)
+    rows = []
+    for a in _advances(f).filter(status__in=('PAID', 'RECONCILIATION_PENDING'), paid_at__isnull=False):
+        paid, spent, back = _adv_facts(a, X)
+        days = (as_of - _day(a.paid_at)).days
+        rows.append([a.reference, a.shipment.reference, _adv_who(a), _day(a.paid_at), days, paid, spent, back, paid - spent - back, _nice(a.status)])
+    rows.sort(key=lambda r: -r[4])
+    tot = sum((r[8] for r in rows), D0)
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', sum((r[5] for r in rows), D0), sum((r[6] for r in rows), D0), sum((r[7] for r in rows), D0), tot, ''])
+    n = len(rows) - 1 if rows else 0
+    return {'title': _ccy_title(f'Advances Not Yet Accounted For as at {as_of}', X),
+            'columns': ['Advance', 'Shipment', 'Given to', 'Paid on', 'Days out', 'Paid', 'Spent so far', 'Returned', 'Not accounted for', 'Status'],
+            'rows': rows,
+            'summary': {'advances': n, 'paid': rows[-1][5] if rows else D0, 'not_accounted_for': tot,
+                        'oldest_days': rows[0][4] if rows else 0, 'over_14_days': sum(1 for r in rows[:n] if r[4] > 14)}}
+
+
+def report_advance_reconciliation(f):
+    """Advances that were reconciled in the period: paid against spent and returned."""
+    df, dt = _period(f)
+    X = _Fx(f)
+    rows = []
+    for a in _advances(f).filter(status='RECONCILED'):
+        done = _day(a.reconciled_at) or _day(a.paid_at)
+        if not done or done < df or done > dt:
+            continue
+        paid, spent, back = _adv_facts(a, X)
+        rows.append([a.reference, a.shipment.reference, _adv_who(a), _day(a.paid_at), done,
+                     (done - _day(a.paid_at)).days if a.paid_at else '', paid, spent, back, paid - spent - back])
+    rows.sort(key=lambda r: r[4])
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', *(sum((r[i] for r in rows), D0) for i in (6, 7, 8, 9))])
+    return {'title': _ccy_title(f'Advance Reconciliation, {df} to {dt}', X),
+            'columns': ['Advance', 'Shipment', 'Given to', 'Paid on', 'Reconciled on', 'Days to reconcile', 'Paid', 'Spent', 'Returned', 'Difference'],
+            'rows': rows,
+            'summary': {'reconciled': max(len(rows) - 1, 0), 'paid': rows[-1][6] if rows else D0, 'difference': rows[-1][9] if rows else D0,
+                        'note': 'A difference is cash paid out that is neither spent nor returned. It should be zero.'}}
+
+
+def report_advances_by_recipient(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    g = defaultdict(lambda: {'n': 0, 'paid': D0, 'spent': D0, 'back': D0, 'open': D0, 'days': [], })
+    for a in _advances(f).filter(paid_at__isnull=False):
+        if not df <= _day(a.paid_at) <= dt:
+            continue
+        paid, spent, back = _adv_facts(a, X)
+        r = g[_adv_who(a)]
+        r['n'] += 1; r['paid'] += paid; r['spent'] += spent; r['back'] += back
+        if a.status in ('PAID', 'RECONCILIATION_PENDING'):
+            r['open'] += paid - spent - back
+        elif a.status == 'RECONCILED' and a.reconciled_at:
+            r['days'].append((_day(a.reconciled_at) - _day(a.paid_at)).days)
+    rows = [[k, v['n'], v['paid'], v['spent'], v['back'], v['open'], q2(Decimal(sum(v['days'])) / len(v['days'])) if v['days'] else '']
+            for k, v in sorted(g.items(), key=lambda x: -x[1]['paid'])]
+    if rows:
+        rows.append(['TOTAL', sum(r[1] for r in rows), *(sum((r[i] for r in rows), D0) for i in (2, 3, 4, 5)), ''])
+    return {'title': _ccy_title(f'Advances by Recipient, {df} to {dt}', X),
+            'columns': ['Given to', 'Advances', 'Paid', 'Spent', 'Returned', 'Still to account for', 'Average days to reconcile'], 'rows': rows,
+            'summary': {'people': max(len(rows) - 1, 0), 'paid': rows[-1][2] if rows else D0, 'still_to_account_for': rows[-1][5] if rows else D0}}
+
+
+def report_advance_spend_by_category(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    g = defaultdict(lambda: {'n': 0, 'budget': D0, 'approved': D0, 'actual': D0})
+    for a in _advances(f).filter(paid_at__isnull=False).exclude(status='CANCELLED'):
+        on = _day(a.paid_at)
+        if not df <= on <= dt:
+            continue
+        for l in a.lines.all():
+            r = g[l.category.name]
+            r['n'] += 1
+            r['budget'] += _usd(X, a.company_id, a.currency_id, l.budget_amount, on)
+            r['approved'] += _usd(X, a.company_id, a.currency_id, l.approved_amount, on)
+            r['actual'] += _usd(X, a.company_id, a.currency_id, l.actual_amount, on)
+    rows = [[k, v['n'], v['budget'], v['approved'], v['actual'], v['approved'] - v['actual'], _pct(v['actual'], v['approved'])]
+            for k, v in sorted(g.items(), key=lambda x: -x[1]['actual'])]
+    if rows:
+        ap, ac = sum((r[3] for r in rows), D0), sum((r[4] for r in rows), D0)
+        rows.append(['TOTAL', sum(r[1] for r in rows), sum((r[2] for r in rows), D0), ap, ac, ap - ac, _pct(ac, ap)])
+    return {'title': _ccy_title(f'Advance Spending by Category, {df} to {dt}', X),
+            'columns': ['Category', 'Lines', 'Budget', 'Approved', 'Spent', 'Approved less spent', 'Spent of approved %'], 'rows': rows,
+            'summary': {'categories': max(len(rows) - 1, 0), 'approved': rows[-1][3] if rows else D0, 'spent': rows[-1][4] if rows else D0}}
+
+
+def _declarations(f, df, dt):
+    """Declarations dated in the period: by export date, or by the day it was made when no export date is set."""
+    qs = m.ExportDeclaration.objects.filter(company_id__in=f['company_ids']).select_related('shipment', 'border_crossing').order_by('-created_at')
+    return [d for d in qs if df <= (d.export_date or d.created_at.date()) <= dt]
+
+
+def report_export_declarations(f):
+    df, dt = _period(f)
+    rows = []
+    for d in _declarations(f, df, dt):
+        days = (d.clearance_date - d.export_date).days if d.clearance_date and d.export_date else ''
+        rows.append([d.reference, d.shipment.reference, d.declaration_number, d.border_crossing.name if d.border_crossing_id else '',
+                     d.customs_broker, d.export_date or '', d.clearance_date or '', days, _nice(d.status)])
+    return {'title': f'Export Declarations, {df} to {dt}',
+            'columns': ['Declaration', 'Shipment', 'Customs number', 'Border', 'Customs broker', 'Exported', 'Cleared', 'Days to clear', 'Status'],
+            'rows': rows,
+            'summary': {'declarations': len(rows), 'cleared': sum(1 for r in rows if r[8] == 'Cleared'),
+                        'queried': sum(1 for r in rows if r[8] == 'Queried'), 'rejected': sum(1 for r in rows if r[8] == 'Rejected'),
+                        'not_cleared': sum(1 for r in rows if r[8] in ('Draft', 'Submitted', 'Queried'))}}
+
+
+def report_border_performance(f):
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'cleared': 0, 'queried': 0, 'rejected': 0, 'open': 0, 'days': []})
+    for d in _declarations(f, df, dt):
+        r = g[d.border_crossing.name if d.border_crossing_id else 'Border not set']
+        r['n'] += 1
+        r['cleared'] += d.status == 'CLEARED'; r['queried'] += d.status == 'QUERIED'; r['rejected'] += d.status == 'REJECTED'
+        r['open'] += d.status in ('DRAFT', 'SUBMITTED')
+        if d.clearance_date and d.export_date:
+            r['days'].append((d.clearance_date - d.export_date).days)
+    rows = [[k, v['n'], v['cleared'], v['queried'], v['rejected'], v['open'],
+             q2(Decimal(sum(v['days'])) / len(v['days'])) if v['days'] else '', max(v['days']) if v['days'] else '']
+            for k, v in sorted(g.items(), key=lambda x: -x[1]['n'])]
+    return {'title': f'Border Crossing Performance, {df} to {dt}',
+            'columns': ['Border', 'Declarations', 'Cleared', 'Queried', 'Rejected', 'Not yet submitted or cleared', 'Average days to clear', 'Longest days'],
+            'rows': rows,
+            'summary': {'borders': len(rows), 'declarations': sum(r[1] for r in rows), 'cleared': sum(r[2] for r in rows),
+                        'queried': sum(r[3] for r in rows), 'rejected': sum(r[4] for r in rows)}}
+
+
+def report_compliance_status(f):
+    """Required export, import and transit documents: which are in, which are still missing."""
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'provided': 0, 'pending': 0, 'waived': 0, 'na': 0, 'mand': False, 'for': ''})
+    qs = m.ShipmentComplianceCheck.objects.filter(company_id__in=f['company_ids']).select_related('requirement', 'shipment')
+    for c in qs:
+        on = c.shipment.loading_date or c.created_at.date()
+        if not df <= on <= dt:
+            continue
+        r = g[c.requirement.name]
+        r['n'] += 1; r['mand'] = c.requirement.mandatory; r['for'] = _nice(c.requirement.applies_to)
+        r['provided'] += c.status == 'PROVIDED'; r['pending'] += c.status == 'PENDING'
+        r['waived'] += c.status == 'WAIVED'; r['na'] += c.status == 'NOT_APPLICABLE'
+    rows = []
+    for k, v in sorted(g.items(), key=lambda x: -x[1]['pending']):
+        due = v['n'] - v['na']
+        rows.append([k, v['for'], 'Yes' if v['mand'] else 'No', v['n'], v['provided'], v['pending'], v['waived'], v['na'],
+                     _pct(v['provided'] + v['waived'], due)])
+    if rows:
+        n = sum(r[3] for r in rows); pv = sum(r[4] for r in rows); wv = sum(r[6] for r in rows); na = sum(r[7] for r in rows)
+        rows.append(['TOTAL', '', '', n, pv, sum(r[5] for r in rows), wv, na, _pct(pv + wv, n - na)])
+    return {'title': f'Document Compliance Status, {df} to {dt}',
+            'columns': ['Requirement', 'Applies to', 'Mandatory', 'Checks', 'Provided', 'Still pending', 'Waived', 'Not applicable', 'Complete %'],
+            'rows': rows,
+            'summary': {'requirements': max(len(rows) - 1, 0), 'pending': rows[-1][5] if rows else 0,
+                        'complete_pct': rows[-1][8] if rows else ''}}
+
+
+# ---------------------------------------------------------------------------------------------- credit notes, returns, adjustments
+def report_sales_credit_notes(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    qs = m.SalesCreditNote.objects.filter(company_id__in=f['company_ids'], note_date__gte=df, note_date__lte=dt) \
+        .select_related('invoice__customer', 'product').order_by('-note_date', '-id')
+    rows, drafts = [], 0
+    for c in qs:
+        if c.status != 'POSTED':
+            drafts += 1
+            continue
+        rows.append([c.reference, c.note_date, c.invoice.customer.name, c.invoice.reference, c.product.name if c.product_id else '',
+                     c.quantity, X.doc(c, c.total, c.note_date), c.reason])
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', sum((r[5] for r in rows), D0), sum((r[6] for r in rows), D0), ''])
+    return {'title': _ccy_title(f'Sales Credit Notes, {df} to {dt}', X),
+            'columns': ['Credit note', 'Date', 'Customer', 'Invoice', 'Product', 'Litres', 'Total', 'Reason'], 'rows': rows,
+            'summary': {'credit_notes': max(len(rows) - 1, 0), 'value': rows[-1][6] if rows else D0, 'drafts_not_shown': drafts}}
+
+
+def report_supplier_credit_notes(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    qs = m.SupplierCreditNote.objects.filter(company_id__in=f['company_ids'], note_date__gte=df, note_date__lte=dt) \
+        .select_related('supplier', 'invoice').order_by('-note_date', '-id')
+    rows, drafts = [], 0
+    for c in qs:
+        if c.status != 'POSTED':
+            drafts += 1
+            continue
+        net, vat = X.doc(c, c.amount, c.note_date), X.doc(c, c.tax_amount, c.note_date)
+        rows.append([c.reference, c.note_date, c.supplier.name, c.invoice.reference if c.invoice_id else '', net, vat, net + vat, c.reason])
+    if rows:
+        rows.append(['TOTAL', '', '', '', *(sum((r[i] for r in rows), D0) for i in (4, 5, 6)), ''])
+    return {'title': _ccy_title(f'Supplier Credit Notes, {df} to {dt}', X),
+            'columns': ['Credit note', 'Date', 'Supplier', 'Invoice', 'Net', 'VAT', 'Total', 'Reason'], 'rows': rows,
+            'summary': {'credit_notes': max(len(rows) - 1, 0), 'value': rows[-1][6] if rows else D0, 'drafts_not_shown': drafts}}
+
+
+def report_purchase_returns(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    qs = m.PurchaseReturn.objects.filter(company_id__in=f['company_ids'], return_date__gte=df, return_date__lte=dt) \
+        .select_related('goods_receipt__purchase_order__supplier').order_by('-return_date', '-id')
+    rows = [[r.reference, r.return_date, r.goods_receipt.purchase_order.supplier.name, r.goods_receipt.reference, r.quantity,
+             X.fn(r.company_id, r.value, r.return_date), r.reason] for r in qs]
+    if rows:
+        rows.append(['TOTAL', '', '', '', sum((r[4] for r in rows), D0), sum((r[5] for r in rows), D0), ''])
+    return {'title': _ccy_title(f'Purchase Returns, {df} to {dt}', X),
+            'columns': ['Return', 'Date', 'Supplier', 'Goods receipt', 'Litres', 'Value', 'Reason'], 'rows': rows,
+            'summary': {'returns': max(len(rows) - 1, 0), 'litres': rows[-1][4] if rows else D0, 'value': rows[-1][5] if rows else D0}}
+
+
+def report_stock_adjustments(f):
+    """Approved stock gains and losses (dip differences, evaporation, theft), with the reason given."""
+    df, dt = _period(f)
+    X = _Fx(f)
+    qs = m.StockAdjustment.objects.filter(company_id__in=f['company_ids'], adjustment_date__gte=df, adjustment_date__lte=dt) \
+        .select_related('tank', 'product').order_by('-adjustment_date', '-id')
+    rows, pending = [], 0
+    for a in qs:
+        if a.status == 'PENDING':
+            pending += 1
+        if a.status != 'APPROVED':
+            continue
+        rows.append([a.reference, a.adjustment_date, a.tank.name if hasattr(a.tank, 'name') else str(a.tank), a.product.name, a.quantity,
+                     X.fn(a.company_id, a.value, a.adjustment_date), a.reason])
+    gain = sum((r[4] for r in rows if r[4] > 0), D0)
+    loss = sum((r[4] for r in rows if r[4] < 0), D0)
+    if rows:
+        rows.append(['TOTAL', '', '', '', gain + loss, sum((r[5] for r in rows), D0), ''])
+    return {'title': _ccy_title(f'Stock Adjustments, {df} to {dt}', X),
+            'columns': ['Adjustment', 'Date', 'Tank', 'Product', 'Litres (+ gain, - loss)', 'Value', 'Reason'], 'rows': rows,
+            'summary': {'adjustments': max(len(rows) - 1, 0), 'litres_gained': gain, 'litres_lost': loss,
+                        'net_value': rows[-1][5] if rows else D0, 'waiting_for_approval': pending}}
+
+
+def report_credits_summary(f):
+    """Credit notes, returns and stock adjustments side by side, month by month."""
+    df, dt = _period(f)
+    X = _Fx(f)
+    co = f['company_ids']
+    g = defaultdict(lambda: defaultdict(lambda: D0))
+    for c in m.SalesCreditNote.objects.filter(company_id__in=co, note_date__gte=df, note_date__lte=dt, status='POSTED'):
+        g[_month(c.note_date)]['sales'] += X.doc(c, c.total, c.note_date)
+    for c in m.SupplierCreditNote.objects.filter(company_id__in=co, note_date__gte=df, note_date__lte=dt, status='POSTED'):
+        g[_month(c.note_date)]['supplier'] += X.doc(c, c.amount + c.tax_amount, c.note_date)
+    for r in m.PurchaseReturn.objects.filter(company_id__in=co, return_date__gte=df, return_date__lte=dt):
+        g[_month(r.return_date)]['returns'] += X.fn(r.company_id, r.value, r.return_date)
+    for a in m.StockAdjustment.objects.filter(company_id__in=co, adjustment_date__gte=df, adjustment_date__lte=dt, status='APPROVED'):
+        v = X.fn(a.company_id, a.value, a.adjustment_date)
+        g[_month(a.adjustment_date)]['gain' if a.quantity >= 0 else 'loss'] += v
+    rows = []
+    for mo in _months(df, dt):
+        a = g[mo]
+        rows.append([mo, a['sales'], a['supplier'], a['returns'], a['gain'], a['loss']])
+    tot = [sum((r[i] for r in rows), D0) for i in range(1, 6)]
+    if rows:
+        rows.append(['TOTAL', *tot])
+    return {'title': _ccy_title(f'Credits, Returns and Adjustments by Month, {df} to {dt}', X),
+            'columns': ['Month', 'Sales credit notes', 'Supplier credit notes', 'Purchase returns', 'Stock gains', 'Stock losses'], 'rows': rows,
+            'summary': {'sales_credit_notes': tot[0], 'supplier_credit_notes': tot[1], 'purchase_returns': tot[2],
+                        'stock_losses': tot[4], 'stock_gains': tot[3]}}
+
+
+# ---------------------------------------------------------------------------------------------- intercompany
+def _ic_usd(X, t, amount):
+    if not amount:
+        return D0
+    if t.currency_id == X.ccy:
+        return q2(Decimal(amount))
+    return q2(Decimal(amount) * (t.seller_rate or 1) * X.f(t.from_company_id, t.txn_date))
+
+
+def _ic(f):
+    co = f['company_ids']
+    return m.IntercompanyTransaction.objects.filter(Q(from_company_id__in=co) | Q(to_company_id__in=co)).select_related('from_company', 'to_company', 'product')
+
+
+def report_intercompany_transactions(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    rows = []
+    for t in _ic(f).filter(txn_date__gte=df, txn_date__lte=dt).order_by('-txn_date', '-id'):
+        amt = _ic_usd(X, t, t.amount)
+        rows.append([t.reference, t.txn_date, _nice(t.txn_type), t.from_company.name, t.to_company.name, t.product.name if t.product_id else '',
+                     t.quantity or '', amt, _ic_usd(X, t, t.settled_amount), amt - _ic_usd(X, t, t.settled_amount), _nice(t.status)])
+    if rows:
+        rows.append(['TOTAL', '', '', '', '', '', sum((r[6] or D0 for r in rows), D0), *(sum((r[i] for r in rows), D0) for i in (7, 8, 9)), ''])
+    return {'title': _ccy_title(f'Intercompany Transactions, {df} to {dt}', X),
+            'columns': ['Reference', 'Date', 'Kind', 'Seller', 'Buyer', 'Product', 'Litres', 'Amount', 'Settled', 'Open', 'Status'], 'rows': rows,
+            'summary': {'transactions': max(len(rows) - 1, 0), 'amount': rows[-1][7] if rows else D0, 'open': rows[-1][9] if rows else D0}}
+
+
+def report_intercompany_balances(f):
+    """What each company still owes another company in the group, with the last reconciliation result."""
+    as_of, X = f['date_to'], _Fx(f)
+    g = defaultdict(lambda: {'n': 0, 'total': D0, 'open': D0})
+    for t in _ic(f).filter(txn_date__lte=as_of):
+        r = g[(t.from_company_id, t.to_company_id)]
+        r['n'] += 1
+        r['total'] += _ic_usd(X, t, t.amount)
+        r['open'] += _ic_usd(X, t, t.outstanding)
+    names = {c.id: c.name for c in m.Company.objects.all()}
+    rows = []
+    for (a, b), v in sorted(g.items(), key=lambda x: -x[1]['open']):
+        last = m.IntercompanyBalance.objects.filter(company_id=a, counterparty_id=b, as_of_date__lte=as_of).order_by('-as_of_date', '-id').first()
+        rows.append([names.get(b, ''), names.get(a, ''), v['n'], v['total'], v['total'] - v['open'], v['open'],
+                     last.as_of_date if last else '', ('Agrees' if last.difference == 0 else 'Differs') if last else 'Not checked'])
+    if rows:
+        rows.append(['TOTAL', '', sum(r[2] for r in rows), *(sum((r[i] for r in rows), D0) for i in (3, 4, 5)), '', ''])
+    return {'title': _ccy_title(f'Intercompany Balances as at {as_of}', X),
+            'columns': ['Owes (buyer)', 'Owed to (seller)', 'Transactions', 'Billed', 'Settled', 'Still owed', 'Last checked', 'Books agree'], 'rows': rows,
+            'summary': {'pairs': max(len(rows) - 1, 0), 'still_owed': rows[-1][5] if rows else D0,
+                        'not_agreeing': sum(1 for r in rows if r[7] == 'Differs'),
+                        'note': 'Run the intercompany reconciliation to refresh the "Books agree" result.'}}
+
+
+def report_intercompany_by_product(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    g = defaultdict(lambda: {'n': 0, 'l': D0, 'v': D0})
+    for t in _ic(f).filter(txn_date__gte=df, txn_date__lte=dt):
+        r = g[t.product.name if t.product_id else 'Not product related']
+        r['n'] += 1; r['l'] += t.quantity or D0; r['v'] += _ic_usd(X, t, t.amount)
+    rows = [[k, v['n'], v['l'], v['v'], q2(v['v'] / v['l']) if v['l'] else ''] for k, v in sorted(g.items(), key=lambda x: -x[1]['v'])]
+    if rows:
+        l, v = sum((r[2] for r in rows), D0), sum((r[3] for r in rows), D0)
+        rows.append(['TOTAL', sum(r[1] for r in rows), l, v, q2(v / l) if l else ''])
+    return {'title': _ccy_title(f'Intercompany by Product, {df} to {dt}', X),
+            'columns': ['Product', 'Transactions', 'Litres', 'Value', 'Average per litre'], 'rows': rows,
+            'summary': {'products': max(len(rows) - 1, 0), 'litres': rows[-1][2] if rows else D0, 'value': rows[-1][3] if rows else D0}}
+
+
+# ---------------------------------------------------------------------------------------------- fixed assets
+def _months_between(a, b):
+    return max((b.year - a.year) * 12 + (b.month - a.month), 0)
+
+
+def report_depreciation_schedule(f):
+    """Straight-line depreciation per asset: charge, what should be written off by now, and what is recorded."""
+    as_of, X = f['date_to'], _Fx(f)
+    rows = []
+    for a in m.FixedAsset.objects.filter(company_id__in=f['company_ids'], status='ACTIVE').order_by('category', 'name'):
+        life = max(a.useful_life_months or 1, 1)
+        base = (a.cost or D0) - (a.salvage_value or D0)
+        monthly = base / life
+        used = min(_months_between(a.acquisition_date, as_of), life) if a.acquisition_date else 0
+        expected = min(monthly * used, base)
+        recorded = a.accumulated_depreciation or D0
+        fx = lambda v: X.fn(a.company_id, v, as_of)
+        rows.append([a.name, _nice(a.category), a.acquisition_date or '', fx(a.cost), fx(q2(monthly)), used, life - used,
+                     fx(recorded), fx((a.cost or D0) - recorded), fx(q2(expected - recorded))])
+    if rows:
+        rows.append(['TOTAL', '', '', *(sum((r[i] for r in rows), D0) for i in (3, 4)), '', '', *(sum((r[i] for r in rows), D0) for i in (7, 8, 9))])
+    return {'title': _ccy_title(f'Depreciation Schedule as at {as_of}', X),
+            'columns': ['Asset', 'Category', 'Bought', 'Cost', 'Depreciation charge', 'Months used', 'Months left', 'Depreciation recorded',
+                        'Net book value', 'Not yet recorded'], 'rows': rows,
+            'summary': {'assets': max(len(rows) - 1, 0), 'cost': rows[-1][3] if rows else D0, 'net_book_value': rows[-1][8] if rows else D0,
+                        'not_yet_recorded': rows[-1][9] if rows else D0,
+                        'note': 'Straight line over the useful life, less salvage value. "Not yet recorded" is depreciation due that is not yet posted.'}}
+
+
+def report_depreciation_by_month(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    g = defaultdict(lambda: defaultdict(lambda: D0))
+    cats = set()
+    for d in m.AssetDepreciation.objects.filter(company_id__in=f['company_ids'], period_end__gte=df, period_end__lte=dt).select_related('asset'):
+        c = _nice(d.asset.category)
+        g[_month(d.period_end)][c] += X.fn(d.company_id, d.amount, d.period_end)
+        cats.add(c)
+    cats = sorted(cats)
+    rows = [[mo, *(g[mo][c] for c in cats), sum((g[mo][c] for c in cats), D0)] for mo in _months(df, dt)]
+    if rows and cats:
+        rows.append(['TOTAL', *(sum((r[i] for r in rows), D0) for i in range(1, len(cats) + 2))])
+    return {'title': _ccy_title(f'Depreciation Charged by Month, {df} to {dt}', X),
+            'columns': ['Month', *cats, 'Total'], 'rows': rows if cats else [],
+            'summary': {'total': rows[-1][-1] if rows and cats else D0}}
+
+
+def report_asset_disposals(f):
+    df, dt = _period(f)
+    X = _Fx(f)
+    rows = []
+    for a in m.FixedAsset.objects.filter(company_id__in=f['company_ids'], status='DISPOSED', disposal_date__gte=df, disposal_date__lte=dt).order_by('-disposal_date'):
+        fx = lambda v: X.fn(a.company_id, v, a.disposal_date)
+        nbv = (a.cost or D0) - (a.accumulated_depreciation or D0)
+        rows.append([a.name, _nice(a.category), a.disposal_date, fx(a.cost), fx(a.accumulated_depreciation), fx(nbv),
+                     fx(a.disposal_proceeds), fx(a.disposal_gain_loss)])
+    if rows:
+        rows.append(['TOTAL', '', '', *(sum((r[i] for r in rows), D0) for i in range(3, 8))])
+    return {'title': _ccy_title(f'Asset Disposals, {df} to {dt}', X),
+            'columns': ['Asset', 'Category', 'Sold on', 'Cost', 'Depreciation', 'Net book value', 'Proceeds', 'Gain or loss'], 'rows': rows,
+            'summary': {'assets': max(len(rows) - 1, 0), 'proceeds': rows[-1][6] if rows else D0, 'gain_or_loss': rows[-1][7] if rows else D0}}
+
+
+# ---------------------------------------------------------------------------------------------- leave
+_LEAVE = ('ANNUAL', 'SICK', 'MATERNITY', 'PATERNITY', 'UNPAID', 'OTHER')
+
+
+def _days_in(a, b, df, dt):
+    """Leave days that fall inside the period, when a request straddles the period boundary."""
+    if a >= df and b <= dt:
+        return None
+    lo, hi = max(a, df), min(b, dt)
+    return max((hi - lo).days + 1, 0)
+
+
+def report_leave_summary(f):
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'dept': '', 'pending': 0, **{k: D0 for k in _LEAVE}})
+    qs = m.LeaveRequest.objects.filter(company_id__in=f['company_ids'], start_date__lte=dt, end_date__gte=df).select_related('employee__department')
+    for r in qs:
+        e = g[r.employee.full_name]
+        e['dept'] = r.employee.department.name if r.employee.department_id else ''
+        if r.status == 'DRAFT':
+            e['pending'] += 1
+        elif r.status == 'APPROVED':
+            part = _days_in(r.start_date, r.end_date, df, dt)
+            e[r.leave_type] += r.days if part is None else Decimal(part)
+    rows = []
+    for k, v in sorted(g.items()):
+        tot = sum((v[t] for t in _LEAVE), D0)
+        rows.append([k, v['dept'], *(v[t] for t in _LEAVE), tot, v['pending']])
+    if rows:
+        rows.append(['TOTAL', '', *(sum((r[i] for r in rows), D0) for i in range(2, 9)), sum(r[9] for r in rows)])
+    return {'title': f'Leave Taken, {df} to {dt}',
+            'columns': ['Employee', 'Department', 'Annual', 'Sick', 'Maternity', 'Paternity', 'Unpaid', 'Other', 'Total days', 'Requests waiting'],
+            'rows': rows,
+            'summary': {'employees': max(len(rows) - 1, 0), 'days_taken': rows[-1][8] if rows else D0, 'requests_waiting': rows[-1][9] if rows else 0,
+                        'note': 'Approved leave only. Leave that crosses the start or end of the period counts only the days inside it.'}}
+
+
+def report_leave_balance(f):
+    """Annual leave left for the year of the chosen end date."""
+    as_of = f['date_to']
+    y0, y1 = date(as_of.year, 1, 1), date(as_of.year, 12, 31)
+    taken, booked = defaultdict(lambda: D0), defaultdict(lambda: D0)
+    for r in m.LeaveRequest.objects.filter(company_id__in=f['company_ids'], leave_type='ANNUAL', status='APPROVED', start_date__lte=y1, end_date__gte=y0):
+        part = _days_in(r.start_date, r.end_date, y0, y1)
+        d = r.days if part is None else Decimal(part)
+        (taken if r.start_date <= as_of else booked)[r.employee_id] += d
+    rows = []
+    for e in m.Employee.objects.filter(company_id__in=f['company_ids'], status='ACTIVE').select_related('department').order_by('full_name'):
+        t, b = taken[e.id], booked[e.id]
+        ent = Decimal(LEAVE_ENTITLEMENT_DAYS)
+        rows.append([e.full_name, e.department.name if e.department_id else '', ent, t, b, ent - t - b, _pct(t + b, ent)])
+    return {'title': f'Annual Leave Balance, {as_of.year}',
+            'columns': ['Employee', 'Department', 'Entitlement days', 'Taken so far', 'Booked ahead', 'Days left', 'Used %'], 'rows': rows,
+            'summary': {'employees': len(rows), 'days_taken': sum((r[3] for r in rows), D0), 'days_booked_ahead': sum((r[4] for r in rows), D0),
+                        'note': f'Every employee is given {LEAVE_ENTITLEMENT_DAYS} days a year, the statutory minimum. Carry-over and longer entitlements are not recorded in the system.'}}
+
+
+def report_leave_requests(f):
+    df, dt = _period(f)
+    rows = []
+    qs = m.LeaveRequest.objects.filter(company_id__in=f['company_ids'], start_date__lte=dt, end_date__gte=df).select_related('employee').order_by('-start_date')
+    for r in qs:
+        rows.append([r.reference, r.employee.full_name, _nice(r.leave_type), r.start_date, r.end_date, r.days, _nice(r.status)])
+    return {'title': f'Leave Requests, {df} to {dt}',
+            'columns': ['Request', 'Employee', 'Kind', 'From', 'To', 'Days', 'Status'], 'rows': rows,
+            'summary': {'requests': len(rows), 'approved': sum(1 for r in rows if r[6] == 'Approved'),
+                        'waiting': sum(1 for r in rows if r[6] == 'Draft'), 'rejected': sum(1 for r in rows if r[6] == 'Rejected')}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -2444,6 +3113,21 @@ def register(R):
         'line-summary': (report_line_summary, Rr), 'line-trend': (report_line_trend, Rr),
         'line-by-product': (report_line_by_product, Rr), 'line-by-customer': (report_line_by_customer, Rr),
         'line-pl': (report_line_pl, F),
+        'fleet-compliance': (report_fleet_compliance, Rr), 'vehicle-documents': (report_vehicle_documents, Rr),
+        'maintenance-due': (report_maintenance_due, Rr), 'maintenance-history': (report_maintenance_history, Rr),
+        'maintenance-cost': (report_maintenance_cost, Rr), 'fleet-overview': (report_fleet_overview, Rr),
+        'advances-outstanding': (report_advances_outstanding, F), 'advance-reconciliation': (report_advance_reconciliation, F),
+        'advances-by-recipient': (report_advances_by_recipient, F), 'advance-spend-by-category': (report_advance_spend_by_category, F),
+        'export-declarations': (report_export_declarations, Rr), 'border-performance': (report_border_performance, Rr),
+        'compliance-status': (report_compliance_status, Rr),
+        'sales-credit-notes': (report_sales_credit_notes, F), 'supplier-credit-notes': (report_supplier_credit_notes, F),
+        'purchase-returns': (report_purchase_returns, F), 'stock-adjustments': (report_stock_adjustments, F),
+        'credits-summary': (report_credits_summary, F),
+        'intercompany-transactions': (report_intercompany_transactions, F), 'intercompany-balances': (report_intercompany_balances, F),
+        'intercompany-by-product': (report_intercompany_by_product, F),
+        'depreciation-schedule': (report_depreciation_schedule, F), 'depreciation-by-month': (report_depreciation_by_month, F),
+        'asset-disposals': (report_asset_disposals, F),
+        'leave-summary': (report_leave_summary, F), 'leave-balance': (report_leave_balance, F), 'leave-requests': (report_leave_requests, F),
     })
     AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
     R.update({
