@@ -167,6 +167,10 @@ const NAV = [
     { label: 'Sales budget entry',  path: '/reports/sales-budget-entry', roles: FIN_REPORTS, page: 'reports/SalesBudgetEntry' },
     { label: 'Pricing and quotations', path: '/reports/pricing', roles: FIN_REPORTS, page: 'reports/PricingQuotations' },
     { label: 'Approvals and credit', path: '/reports/controls', roles: FIN_REPORTS, page: 'reports/ApprovalsCredit' },
+    { label: 'Fleet compliance', path: '/reports/fleet', roles: REPORTS, page: 'reports/FleetCompliance' },
+    { label: 'Advances and border', path: '/reports/advances-border', roles: FIN_REPORTS, page: 'reports/TripAdvancesBorder' },
+    { label: 'Credits and adjustments', path: '/reports/credits', roles: FIN_REPORTS, page: 'reports/CreditsAdjustments' },
+    { label: 'Group, assets and leave', path: '/reports/group', roles: FIN_REPORTS, page: 'reports/GroupAssetsLeave' },
     { label: 'All reports',         path: '/reports',           roles: REPORTS,     page: 'reports/Reports' },
   ]},
 
