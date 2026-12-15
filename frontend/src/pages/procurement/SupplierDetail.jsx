@@ -644,8 +644,10 @@ function ContactModal({ supplier, row, onClose, onSaved }) {
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setError(''); setFieldErr({});
     try {
-      isNew ? await api.supplierContacts.create({ ...form, supplier: supplier.id })
-            : await api.supplierContacts.update(row.id, form);
+      // The API uses a full PUT on edit, so `supplier` is required on both create and update.
+      const payload = { ...form, supplier: supplier.id };
+      if (isNew) await api.supplierContacts.create(payload);
+      else await api.supplierContacts.update(row.id, payload);
       onSaved();
     } catch (err) { setError(errorMessage(err)); setFieldErr(fieldErrors(err)); }
     finally { setBusy(false); }
