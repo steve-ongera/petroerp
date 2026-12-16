@@ -1331,12 +1331,16 @@ const CSS = `
 .rpt-grid label { display:flex; flex-direction:column; gap:4px; font-size:.76rem; font-weight:600; opacity:.9; }
 .rpt-grid label .form-control, .rpt-grid label .form-select { font-weight:400; }
 .rpt-filters__actions { display:flex; gap:8px; margin-top:14px; }
-.rpt-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
-.rpt-kpi { border:1px solid var(--rpt-line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:4px; background:transparent; border-top:3px solid var(--rpt-brand); min-height:74px; }
-.rpt-kpi span { font-size:.74rem; text-transform:uppercase; letter-spacing:.04em; opacity:.68; }
-.rpt-kpi strong { font-size:1.25rem; line-height:1.2; word-break:break-word; }
-.rpt-kpi--good { border-top-color:#14a085; } .rpt-kpi--good strong { color:#14a085; }
-.rpt-kpi--bad { border-top-color:#c0392b; } .rpt-kpi--bad strong { color:#c0392b; }
+
+/* ---- stat cards: inherit text colour and use the theme border, so light and dark both work ---- */
+.rpt-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:14px; }
+.rpt-kpi { display:flex; flex-direction:column; justify-content:center; gap:6px; min-height:86px; padding:16px 18px; border:1px solid var(--rpt-line); border-radius:12px; background:rgba(127,127,127,.045); transition:border-color .15s, background .15s; }
+.rpt-kpi:hover { border-color:rgba(127,127,127,.5); background:rgba(127,127,127,.075); }
+.rpt-kpi span { font-size:.78rem; font-weight:500; line-height:1.3; letter-spacing:.01em; opacity:.68; }
+.rpt-kpi strong { font-size:1.5rem; font-weight:600; line-height:1.15; letter-spacing:-.01em; font-variant-numeric:tabular-nums; word-break:break-word; }
+.rpt-kpi--good strong { color:#14a085; }
+.rpt-kpi--bad strong { color:#c0392b; }
+
 .rpt-chartcard { padding:16px 18px; }
 .rpt-chartcard__bar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
 .rpt-by { margin-left:8px; }
