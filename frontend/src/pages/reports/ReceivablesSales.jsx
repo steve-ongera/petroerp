@@ -10,6 +10,8 @@ const REPORTS = [
   'customer-balances', 'open-invoices', 'ar-aging-detail', 'customer-receipts', 'customer-statement',
   'sales-by-customer', 'sales-by-product', 'sales-by-destination', 'open-sales-orders', 'unbilled-deliveries',
   'customer-profitability',
+  'sales-by-customer-type',
+  'sales-by-item-and-type',
 ];
 const LOOKUPS = ['customer', 'product'];
 

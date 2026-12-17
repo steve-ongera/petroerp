@@ -5,7 +5,7 @@
  */
 import ReportWorkspace from '../../components/ReportWorkspace';
 
-const REPORTS = ['trip-performance', 'trip-trend', 'driver-performance', 'mileage-summary', 'mileage-detail', 'shipment-profitability'];
+const REPORTS = ['trip-performance', 'trip-trend', 'driver-performance', 'mileage-summary', 'mileage-detail', 'mileage-by-driver', 'mileage-by-customer', 'trip-time-detail', 'shipment-profitability'];
 const LOOKUPS = ['customer', 'product', 'transporter', 'driver', 'vehicle', 'shipment'];
 
 export default function TripPerformance() {

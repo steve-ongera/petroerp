@@ -15,8 +15,9 @@ const REPORTS = [
   'inventory-movement',
   'tank-reconciliation',
   'fuel-variance',
+  'stock-by-vendor',
 ];
-const LOOKUPS = ['product'];
+const LOOKUPS = ['product', 'supplier'];
 
 export default function Inventory() {
   return (

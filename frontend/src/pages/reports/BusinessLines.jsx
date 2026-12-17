@@ -6,7 +6,7 @@
  */
 import ReportWorkspace from '../../components/ReportWorkspace';
 
-const REPORTS = ['line-summary', 'line-trend', 'line-by-product', 'line-by-customer', 'line-pl'];
+const REPORTS = ['line-summary', 'line-trend', 'line-by-product', 'line-by-customer', 'line-pl', 'balance-sheet-by-line'];
 const LOOKUPS = ['customer', 'product'];
 
 export default function BusinessLines() {

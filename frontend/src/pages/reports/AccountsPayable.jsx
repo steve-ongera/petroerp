@@ -5,7 +5,7 @@
  */
 import ReportWorkspace from '../../components/ReportWorkspace';
 
-const REPORTS = ['vendor-balances', 'unpaid-bills', 'ap-aging-detail', 'purchases-by-vendor', 'purchases-by-product', 'open-purchase-orders', 'po-vs-actual'];
+const REPORTS = ['vendor-balances', 'unpaid-bills', 'ap-aging-detail', 'purchases-by-vendor', 'purchases-by-product', 'open-purchase-orders', 'po-vs-actual', 'vendor-transactions'];
 const LOOKUPS = ['supplier', 'transporter', 'product'];
 
 export default function AccountsPayable() {

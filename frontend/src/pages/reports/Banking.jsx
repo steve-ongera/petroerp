@@ -14,6 +14,7 @@ const REPORTS = [
   'payments-detail',
   'reconciliation-history',
   'bank-reconciliation',
+  'missing-cheques',
 ];
 const LOOKUPS = [];
 
