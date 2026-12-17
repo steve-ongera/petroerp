@@ -825,6 +825,8 @@ class Customer(Coded):
     credit_limit = Money()                      # expressed in the entity functional currency
     payment_terms = Char(60)
     credit_period_days = models.PositiveIntegerField(default=30)
+    CUSTOMER_TYPES = ('RETAIL', 'INDUSTRIAL', 'GOVERNMENT', 'DISTRIBUTOR', 'TRANSPORT', 'OTHER')
+    customer_type = models.CharField(max_length=30, blank=True, default='', choices=[(v, v.title()) for v in CUSTOMER_TYPES])   # blank = not set; used by the sales-by-customer-type reports
     status = Choice('ACTIVE ON_HOLD BLOCKED INACTIVE')
 
 
@@ -1659,6 +1661,7 @@ class Payment(FXDoc):
     mpesa_reference = Char(40, db_index=True)
     payer_phone = Char(30)
     bank_reference = Char(60)
+    cheque_number = Char(30)                           # cheque number when a bank payment is made by cheque (used by the Missing cheques report)
     narration = Char(255)
     allocated_amount = Money(editable=False)
     approved_by = OFK('User', on_delete=models.SET_NULL, editable=False)
