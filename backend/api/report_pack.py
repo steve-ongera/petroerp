@@ -3069,6 +3069,350 @@ def report_leave_requests(f):
                         'waiting': sum(1 for r in rows if r[6] == 'Draft'), 'rejected': sum(1 for r in rows if r[6] == 'Rejected')}}
 
 
+# ============================================================================================= 18. LAST CLIENT REQUESTS
+# Balance sheet by business line, mileage and time lines, vendor transactions, stock by vendor, missing cheques,
+# sales by customer type.
+
+def report_balance_sheet_by_line(f):
+    """Balance sheet from the ledger, split by business line through the shipment on each journal line."""
+    X = _Fx(f)
+    dt = f['date_to']
+    qs = m.JournalLine.objects.filter(journal__company_id__in=f['company_ids'], journal__date__lte=dt)
+    agg = list(qs.values('account__account_type', 'account__name', 'account__company_id', 'shipment_id').annotate(d=Sum('debit'), c=Sum('credit')))
+    ships = {s['id']: _line_of(s['shipment_type'], s['truck_ownership'])
+             for s in m.Shipment.objects.filter(id__in={a['shipment_id'] for a in agg if a['shipment_id']}).values('id', 'shipment_type', 'truck_ownership')}
+    cols = [*LINES, _SHARED]
+    sec = {t: defaultdict(lambda: defaultdict(lambda: D0)) for t in ('ASSET', 'LIABILITY', 'EQUITY')}
+    earn = defaultdict(lambda: D0)
+    k = {}
+    for a in agg:
+        co = a['account__company_id']
+        k.setdefault(co, X.f(co, dt))
+        line = ships.get(a['shipment_id'], _SHARED) if a['shipment_id'] else _SHARED
+        typ, d, c = a['account__account_type'], a['d'] or D0, a['c'] or D0
+        if typ in sec:
+            v = (d - c) if typ == 'ASSET' else (c - d)
+            if v:
+                sec[typ][a['account__name']][line] += q2(v * k[co])
+        elif typ in ('REVENUE', 'EXPENSE'):
+            earn[line] += q2((c - d) * k[co])
+    if any(earn.values()):
+        sec['EQUITY']['Current period earnings (unclosed)'] = earn
+    rows, tot = [], {}
+    for t, label in (('ASSET', 'Assets'), ('LIABILITY', 'Liabilities'), ('EQUITY', 'Equity')):
+        rows.append([label.upper(), '', *([''] * (len(cols) + 1))])
+        sums = [D0] * len(cols)
+        for name in sorted(sec[t]):
+            v = [sec[t][name].get(c, D0) for c in cols]
+            sums = [x + y for x, y in zip(sums, v)]
+            rows.append(['', name, *v, sum(v, D0)])
+        rows.append([f'Total {label.lower()}', '', *sums, sum(sums, D0)])
+        tot[t] = sums
+    diff = [tot['ASSET'][i] - tot['LIABILITY'][i] - tot['EQUITY'][i] for i in range(len(cols))]
+    rows.append(['Assets less liabilities and equity', '', *diff, sum(diff, D0)])
+    ta, tl, te = (sum(tot[t], D0) for t in ('ASSET', 'LIABILITY', 'EQUITY'))
+    return {'title': _ccy_title(f'Balance Sheet by Business Line, as at {dt}', X),
+            'columns': ['Section', 'Account', *cols, 'Total'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'assets': ta, 'liabilities': tl, 'equity': te, 'balanced': ta == tl + te,
+                        'shared_assets': sum(sec['ASSET'][n].get(_SHARED, D0) for n in sec['ASSET']),
+                        'note': 'Only the Total column has to balance. A business line column holds just the entries posted against its shipments, '
+                                'so cash, bank and equity that belong to no shipment stay in the shared column.'}}
+
+
+def _own_mileage_groups(f, key):
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'n': 0, 'km': D0, 'used': D0, 'issued': D0, 'ltr': D0, 'trucks': set()})
+    for s in _own_trips(f, df, dt):
+        who = key(s)
+        a = g[who]
+        a['n'] += 1; a['km'] += s.distance_km or D0
+        a['used'] += s.fuel_used_litres or D0; a['issued'] += s.fuel_issued_litres or D0
+        a['trucks'].add(s.vehicle_id)
+    return df, dt, g
+
+
+def _mileage_rows(g):
+    rows = []
+    for who, a in sorted(g.items(), key=lambda x: -x[1]['km']):
+        rows.append([who, a['n'], len(a['trucks']), a['km'], q2(a['km'] / a['n']) if a['n'] else D0, a['issued'], a['used'],
+                     q2(a['km'] / a['used']) if a['used'] else ''])
+    return rows
+
+
+def report_mileage_by_driver(f):
+    """Distance and fuel of our own trucks, driver by driver."""
+    df, dt, g = _own_mileage_groups(f, lambda s: s.driver.full_name if s.driver_id else 'No driver recorded')
+    rows = _mileage_rows(g)
+    return {'title': f'Mileage by Driver, {df} to {dt}',
+            'columns': ['Driver', 'Trips', 'Trucks', 'Distance km', 'Average trip km', 'Fuel issued L', 'Fuel used L', 'Actual km per L'], 'rows': rows,
+            'summary': {'drivers': len(rows), 'trips': sum(r[1] for r in rows), 'distance_km': sum((r[3] for r in rows), D0)}}
+
+
+def report_mileage_by_customer(f):
+    """Distance and fuel of our own trucks, customer by customer (each customer is a job)."""
+    df, dt, g = _own_mileage_groups(f, lambda s: s.customer.name if s.customer_id else 'No customer (transfer)')
+    rows = _mileage_rows(g)
+    return {'title': f'Mileage by Customer, {df} to {dt}',
+            'columns': ['Customer', 'Trips', 'Trucks', 'Distance km', 'Average trip km', 'Fuel issued L', 'Fuel used L', 'Actual km per L'], 'rows': rows,
+            'summary': {'customers': len(rows), 'trips': sum(r[1] for r in rows), 'distance_km': sum((r[3] for r in rows), D0)}}
+
+
+def _stamp(x):
+    """A date and time as text in the local time zone, blank when missing."""
+    if not x:
+        return ''
+    from django.utils import timezone
+    return (timezone.localtime(x) if timezone.is_aware(x) else x).strftime('%Y-%m-%d %H:%M')
+
+
+def _days(a, b):
+    """Whole and part days from a to b (datetimes or dates); blank when either is missing or b is before a."""
+    if not a or not b:
+        return ''
+    try:
+        d = (b - a).total_seconds() / 86400
+    except AttributeError:
+        d = (b - a).days
+    return q2(Decimal(str(d))) if d >= 0 else ''
+
+
+def report_trip_time_detail(f):
+    """How long every dispatched trip takes: dispatch to delivery (or to now while still on the road), and against the expected delivery."""
+    from django.utils import timezone
+    df, dt = _period(f)
+    now = timezone.now()
+    rows, spans, late, waiting = [], [], 0, 0
+    for s in _trips(f, df, dt)[:3000]:
+        if not s.dispatched_at:
+            waiting += 1
+            continue
+        delivered = bool(s.actual_delivery)
+        end = s.actual_delivery or now
+        days = _days(s.dispatched_at, end)
+        over = _days(s.expected_delivery, end) if s.expected_delivery else ''
+        over = D0 if over == '' else over
+        if delivered:
+            spans.append(days)
+        if over > 0:
+            late += 1
+        rows.append([s.loading_date or s.created_at.date(), s.reference, s.customer.name if s.customer_id else '',
+                     (s.vehicle.registration_number if s.vehicle_id else s.hired_truck.registration_number if s.hired_truck_id else ''),
+                     s.driver.full_name if s.driver_id else '', _stamp(s.dispatched_at), _stamp(s.actual_delivery),
+                     'Delivered' if delivered else 'On the road', days, over])
+    avg = q2(sum(spans, D0) / len(spans)) if spans else D0
+    return {'title': f'Trip Time Detail, {df} to {dt}',
+            'columns': ['Loading date', 'Shipment', 'Customer', 'Truck', 'Driver', 'Dispatched', 'Delivered', 'Status', 'Days on the road', 'Days after expected'],
+            'rows': rows, 'summary': {'trips': len(rows), 'measured': len(spans), 'average_days': avg, 'late_trips': late, 'not_dispatched': waiting,
+                                      'note': 'Trips still on the road count days up to now. Trips not yet dispatched are left out. Delivery times are only meaningful when deliveries are recorded when the truck arrives.'}}
+
+
+def report_vendor_transactions(f):
+    """Every bill, credit note and payment of each vendor (suppliers and hauliers) with a running balance per vendor."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    ids = f['company_ids']
+    p = _p(f)
+    only_sup, only_tr = p.get('supplier'), p.get('transporter')
+    ev = defaultdict(list)                         # (kind, id, name) -> [(date, order, type, ref, details, bill, paid)]
+
+    def add(kind, v, date, order, typ, ref, desc, bill, paid):
+        ev[(kind, v.id, v.name)].append((date, order, typ, ref, desc, bill, paid))
+    if not only_tr:
+        for i in m.PurchaseInvoice.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID', 'PAID'), invoice_date__lte=dt).select_related('supplier'):
+            if not only_sup or str(i.supplier_id) == str(only_sup):
+                add('Supplier', i.supplier, i.invoice_date, 0, 'Bill', i.reference, i.supplier_invoice_no, X.doc(i, i.total, i.invoice_date), D0)
+        for c in m.SupplierCreditNote.objects.filter(company_id__in=ids, status='POSTED', note_date__lte=dt).select_related('supplier'):
+            if not only_sup or str(c.supplier_id) == str(only_sup):
+                add('Supplier', c.supplier, c.note_date, 1, 'Credit note', c.reference, c.reason, D0, X.doc(c, c.amount + c.tax_amount, c.note_date))
+    if not only_sup:
+        for i in m.TransporterInvoice.objects.filter(company_id__in=ids, status__in=('POSTED', 'PART_PAID', 'PAID'), invoice_date__lte=dt).select_related('transporter'):
+            if not only_tr or str(i.transporter_id) == str(only_tr):
+                add('Haulier', i.transporter, i.invoice_date, 0, 'Bill', i.reference, i.invoice_no, X.doc(i, i.total, i.invoice_date), D0)
+    pay = m.Payment.objects.filter(company_id__in=ids, direction='PAYMENT', status='POSTED', payment_date__lte=dt) \
+        .filter(Q(supplier__isnull=False) | Q(transporter__isnull=False)).select_related('supplier', 'transporter')
+    for y in pay:
+        if y.supplier_id and not only_tr and (not only_sup or str(y.supplier_id) == str(only_sup)):
+            add('Supplier', y.supplier, y.payment_date, 2, 'Payment', y.reference, y.cheque_number and f'Cheque {y.cheque_number}' or y.bank_reference or y.mpesa_reference or y.method.title(),
+                D0, X.doc(y, y.amount, y.payment_date))
+        elif y.transporter_id and not only_sup and (not only_tr or str(y.transporter_id) == str(only_tr)):
+            add('Haulier', y.transporter, y.payment_date, 2, 'Payment', y.reference, y.cheque_number and f'Cheque {y.cheque_number}' or y.bank_reference or y.mpesa_reference or y.method.title(),
+                D0, X.doc(y, y.amount, y.payment_date))
+    rows, billed, paid_tot, owed, n = [], D0, D0, D0, 0
+    for (kind, _id, name), items in sorted(ev.items(), key=lambda x: (x[0][2].lower(), x[0][0])):
+        items.sort(key=lambda e: (e[0], e[1]))
+        opening = sum((e[5] - e[6] for e in items if e[0] < df), D0)
+        inside = [e for e in items if e[0] >= df]
+        if not inside and opening == 0:
+            continue
+        bal = opening
+        if opening:
+            rows.append([name, kind, df, 'Opening balance', '', '', D0, D0, opening])
+        for d, _, typ, ref, desc, bill, pd in inside:
+            bal += bill - pd
+            billed += bill; paid_tot += pd
+            rows.append([name, kind, d, typ, ref, desc, bill, pd, bal])
+            n += 1
+        owed += bal
+    return {'title': _ccy_title(f'Transaction List by Vendor, {df} to {dt}', X),
+            'columns': ['Vendor', 'Kind', 'Date', 'Type', 'Reference', 'Details', 'Bills', 'Payments and credits', 'Balance'], 'rows': rows[:5000],
+            'summary': {'currency': X.ccy, 'vendors': len({r[0] for r in rows}), 'transactions': n, 'billed': billed, 'paid': paid_tot, 'owed': owed}}
+
+
+def report_stock_by_vendor(f):
+    """Loads received from each supplier: what is still in our tanks, what went to customers directly, and what is still on order."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    p = _p(f)
+    qs = m.GoodsReceipt.objects.filter(company_id__in=f['company_ids'], receipt_date__gte=df, receipt_date__lte=dt) \
+        .select_related('purchase_order__supplier', 'line__product', 'layer')
+    if p.get('supplier'):
+        qs = qs.filter(purchase_order__supplier_id=p['supplier'])
+    if f['product']:
+        qs = qs.filter(line__product_id=f['product'])
+    g = defaultdict(lambda: {'rec': D0, 'ret': D0, 'direct': D0, 'stock': D0, 'value': D0, 'val_rec': D0, 'loads': 0})
+    returned = {r['goods_receipt_id']: r['q'] or D0 for r in m.PurchaseReturn.objects.filter(goods_receipt__in=qs).values('goods_receipt_id').annotate(q=Sum('quantity'))}
+    for r in qs:
+        a = g[(r.purchase_order.supplier.name, r.line.product.name, r.purchase_order.supplier_id, r.line.product_id)]
+        a['loads'] += 1
+        a['rec'] += r.quantity
+        a['ret'] += returned.get(r.id, D0)
+        a['val_rec'] += X.fn(r.company_id, r.total_cost, r.receipt_date)
+        if r.layer_id:
+            a['stock'] += r.layer.remaining_qty
+            a['value'] += X.fn(r.company_id, q2(r.layer.remaining_qty * r.layer.unit_cost), r.receipt_date)
+        else:
+            a['direct'] += r.quantity - returned.get(r.id, D0)
+    ordered = defaultdict(lambda: D0)
+    ol = m.PurchaseOrderLine.objects.filter(order__company_id__in=f['company_ids'], order__status__in=('APPROVED', 'PARTIALLY_RECEIVED')).select_related('order', 'product')
+    if p.get('supplier'):
+        ol = ol.filter(order__supplier_id=p['supplier'])
+    if f['product']:
+        ol = ol.filter(product_id=f['product'])
+    for l in ol:
+        ordered[(l.order.supplier.name, l.product.name, l.order.supplier_id, l.product_id)] += max(l.quantity - l.received_quantity, D0)
+    for key in ordered:
+        g[key]
+    rows = []
+    for key, a in sorted(g.items(), key=lambda x: (x[0][0].lower(), x[0][1])):
+        sold = max(a['rec'] - a['ret'] - a['direct'] - a['stock'], D0)
+        rows.append([key[0], key[1], a['loads'], a['rec'], a['ret'], a['direct'], sold, a['stock'], a['value'], ordered.get(key, D0)])
+    if rows:
+        rows.append(['TOTAL', '', sum(r[2] for r in rows), *(sum((r[i] for r in rows), D0) for i in range(3, 10))])
+    return {'title': _ccy_title(f'Inventory Stock Status by Vendor, loads received {df} to {dt}', X),
+            'columns': ['Vendor', 'Product', 'Loads', 'Received L', 'Returned L', 'Direct to customer L', 'Issued or sold L', 'In stock now L', 'Stock value', 'On order L'],
+            'rows': rows,
+            'summary': {'currency': X.ccy, 'vendors': len({r[0] for r in rows if r[0] != 'TOTAL'}), 'received': rows[-1][3] if rows else D0,
+                        'in_stock': rows[-1][7] if rows else D0, 'stock_value': rows[-1][8] if rows else D0, 'on_order': rows[-1][9] if rows else D0,
+                        'note': 'Stock in tanks is counted against the load it came from (first in, first out). Today\'s balance of the loads received in the period.'}}
+
+
+def report_missing_cheques(f):
+    """Gaps in the cheque numbers of each bank account, cheques entered but not posted, and cheque numbers used twice."""
+    X = _Fx(f)
+    df, dt = _period(f)
+    qs = m.Payment.objects.filter(company_id__in=f['company_ids'], direction='PAYMENT', payment_date__lte=dt).exclude(cheque_number='') \
+        .select_related('bank_account', 'customer', 'supplier', 'transporter').order_by('payment_date', 'id')
+    by_acc = defaultdict(list)
+    for y in qs:
+        by_acc[y.bank_account_id].append(y)
+    rows, missing_n, gaps, dup, notposted = [], 0, 0, 0, 0
+    for acc_id, pays in by_acc.items():
+        acc = pays[0].bank_account
+        nums = defaultdict(list)
+        for y in pays:
+            nums[y.cheque_number.strip()].append(y)
+        digits = sorted({int(n) for n in nums if n.isdigit()})
+        first_seen = {int(n): v[0] for n, v in nums.items() if n.isdigit()}
+        for a, b in zip(digits, digits[1:]):
+            if b - a > 1:
+                nxt = first_seen[b]
+                if nxt.payment_date < df:
+                    continue
+                size = b - a - 1
+                missing_n += size; gaps += 1
+                label = str(a + 1) if size == 1 else f'{a + 1} to {b - 1}'
+                rows.append([acc.name, label, 'Missing', nxt.payment_date, '', '', D0,
+                             f'{size} cheque number{"s" if size > 1 else ""} not entered, between {a} ({first_seen[a].payment_date}) and {b} ({nxt.payment_date})'])
+        for num, items in nums.items():
+            live = [y for y in items if y.status != 'REJECTED']
+            if len(live) > 1 and any(df <= y.payment_date <= dt for y in live):
+                dup += 1
+                for y in live:
+                    rows.append([acc.name, num, 'Used twice', y.payment_date, y.reference, y.payee or (y.supplier.name if y.supplier_id else y.transporter.name if y.transporter_id else ''),
+                                 X.doc(y, y.amount, y.payment_date), f'Cheque number {num} appears on {len(live)} payments'])
+            for y in items:
+                if y.status != 'POSTED' and df <= y.payment_date <= dt:
+                    notposted += 1
+                    rows.append([acc.name, num, _nice(y.status), y.payment_date, y.reference,
+                                 y.payee or (y.supplier.name if y.supplier_id else y.transporter.name if y.transporter_id else ''),
+                                 X.doc(y, y.amount, y.payment_date), 'Cheque number used but the payment is not posted'])
+    rows.sort(key=lambda r: (r[0], r[3] or df))
+    no_number = m.Payment.objects.filter(company_id__in=f['company_ids'], direction='PAYMENT', method='BANK', status='POSTED',
+                                         payment_date__gte=df, payment_date__lte=dt, cheque_number='').count()
+    return {'title': _ccy_title(f'Missing Cheques, {df} to {dt}', X),
+            'columns': ['Bank account', 'Cheque number', 'Problem', 'Date', 'Payment', 'Paid to', 'Amount', 'Details'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'missing_numbers': missing_n, 'gaps': gaps, 'used_twice': dup, 'not_posted': notposted,
+                        'accounts_checked': len(by_acc), 'bank_payments_without_number': no_number,
+                        'note': 'Gaps are found in each bank account\'s numeric cheque numbers up to the end date. Bank payments with no cheque number are treated as transfers and are not counted.'}}
+
+
+CUSTOMER_TYPES = ('RETAIL', 'INDUSTRIAL', 'GOVERNMENT', 'DISTRIBUTOR', 'TRANSPORT', 'OTHER')
+_NOT_SET = 'Not set'
+
+
+def _ctype(customer):
+    return customer.customer_type.title() if customer.customer_type else _NOT_SET
+
+
+def report_sales_by_customer_type(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    g = defaultdict(lambda: {'litres': D0, 'sales': D0, 'inv': set(), 'cust': set()})
+    unset = set()
+    for i in _sold(f):
+        t = _ctype(i.customer)
+        if t == _NOT_SET:
+            unset.add(i.customer_id)
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            a = g[t]
+            a['litres'] += l.quantity
+            a['sales'] += X.doc(i, l.line_total, i.invoice_date)
+            a['inv'].add(i.id); a['cust'].add(i.customer_id)
+    total = sum((a['sales'] for a in g.values()), D0)
+    rows = [[k, a['litres'], a['sales'], q2(a['sales'] / a['litres']) if a['litres'] else D0, len(a['inv']), len(a['cust']), _pct(a['sales'], total)]
+            for k, a in sorted(g.items(), key=lambda x: -x[1]['sales'])]
+    return {'title': _ccy_title(f'Sales by Customer Type, {df} to {dt}', X),
+            'columns': ['Customer type', 'Litres', 'Sales (before tax)', 'Average price per L', 'Invoices', 'Customers', 'Share %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'sales': total, 'litres': sum((a['litres'] for a in g.values()), D0), 'types': len([r for r in rows if r[0] != _NOT_SET]),
+                        'customers_without_type': len(unset)}}
+
+
+def report_sales_by_item_and_type(f):
+    """Litres sold of each product to each type of customer."""
+    df, dt = _period(f)
+    types = [t.title() for t in CUSTOMER_TYPES] + [_NOT_SET]
+    g = defaultdict(lambda: defaultdict(lambda: D0))
+    for i in _sold(f):
+        t = _ctype(i.customer)
+        for l in i.lines.all():
+            if f['product'] and str(l.product_id) != str(f['product']):
+                continue
+            g[l.product.name][t] += l.quantity
+    rows = []
+    for prod, a in sorted(g.items(), key=lambda x: -sum(x[1].values())):
+        rows.append([prod, *[a.get(t, D0) for t in types], sum(a.values(), D0)])
+    if rows:
+        rows.append(['TOTAL', *(sum((r[i] for r in rows), D0) for i in range(1, len(types) + 2))])
+    tot = rows[-1] if rows else [''] + [D0] * (len(types) + 1)
+    top = max(range(len(types)), key=lambda i: tot[i + 1]) if rows else 0
+    return {'title': f'Sales by Item and Customer Type, by Volume (litres), {df} to {dt}',
+            'columns': ['Product', *[f'{t} L' for t in types], 'Total L'], 'rows': rows,
+            'summary': {'litres': tot[-1], 'products': max(len(rows) - 1, 0), 'largest_type': types[top] if rows and tot[top + 1] else '',
+                        'largest_type_litres': tot[top + 1] if rows else D0, 'not_set_litres': tot[len(types)] if rows else D0}}
+
+
 # ============================================================================================= registry
 def register(R):
     F, Rr = svc._F, svc._R
@@ -3128,6 +3472,12 @@ def register(R):
         'depreciation-schedule': (report_depreciation_schedule, F), 'depreciation-by-month': (report_depreciation_by_month, F),
         'asset-disposals': (report_asset_disposals, F),
         'leave-summary': (report_leave_summary, F), 'leave-balance': (report_leave_balance, F), 'leave-requests': (report_leave_requests, F),
+        'balance-sheet-by-line': (report_balance_sheet_by_line, F),
+        'mileage-by-driver': (report_mileage_by_driver, Rr), 'mileage-by-customer': (report_mileage_by_customer, Rr),
+        'trip-time-detail': (report_trip_time_detail, Rr),
+        'vendor-transactions': (report_vendor_transactions, AP), 'stock-by-vendor': (report_stock_by_vendor, AP),
+        'missing-cheques': (report_missing_cheques, F),
+        'sales-by-customer-type': (report_sales_by_customer_type, Rr), 'sales-by-item-and-type': (report_sales_by_item_and_type, Rr),
     })
     AR = tuple(dict.fromkeys(tuple(F) + ('SALES_MANAGER',)))
     R.update({
