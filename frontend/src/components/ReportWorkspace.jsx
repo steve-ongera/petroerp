@@ -64,6 +64,15 @@ const INFO = {
   'leave-summary': ['Leave taken', 'Approved leave days per employee by type, and the requests still waiting.'],
   'leave-balance': ['Annual leave balance', 'Annual leave taken, booked ahead and left per employee for the year.'],
   'leave-requests': ['Leave requests', 'Every leave request in the period with its dates, days and status.'],
+  'balance-sheet-by-line': ['Balance sheet by business line', 'Assets, liabilities and equity split by business line through the shipment on each entry. Only the total column has to balance.'],
+  'mileage-by-driver': ['Mileage by driver', 'Distance, fuel and kilometres per litre of our own trucks, driver by driver.'],
+  'mileage-by-customer': ['Mileage by customer', 'Distance and fuel of our own trucks on each customer\'s deliveries.'],
+  'trip-time-detail': ['Trip time detail', 'Every trip: dispatched, delivered, days on the road and days after the expected delivery.'],
+  'vendor-transactions': ['Transaction list by vendor', 'Every bill, credit note and payment of each supplier and haulier, with a running balance per vendor.'],
+  'stock-by-vendor': ['Inventory stock status by vendor', 'For each supplier and product: litres received, returned, sent direct, issued, still in our tanks and still on order.'],
+  'missing-cheques': ['Missing cheques', 'Gaps in each bank account\'s cheque numbers, cheques entered but not posted, and numbers used twice.'],
+  'sales-by-customer-type': ['Sales by customer type', 'Litres, sales and average price for each type of customer (retail, industrial, government and so on).'],
+  'sales-by-item-and-type': ['Sales by item and customer type, by volume', 'Litres of each product sold to each type of customer.'],
   'stock-status': ['Stock status', 'Every tank: litres now, how full it is, its minimum level and its value.'],
   'stock-by-product': ['Stock by product', 'Litres and value held for each product, with the average cost per litre.'],
   'stock-by-depot': ['Stock by depot', 'Litres and value held at each depot.'],
@@ -213,6 +222,15 @@ const META = {
   'leave-summary': { label: 'Employee', measure: 'Total days', kind: 'hbar', kpis: [['employees', 'Employees', 'int'], ['days_taken', 'Days taken', 'int'], ['requests_waiting', 'Requests waiting', 'int']] },
   'leave-balance': { label: 'Employee', measure: 'Days left', kind: 'hbar', kpis: [['employees', 'Employees', 'int'], ['days_taken', 'Days taken', 'int'], ['days_booked_ahead', 'Booked ahead', 'int']] },
   'leave-requests': { label: 'Employee', measure: 'Days', kind: 'hbar', noNotes: true, kpis: [['requests', 'Requests', 'int'], ['approved', 'Approved', 'int'], ['waiting', 'Waiting', 'int'], ['rejected', 'Rejected', 'int']] },
+  'balance-sheet-by-line': { label: 'Account', pick: 3, kind: 'bar', noNotes: true, kpis: [['assets', 'Total assets', 'money'], ['liabilities', 'Total liabilities', 'money'], ['equity', 'Total equity', 'money']] },
+  'mileage-by-driver': { label: 'Driver', measure: 'Distance km', kind: 'hbar', kpis: [['drivers', 'Drivers', 'int'], ['trips', 'Trips', 'int'], ['distance_km', 'Distance km', 'int']] },
+  'mileage-by-customer': { label: 'Customer', measure: 'Distance km', kind: 'hbar', kpis: [['customers', 'Customers', 'int'], ['trips', 'Trips', 'int'], ['distance_km', 'Distance km', 'int']] },
+  'trip-time-detail': { label: 'Shipment', measure: 'Days on the road', kind: 'hbar', noNotes: true, kpis: [['trips', 'Dispatched trips', 'int'], ['measured', 'Delivered', 'int'], ['average_days', 'Average days on the road', 'days'], ['late_trips', 'Late trips', 'int']] },
+  'vendor-transactions': { label: 'Vendor', measure: 'Bills', kind: 'hbar', noNotes: true, noChart: true, kpis: [['billed', 'Billed', 'money'], ['paid', 'Paid and credited', 'money'], ['owed', 'Owed at the end', 'money'], ['vendors', 'Vendors', 'int']] },
+  'stock-by-vendor': { label: 'Vendor', measure: 'Received L', kind: 'hbar', kpis: [['received', 'Litres received', 'int'], ['in_stock', 'Still in stock', 'int'], ['stock_value', 'Stock value', 'money'], ['on_order', 'On order', 'int']] },
+  'missing-cheques': { label: 'Bank account', measure: 'Amount', kind: 'hbar', noNotes: true, noChart: true, kpis: [['missing_numbers', 'Missing numbers', 'int'], ['used_twice', 'Used twice', 'int'], ['not_posted', 'Not posted', 'int'], ['accounts_checked', 'Accounts checked', 'int']] },
+  'sales-by-customer-type': { label: 'Customer type', measure: 'Sales (before tax)', kind: 'donut', kpis: [['sales', 'Sales', 'money'], ['litres', 'Litres sold', 'int'], ['types', 'Types with sales', 'int'], ['customers_without_type', 'Customers with no type', 'int']] },
+  'sales-by-item-and-type': { label: 'Product', pick: 3, kind: 'bar', kpis: [['litres', 'Litres sold', 'int'], ['products', 'Products', 'int'], ['largest_type_litres', 'Largest type (litres)', 'int'], ['not_set_litres', 'Litres with no type', 'int']] },
   'stock-status': { label: 'Tank', measure: 'Litres', kind: 'hbar', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['tanks', 'Tanks', 'int'], ['below_minimum', 'Below minimum', 'int']] },
   'stock-by-product': { label: 'Product', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Products', 'int']] },
   'stock-by-depot': { label: 'Depot', measure: 'Value', kind: 'donut', kpis: [['litres', 'Litres held', 'int'], ['value', 'Stock value', 'money'], ['groups', 'Depots', 'int']] },
@@ -311,6 +329,9 @@ const REPORT_FILTERS = {
   'leave-summary': ['period'],
   'leave-balance': ['asof'],
   'leave-requests': ['period'],
+  'balance-sheet-by-line': ['asof'], 'mileage-by-driver': TRIP_FILTERS, 'mileage-by-customer': TRIP_FILTERS, 'trip-time-detail': TRIP_FILTERS,
+  'vendor-transactions': ['period', 'supplier', 'transporter'], 'stock-by-vendor': ['period', 'supplier', 'product'], 'missing-cheques': ['period'],
+  'sales-by-customer-type': ['period', 'customer', 'product'], 'sales-by-item-and-type': ['period', 'customer', 'product'],
   'stock-status': ['asof', 'product'], 'stock-by-product': ['asof', 'product'], 'stock-by-depot': ['asof', 'product'], 'low-stock': ['asof', 'product'],
   'stock-movement-summary': ['period', 'product'], 'stock-valuation': ['product'], 'inventory-movement': ['period', 'product'], 'tank-reconciliation': ['period'],
   'fuel-variance': ['period', 'product'],
@@ -394,6 +415,9 @@ const REPORT_ICON = {
   'leave-summary': 'bi-calendar-check',
   'leave-balance': 'bi-calendar2-heart',
   'leave-requests': 'bi-calendar-event',
+  'balance-sheet-by-line': 'bi-columns-gap', 'mileage-by-driver': 'bi-person-badge', 'mileage-by-customer': 'bi-people', 'trip-time-detail': 'bi-stopwatch',
+  'vendor-transactions': 'bi-journal-text', 'stock-by-vendor': 'bi-truck', 'missing-cheques': 'bi-exclamation-diamond',
+  'sales-by-customer-type': 'bi-tags', 'sales-by-item-and-type': 'bi-grid-3x3-gap',
   'payroll-item-detail': 'bi-list-check', 'payroll-transactions': 'bi-journal-text', 'deposit-detail': 'bi-box-arrow-in-down', 'payments-detail': 'bi-box-arrow-up',
   'reconciliation-history': 'bi-clock-history', 'income-tax-detail': 'bi-calendar3', 'mileage-summary': 'bi-speedometer2', 'mileage-detail': 'bi-signpost-split',
   'adjusted-trial-balance': 'bi-list-columns-reverse', 'account-listing': 'bi-list-ol', 'journal-listing': 'bi-journal-text', 'audit-trail': 'bi-shield-check',
@@ -1161,7 +1185,7 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
               </div>
 
               {/* ---------------------------------------------------- chart */}
-              {chart && chart.items.length > 0 && active.length > 0 && (
+              {chart && !meta.noChart && chart.items.length > 0 && active.length > 0 && (
                 <section className="page-card rpt-chartcard">
                   <div className="rpt-chartcard__bar">
                     <div>
@@ -1331,16 +1355,12 @@ const CSS = `
 .rpt-grid label { display:flex; flex-direction:column; gap:4px; font-size:.76rem; font-weight:600; opacity:.9; }
 .rpt-grid label .form-control, .rpt-grid label .form-select { font-weight:400; }
 .rpt-filters__actions { display:flex; gap:8px; margin-top:14px; }
-
-/* ---- stat cards: inherit text colour and use the theme border, so light and dark both work ---- */
-.rpt-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:14px; }
-.rpt-kpi { display:flex; flex-direction:column; justify-content:center; gap:6px; min-height:86px; padding:16px 18px; border:1px solid var(--rpt-line); border-radius:12px; background:rgba(127,127,127,.045); transition:border-color .15s, background .15s; }
-.rpt-kpi:hover { border-color:rgba(127,127,127,.5); background:rgba(127,127,127,.075); }
-.rpt-kpi span { font-size:.78rem; font-weight:500; line-height:1.3; letter-spacing:.01em; opacity:.68; }
-.rpt-kpi strong { font-size:1.5rem; font-weight:600; line-height:1.15; letter-spacing:-.01em; font-variant-numeric:tabular-nums; word-break:break-word; }
-.rpt-kpi--good strong { color:#14a085; }
-.rpt-kpi--bad strong { color:#c0392b; }
-
+.rpt-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+.rpt-kpi { border:1px solid var(--rpt-line); border-radius:10px; padding:12px 14px; display:flex; flex-direction:column; gap:4px; background:transparent; border-top:3px solid var(--rpt-brand); min-height:74px; }
+.rpt-kpi span { font-size:.74rem; text-transform:uppercase; letter-spacing:.04em; opacity:.68; }
+.rpt-kpi strong { font-size:1.25rem; line-height:1.2; word-break:break-word; }
+.rpt-kpi--good { border-top-color:#14a085; } .rpt-kpi--good strong { color:#14a085; }
+.rpt-kpi--bad { border-top-color:#c0392b; } .rpt-kpi--bad strong { color:#c0392b; }
 .rpt-chartcard { padding:16px 18px; }
 .rpt-chartcard__bar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
 .rpt-by { margin-left:8px; }
