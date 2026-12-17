@@ -23,8 +23,8 @@
  * supplier, the purchase price and the dispatch location, and sets "Straight from supplier to customer".
  * (Choose "From our tank" to ship from stock instead.)
  *
- * Hired truck: the form also asks for the hire charge (filled in from the transporter's rate for the route when there
- * is one) and the trip costs we pay for the truck (trip fuel, mileage, maintenance and repair, other, and any other
+ * Hired truck: the form also asks for the hire charge (taken from the transport fee already entered on the purchase
+ * order when the supplier loads straight to the customer, otherwise from the transporter's rate for the route) and the trip costs we pay for the truck (trip fuel, mileage, maintenance and repair, other, and any other
  * category). They come off the hire charge, and the form shows what we will pay the haulier. The server makes the
  * transport booking from them, so there is no separate booking step.
  *
@@ -819,10 +819,33 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     setForm((f) => ({ ...f, hired_truck: id, transporter: t ? String(t.transporter) : f.transporter }));
   };
 
-  // The transporter's contracted rate for this route fills the hire charge (until someone types it).
+  // The transport fee already entered on the purchase order is the hire charge of the trip (a straight supplier-to-customer
+  // shipment, our share of the order by litres, the same share the server uses), so it is not typed a second time.
+  const poHire = (() => {
+    if (owned || assignLater || !direct || !purchaseOrder || !(total > 0)) return null;
+    const rows = (purchaseOrder.costs || []).filter((c) => c.category === 'TRANSPORT' && Number(c.amount) > 0);
+    const poLitres = Number(landed?.litres) || 0;
+    if (!rows.length || !(poLitres > 0)) return null;
+    const cur = String(rows[0].currency || purchaseOrder.currency || ccy || '');
+    if (!rows.every((c) => String(c.currency || purchaseOrder.currency || ccy || '') === cur)) return null;   // several currencies: type it
+    const fee = rows.reduce((s, c) => s + Number(c.amount), 0);
+    const share = Math.min(total / poLitres, 1);
+    return { po: purchaseOrder.reference, id: purchaseOrder.id, fee, litres: poLitres, share, currency: cur,
+             charge: String(Math.round(fee * share * 100) / 100) };
+  })();
+  const poHireKey = poHire ? `${poHire.id}|${poHire.charge}|${poHire.currency}` : '';
+  useEffect(() => {
+    if (!poHire || hireTouched.current) return;
+    setForm((f) => (String(f.hire_charge) === poHire.charge && String(f.hire_currency) === poHire.currency ? f
+      : { ...f, hire_charge: poHire.charge, hire_currency: poHire.currency }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [poHireKey]);
+  const hireFromPO = !!poHire && String(form.hire_charge) === poHire.charge && String(hireCcy) === poHire.currency;
+
+  // Without that, the transporter's contracted rate for this route fills the hire charge (until someone types it).
   const rateKey = `${form.transporter}|${form.origin}|${form.destination}|${form.planned_dispatch_date}`;
   useEffect(() => {
-    if (owned || assignLater || !form.transporter || !form.origin || !form.destination || hireTouched.current) return undefined;
+    if (owned || assignLater || poHire || !form.transporter || !form.origin || !form.destination || hireTouched.current) return undefined;
     let alive = true;
     api.transportBookings.suggestRate({
       transporter: form.transporter, origin: form.origin, destination: form.destination, date: form.planned_dispatch_date,
@@ -833,7 +856,7 @@ function NewShipmentModal({ preset, onClose, onDone }) {
     }).catch(() => {});
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rateKey, owned, assignLater]);
+  }, [rateKey, owned, assignLater, !!poHire]);
 
   /* ---------- what is still missing or wrong, in the order of the form ---------- */
   const findProblems = () => {
@@ -1341,6 +1364,21 @@ function NewShipmentModal({ preset, onClose, onDone }) {
                 <Field label="Hire charge (per trip)" required err={fieldErr.hire_charge}>
                   <input type="number" min="0" step="0.01" className="form-control num" value={form.hire_charge}
                          onChange={(e) => { hireTouched.current = true; set('hire_charge')(e); }} />
+                  {hireFromPO && (
+                    <div className="form-text">
+                      From {poHire.po}: transport fee {fmtMoney(poHire.fee, poHire.currency)}
+                      {poHire.share < 1 ? `, your share for ${fmtLitres(total)} of ${fmtLitres(poHire.litres)} L` : ''}.
+                    </div>
+                  )}
+                  {poHire && !hireFromPO && (
+                    <div className="form-text">
+                      The purchase order {poHire.po} has a transport fee of {fmtMoney(poHire.fee, poHire.currency)}.{' '}
+                      <button type="button" className="btn btn-link btn-sm p-0 align-baseline"
+                              onClick={() => { hireTouched.current = false; setForm((f) => ({ ...f, hire_charge: poHire.charge, hire_currency: poHire.currency })); }}>
+                        Use it
+                      </button>
+                    </div>
+                  )}
                 </Field>
               </Col>
               <Col w={2}>

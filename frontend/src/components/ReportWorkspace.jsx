@@ -294,6 +294,9 @@ const META = {
   'unbilled-deliveries': { label: 'Sales order', measure: 'Value to invoice', kind: 'hbar', kpis: [['value', 'Not yet invoiced', 'money'], ['litres', 'Litres', 'int'], ['orders', 'Orders', 'int']] },
 };
 const TRIP_FILTERS = ['period', 'customer', 'product', 'transporter', 'driver', 'vehicle', 'shipment'];
+/** Reports that cannot run until one filter is chosen: [filter, what to choose]. */
+const NEEDS = { 'customer-statement': ['customer', 'a customer'] };
+
 const REPORT_FILTERS = {
   'line-summary': ['period', 'customer', 'product'], 'line-trend': ['period', 'customer', 'product'],
   'line-by-product': ['period', 'customer', 'product'], 'line-by-customer': ['period', 'customer', 'product'], 'line-pl': ['period'],
@@ -819,13 +822,17 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
     return p;
   }, [selected, companyParams]);
 
+  const needs = NEEDS[selected];
+  const missing = needs && !filters[needs[0]] ? needs[1] : '';
+
   const run = useCallback(async () => {
     if (!selected) return;
+    if (missing) { setData(null); setError(''); setLoading(false); return; }
     setLoading(true); setError('');
     try { setData(await api.reports.run(selected, paramsFor(filters))); }
     catch (err) { setData(null); setError(errorMessage(err)); }
     finally { setLoading(false); }
-  }, [selected, filters, paramsFor]);
+  }, [selected, filters, paramsFor, missing]);
 
   useEffect(() => { run(); }, [run, tick]);
   useEffect(() => { writeStore(storeKey, { selected, filters }); }, [storeKey, selected, filters]);
@@ -1150,6 +1157,13 @@ export default function ReportWorkspace({ title, subtitle, icon = 'bi-bar-chart-
               <div className="chip-row">{activeChips.map(([k, v]) => <span key={k} className="filter-chip">{k}: {v}</span>)}</div>
             )}
           </section>
+
+          {missing && (
+            <section className="page-card" style={{ textAlign: 'center', padding: '2.5rem 1rem' }}>
+              <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Choose {missing} to see this report</h3>
+              <p className="text-muted" style={{ margin: '.5rem 0 0' }}>Pick one in the filters above, then press Up to date.</p>
+            </section>
+          )}
 
           {error && (
             <div className="alert alert-danger" role="alert">
