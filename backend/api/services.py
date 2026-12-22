@@ -1056,6 +1056,14 @@ def _refresh_invoice_status(doc):
     out = doc.total - doc.amount_paid - doc.amount_credited
     doc.status = 'PAID' if out <= 0 else ('PART_PAID' if doc.amount_paid > 0 else 'POSTED')
     doc.save(update_fields=['status'])
+    # A hired-truck invoice is paid against the invoice, not against its truck-hire expense line, so keep that
+    # line's status in step: PAID once the haulier invoice is settled, POSTED again if a payment is reversed.
+    exp = getattr(doc, 'expense', None) if isinstance(doc, TransporterInvoice) else None
+    if exp is not None and exp.status in ('POSTED', 'PAID'):
+        new = 'PAID' if out <= 0 else 'POSTED'
+        if exp.status != new:
+            exp.status = new
+            exp.save(update_fields=['status'])
 
 
 # =========================================================== payments, bank, M-Pesa

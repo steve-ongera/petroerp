@@ -2867,7 +2867,15 @@ function ExpensesTab({ expenses, shipment, canEdit }) {
                     <td>{e.category_label || e.category}{e.internal_charge && <div className="text-muted-soft">own truck, no cash</div>}</td>
                     <td className="text-truncate" style={{ maxWidth: 260 }}>{e.description}</td>
                     <td className="cell-num">{fmtMoney(e.total, e.currency)}</td>
-                    <td className="cell-num">{fmtMoney(e.outstanding)}</td>
+                    <td className="cell-num">
+                      {e.status === 'REJECTED' ? (
+                        fmtMoney(0)
+                      ) : /^Truck hire /.test(e.description || '') ? (
+                        <span className="text-muted-soft" title="The hire is owed on the haulier invoice, not on this line. See the Truck booking tab.">on haulier invoice</span>
+                      ) : (
+                        fmtMoney(e.outstanding)
+                      )}
+                    </td>
                     <td><span className={`status-pill ${expensePill(e.status)}`}>{label(e.status)}</span></td>
                   </tr>
                 ))}
