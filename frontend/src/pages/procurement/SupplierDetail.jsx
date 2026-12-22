@@ -4,9 +4,10 @@
  * - Tabs: Overview / Statement / Prices / Performance / Contacts
  *
  * Statement tab: Generate (period) · Send email · Export PDF · Export Excel · Print · Re-send (issued list)
+ * PDF and Print are built by utils/statementPdf.js (same letterhead as the other documents).
  *
  * Endpoints:
- *   /suppliers/:id/statement/?date_from&date_to[&export=pdf|xlsx]
+ *   /suppliers/:id/statement/?date_from&date_to[&export=xlsx]
  *   /suppliers/:id/send-statement/
  *   /suppliers/:id/history/   (issued statements = audit rows with action SEND_STATEMENT)
  *   /suppliers/:id/price-history/, /suppliers/:id/performance/
@@ -21,6 +22,7 @@ import Field from '../../components/Field';
 import TableSkeleton from '../../components/TableSkeleton';
 import { SectionHeader, SectionBody, KV, EmptyState } from '../../components/PageSection';
 import { SupplierModal, supplierStatusPill } from './Suppliers';
+import { buildSupplierStatementPdf } from '../../utils/statementPdf';
 
 const TABS = [
   { key: 'overview', label: 'Overview', icon: 'bi-info-circle' },
@@ -44,44 +46,7 @@ const fmtBal = (n, c = '') => {
   return `${fmtMoney(Math.abs(x), c)} ${x < 0 ? 'Cr' : x > 0 ? 'Dr' : ''}`.trim();
 };
 
-const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-
 const periodLabel = (from, to) => (from || to ? `${from || 'start'} to ${to || 'today'}` : 'All transactions');
-
-/** Opens a clean printable statement in a new window. Returns false if the browser blocked the window. */
-function printStatement(supplier, data, from, to) {
-  const w = window.open('', '_blank', 'width=900,height=700');
-  if (!w) return false;
-  const rows = [
-    ...Object.entries(data.opening || {}).map(([c, b]) =>
-      `<tr><td></td><td colspan="2"><em>Balance brought forward</em></td><td>${esc(c)}</td><td></td><td></td><td class="n">${esc(fmtBal(b))}</td></tr>`),
-    ...(data.rows || []).map((r) =>
-      `<tr><td>${esc(r.date)}</td><td>${esc(r.type)}</td><td>${esc(r.reference)}</td><td>${esc(r.currency)}</td>
-       <td class="n">${esc(fmtMoney(r.debit))}</td><td class="n">${esc(fmtMoney(r.credit))}</td><td class="n">${esc(fmtBal(r.balance))}</td></tr>`),
-  ].join('');
-  const closing = Object.entries(data.closing || {})
-    .map(([c, b]) => `<tr><td colspan="6"><strong>Closing balance (${esc(c)})</strong></td><td class="n"><strong>${esc(fmtBal(b))}</strong></td></tr>`).join('');
-  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Statement ${esc(supplier.code)}</title>
-    <style>
-      body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#111;margin:24px}
-      h1{font-size:18px;margin:0 0 4px} p{margin:2px 0;color:#444}
-      table{width:100%;border-collapse:collapse;margin-top:16px}
-      th{background:#0B1F3A;color:#fff;text-align:left;padding:6px;font-size:11px}
-      td{padding:5px 6px;border-bottom:1px solid #ddd} .n{text-align:right;font-variant-numeric:tabular-nums}
-      th.n{text-align:right}
-    </style></head><body>
-    <h1>Supplier Statement</h1>
-    <p><strong>${esc(supplier.name)}</strong> (${esc(supplier.code)})</p>
-    <p>${esc(supplier.email || '')} ${esc(supplier.phone || '')}</p>
-    <p>Period: ${esc(periodLabel(from, to))}</p>
-    <table><thead><tr><th>Date</th><th>Type</th><th>Reference</th><th>Ccy</th><th class="n">Debit</th><th class="n">Credit</th><th class="n">Balance</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="7">No transactions in this period.</td></tr>'}${closing}</tbody></table>
-    </body></html>`);
-  w.document.close();
-  w.focus();
-  setTimeout(() => w.print(), 250);
-  return true;
-}
 
 export default function SupplierDetail() {
   const { id } = useParams();
@@ -198,6 +163,7 @@ function Overview({ s }) {
 
 /* ------------------------------------------------------------------ statement */
 function StatementTab({ supplier, canSend }) {
+  const { user } = useAuth();
   const { notify } = useApp();
   const id = supplier.id;
   const [from, setFrom] = useState('');
@@ -234,16 +200,41 @@ function StatementTab({ supplier, canSend }) {
     generate(from, to);
   };
 
+  const buildPdf = () => buildSupplierStatementPdf(
+    {
+      supplier,
+      data,
+      from: shown.from,
+      to: shown.to,
+      company: { name: supplier.company_label || 'Dalmar Transporters' },
+    },
+    { generatedBy: user?.full_name || user?.username || user?.email },
+  );
+
   const exportAs = async (fmt) => {
     setBusy(fmt);
-    try { await api.suppliers.exportStatement(id, { date_from: shown.from, date_to: shown.to }, fmt); }
-    catch (e) { notify(errorMessage(e), 'error'); }
+    try {
+      if (fmt === 'pdf') {
+        const { doc } = await buildPdf();
+        doc.save(`Statement-${supplier.code}-${shown.from || 'start'}-to-${shown.to || 'today'}.pdf`);
+      } else {
+        await api.suppliers.exportStatement(id, { date_from: shown.from, date_to: shown.to }, fmt);
+      }
+    } catch (e) { notify(errorMessage(e), 'error'); }
     finally { setBusy(''); }
   };
 
-  const print = () => {
-    if (!data || !printStatement(supplier, data, shown.from, shown.to)) {
-      notify('Allow pop-ups for this site to print the statement.', 'error');
+  const print = async () => {
+    // the window is opened before any await, so the browser does not block it
+    const w = data ? window.open('', '_blank', 'width=900,height=700') : null;
+    if (!w) { notify('Allow pop-ups for this site to print the statement.', 'error'); return; }
+    try {
+      const { doc } = await buildPdf();
+      doc.autoPrint();
+      w.location.href = String(doc.output('bloburl'));
+    } catch {
+      w.close();
+      notify('Could not prepare the statement for printing.', 'error');
     }
   };
 
