@@ -389,17 +389,21 @@ export function useJourney() {
       let extra = {};
       if (shipment) {
         const company = shipment.company;
-        const [bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv, payments] = await Promise.all([
+        // Only this trip's records. (This used to download every invoice and payment of the company after
+        // every save, which kept the database busy and slowed down Approve / Execute.)
+        const [bookings, deliveries, expenses, fin, sheets, sInv, pInv, payments] = await Promise.all([
           api.transportBookings.listAll({ shipment: shipment.id }).catch(() => []),
           api.shipmentDeliveries.listAll({ shipment: shipment.id }).catch(() => []),
           api.expenses.listAll({ shipment: shipment.id }).catch(() => []),
           api.shipments.financials(shipment.id).catch(() => null),
           api.shipments.costSheets(shipment.id).catch(() => []),
-          api.salesInvoices.listAll({ company }).catch(() => []),
-          api.purchaseInvoices.listAll({ company }).catch(() => []),
-          api.transporterInvoices.listAll({ company }).catch(() => []),
-          api.payments.listAll({ company }).catch(() => []),
+          shipment.sales_order ? api.salesInvoices.listAll({ company, sales_order: shipment.sales_order }).catch(() => []) : [],
+          shipment.purchase_order ? api.purchaseInvoices.listAll({ company, purchase_order: shipment.purchase_order }).catch(() => []) : [],
+          // payments only matter while unfinished
+          Promise.all(['DRAFT', 'AWAITING_APPROVAL', 'APPROVED'].map((s) => api.payments.listAll({ company, status: s }).catch(() => [])))
+            .then((parts) => parts.flat()),
         ]);
+        const tInv = (await Promise.all(bookings.map((b) => api.transporterInvoices.listAll({ booking: b.id }).catch(() => [])))).flat();
         extra = { bookings, deliveries, expenses, fin, sheets, sInv, pInv, tInv, payments };
       }
       setData({ po, so, shipment, ...extra });

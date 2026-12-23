@@ -41,6 +41,17 @@ const STATUSES = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED', 'POSTED', 'REVERSED'
 const PAGE_SIZE = 25;
 const OPEN_INVOICE = ['POSTED', 'PART_PAID'];
 const PENDING_PAYMENT = ['DRAFT', 'AWAITING_APPROVAL', 'APPROVED'];
+const TODO_INVOICE = ['DRAFT', 'POSTED', 'PART_PAID'];      // what the "To do" list shows
+const HAULIER_LIVE = ['POSTED', 'PART_PAID', 'PAID'];       // PAID ones still own the hire expense
+
+/**
+ * Ask the server only for the statuses we need, all at once, instead of downloading every record
+ * of a company and filtering in the browser (that was what made the Execute window take a minute).
+ */
+const listBy = (resource, statuses, params = {}) => Promise.all(
+  statuses.map((s) => resource.listAll({ ...params, status: s })),
+).then((parts) => parts.flat());
+const listCreditExpenses = (params = {}) => api.expenses.listAll({ ...params, status: 'POSTED', payment_method: 'CREDIT' });
 // bank account type -> payment method
 const METHOD_FOR = { BANK: 'BANK', CASH: 'CASH', PETTY: 'CASH', MPESA: 'MPESA' };
 
@@ -129,10 +140,14 @@ export default function Payments() {
   const [todoOpen, setTodoOpen] = useState(false);
   const loadTodo = useCallback(async () => {
     const q = companyParams();
-    const get = (resource) => resource.listAll({ ...q }).catch(() => []);
-    const [sInv, pInv, tInv, expenses, payments] = await Promise.all(
-      [api.salesInvoices, api.purchaseInvoices, api.transporterInvoices, api.expenses, api.payments].map(get),
-    );
+    const safe = (p) => p.catch(() => []);
+    const [sInv, pInv, tInv, expenses, payments] = await Promise.all([
+      safe(listBy(api.salesInvoices, TODO_INVOICE, q)),
+      safe(listBy(api.purchaseInvoices, TODO_INVOICE, q)),
+      safe(listBy(api.transporterInvoices, [...TODO_INVOICE, 'PAID'], q)),
+      safe(listCreditExpenses(q)),
+      safe(listBy(api.payments, PENDING_PAYMENT, q)),
+    ]);
     setTodo(buildRemaining({ sInv, pInv, tInv, expenses, payments }));
   }, [companyParams]);
 
@@ -519,7 +534,13 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
       try {
         const q = companyParams();
         const names = Object.keys(DOC_KINDS);
-        const lists = await Promise.all(names.map((k) => api[DOC_KINDS[k].resource].listAll({ ...q })));
+        const fetchers = {
+          sales: () => listBy(api.salesInvoices, OPEN_INVOICE, q),
+          purchase: () => listBy(api.purchaseInvoices, OPEN_INVOICE, q),
+          haulier: () => listBy(api.transporterInvoices, HAULIER_LIVE, q),
+          expense: () => listCreditExpenses(q),
+        };
+        const lists = await Promise.all(names.map((k) => fetchers[k]()));
         const carried = new Set(lists[names.indexOf('haulier')]
           .filter((i) => i.status !== 'CANCELLED' && i.expense).map((i) => String(i.expense)));
         const open = names.flatMap((k, n) => lists[n].filter((r) => isPayable(k, r, carried)).map((r) => toDoc(k, r)));
@@ -549,7 +570,7 @@ function PaymentModal({ row, companyParams, onClose, onSaved }) {
     setPending([]);
     if (!doc) return undefined;
     let alive = true;
-    api.payments.listAll({ company: doc.company, direction: doc.direction })
+    listBy(api.payments, PENDING_PAYMENT, { company: doc.company, direction: doc.direction })
       .then((all) => {
         if (!alive) return;
         const found = all.filter((p) => p.id !== row.id && PENDING_PAYMENT.includes(p.status) && mentions(p.narration, doc.ref));
@@ -994,6 +1015,7 @@ function ShipmentPayPanel({ shipmentId, formId, onState, onDone }) {
 function PostPaymentModal({ payment, onClose, onSaved }) {
   const [allocations, setAllocations] = useState([]);
   const [candidates, setCandidates] = useState([]);
+  const [loadingDocs, setLoadingDocs] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const isAdvanceApply = payment.status === 'POSTED';
@@ -1002,6 +1024,7 @@ function PostPaymentModal({ payment, onClose, onSaved }) {
   const left = Math.round((available - allocated) * 100) / 100;
 
   useEffect(() => {
+    let alive = true;
     const load = async () => {
       try {
         const SOURCES = [
@@ -1009,31 +1032,41 @@ function PostPaymentModal({ payment, onClose, onSaved }) {
           ['purchase_invoice', api.purchaseInvoices, 'supplier', 'PAYMENT'],
           ['transporter_invoice', api.transporterInvoices, 'transporter', 'PAYMENT'],
         ];
-        const list = [];
-        for (const [kind, resource, party, direction] of SOURCES) {
-          if (direction !== payment.direction || !payment[party]) continue;
-          const inv = await resource.listAll({ company: payment.company, [party]: payment[party] });
-          inv.filter((i) => isOpen(i) && i.currency === payment.currency).forEach((i) => list.push({
-            kind, id: i.id, ref: i.reference, extra: i.supplier_invoice_no || i.invoice_no || '', outstanding: i.outstanding,
-          }));
-        }
-        if (payment.direction === 'PAYMENT') {          // credit expenses named in the narration
-          const exps = await api.expenses.listAll({ company: payment.company });
-          exps.filter((x) => x.status === 'POSTED' && x.payment_method === 'CREDIT' && Number(x.outstanding) > 0
-            && x.currency === payment.currency && mentions(payment.narration, x.reference))
-            .forEach((x) => list.push({
+        // every lookup runs at the same time, and each one asks only for this party's open documents
+        const invoiceJobs = SOURCES
+          .filter(([, , party, direction]) => direction === payment.direction && payment[party])
+          .map(async ([kind, resource, party]) => {
+            const inv = await listBy(resource, OPEN_INVOICE, { company: payment.company, [party]: payment[party] });
+            return inv.filter((i) => isOpen(i) && i.currency === payment.currency).map((i) => ({
+              kind, id: i.id, ref: i.reference, extra: i.supplier_invoice_no || i.invoice_no || '', outstanding: i.outstanding,
+            }));
+          });
+        // credit expenses are only those whose reference the narration names, so search for just those
+        const expenseJob = (async () => {
+          if (payment.direction !== 'PAYMENT') return [];
+          const refs = [...new Set(String(payment.narration || '').split(/[^A-Za-z0-9-]+/)
+            .filter((w) => w.length > 5 && w.includes('-') && /\d/.test(w)))].slice(0, 6);
+          const found = await Promise.all(refs.map((r) => listCreditExpenses({ company: payment.company, search: r })));
+          const seen = new Set();
+          return found.flat().filter((x) => !seen.has(x.id) && seen.add(x.id)
+            && Number(x.outstanding) > 0 && x.currency === payment.currency && mentions(payment.narration, x.reference))
+            .map((x) => ({
               kind: 'expense', id: x.id, ref: x.reference, extra: x.receipt_no || x.description || '', outstanding: x.outstanding,
             }));
-        }
+        })();
+        const list = (await Promise.all([...invoiceJobs, expenseJob])).flat();
+        if (!alive) return;
         setCandidates(list);
         // Pre-select the document named in the narration.
         const named = list.find((c) => mentions(payment.narration, c.ref));
         if (named) {
           setAllocations([{ kind: named.kind, id: named.id, ref: named.ref, amount: money2(Math.min(Number(named.outstanding), available)) }]);
         }
-      } catch (err) { setError(errorMessage(err)); }
+      } catch (err) { if (alive) setError(errorMessage(err)); }
+      finally { if (alive) setLoadingDocs(false); }
     };
     load();
+    return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [payment]);
 
@@ -1090,7 +1123,9 @@ function PostPaymentModal({ payment, onClose, onSaved }) {
         </div>
 
         <h6 className="modal-section-title"><i className="bi bi-receipt" aria-hidden="true"></i>Open Invoices</h6>
-        {!candidates.length ? (
+        {loadingDocs ? (
+          <p className="text-muted-soft">Finding the open invoices...</p>
+        ) : !candidates.length ? (
           <p className="text-muted-soft">No open invoices found for this party.</p>
         ) : (
           <div className="table-wrap">
