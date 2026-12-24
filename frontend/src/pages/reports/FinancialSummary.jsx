@@ -5,7 +5,7 @@
  */
 import ReportWorkspace from '../../components/ReportWorkspace';
 
-const REPORTS = ['pl-comparison', 'balance-comparison', 'cash-flow-forecast', 'fx-realized', 'fx-unrealized', 'entity-profitability'];
+const REPORTS = ['pl-ifrs18', 'pl-classification', 'pl-comparison', 'balance-comparison', 'cash-flow-forecast', 'fx-realized', 'fx-unrealized', 'entity-profitability'];
 const LOOKUPS = [];
 
 export default function FinancialSummary() {
