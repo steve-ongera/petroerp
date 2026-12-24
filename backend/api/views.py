@@ -722,7 +722,7 @@ class PurchaseReturnViewSet(make_viewset(m.PurchaseReturn)):
 
 
 @route('purchase-invoices')
-class PurchaseInvoiceViewSet(make_viewset(m.PurchaseInvoice, filters_=('supplier', 'match_status'), date_field='invoice_date')):
+class PurchaseInvoiceViewSet(make_viewset(m.PurchaseInvoice, filters_=('supplier', 'match_status', 'purchase_order'), date_field='invoice_date')):
     @action(detail=True, methods=['post'])
     def match(self, request, pk=None):
         inv = self.get_object()
@@ -941,7 +941,7 @@ class SalesOrderViewSet(make_viewset(m.SalesOrder, filters_=('customer',), date_
 
 
 @route('sales-invoices')
-class SalesInvoiceViewSet(make_viewset(m.SalesInvoice, filters_=('customer',), date_field='invoice_date')):
+class SalesInvoiceViewSet(make_viewset(m.SalesInvoice, filters_=('customer', 'sales_order'), date_field='invoice_date')):
     @action(detail=True, methods=['post'])
     def post(self, request, pk=None):
         d = sz.PostInvoiceIn(data=request.data)

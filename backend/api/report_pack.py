@@ -9,6 +9,7 @@ register(REPORTS) at the bottom of services.py. All money is translated to ONE r
 Extra query parameters are read from f['params']: compare=previous|year, days, supplier, transporter, vehicle, driver,
 category, currency.
 """
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -170,6 +171,123 @@ def report_pl_comparison(f):
             'summary': {'currency': X.ccy, 'revenue': rc, 'previous_revenue': rp, 'gross_profit': rc - cc, 'net_profit': net_c,
                         'previous_net_profit': net_p, 'margin_pct': _pct(net_c, rc), 'previous_margin_pct': _pct(net_p, rp),
                         'period': f'{df} to {dt}', 'previous_period': f'{pdf} to {pdt}'}}
+
+
+# ---------------------------------------------------------------------------- statement of profit or loss (IFRS 18 layout)
+# Each revenue / expense account falls in one section. The account's subtype decides first (tag it COGS, OPEX, INVESTING,
+# FINANCING or INCOME_TAX on the Accounts page); an untagged account is placed by a few name rules; anything else is an
+# operating expense, so no amount can ever drop out and the profit for the year always equals the ledger.
+_PL_TAGS = ('COGS', 'OPEX', 'INVESTING', 'FINANCING', 'INCOME_TAX')
+_PL_RULES = (
+    ('INCOME_TAX', re.compile(r'\b(income|corporate|corporation) tax\b|\btax expense\b', re.I)),
+    ('FINANCING', re.compile(r'interest (expense|paid|on (loan|borrow|overdraft))|loan interest|overdraft interest|finance (cost|charge)', re.I)),
+    ('INVESTING', re.compile(r'interest (income|received)|dividend|investment (income|gain|loss)|rental income', re.I)),
+)
+_PL_REVIEW = re.compile(r'bank|exchange|forex|\bfx\b|interest|loan|tax|penalt|fine', re.I)
+
+
+def _pl_section(a):
+    """-> (section, basis, needs_review). section: REVENUE, COGS, OPEX, INVESTING, FINANCING or INCOME_TAX."""
+    sub = (a.subtype or '').upper()
+    if sub in _PL_TAGS:
+        sec = sub
+        if a.account_type == 'REVENUE' and sec in ('COGS', 'OPEX'):
+            sec = 'REVENUE'
+        return sec, 'Tagged', False
+    for sec, rx in _PL_RULES:
+        if rx.search(a.name or ''):
+            return sec, 'Name rule', False
+    if a.account_type == 'REVENUE':
+        return 'REVENUE', 'Account type', bool(_PL_REVIEW.search(a.name or ''))
+    return 'OPEX', 'Default', bool(_PL_REVIEW.search(a.name or ''))
+
+
+def _ifrs_parts(f, df, dt, X):
+    S = {k: _tally() for k in ('REVENUE', 'COGS', 'OPEX', 'INVESTING', 'FINANCING', 'INCOME_TAX')}
+    for a, (d, c) in svc._account_balances(f['company_ids'], df, dt, ('REVENUE', 'EXPENSE'), True).items():
+        if d == c:
+            continue
+        sec = _pl_section(a)[0]
+        k = X.f(a.company_id, dt)
+        if sec in ('REVENUE', 'INVESTING', 'FINANCING'):
+            S[sec][a.name] += q2((c - d) * k)      # income is plus, expense is minus
+        else:
+            S[sec][a.name] += q2((d - c) * k)      # costs are shown as plain positive amounts
+    return S
+
+
+def _stmt_section(rows, title, cur, prev, total_label):
+    names = sorted(set(cur) | set(prev))
+    if names:
+        rows.append([title, '', '', '', '', ''])
+        for n in names:
+            c, p = cur.get(n, D0), prev.get(n, D0)
+            rows.append(['', n, c, p, c - p, _chg_pct(c, p)])
+    tc, tp = sum(cur.values(), D0), sum(prev.values(), D0)
+    rows.append([total_label, '', tc, tp, tc - tp, _chg_pct(tc, tp)])
+    return tc, tp
+
+
+def _stmt_line(rows, label, c, p):
+    rows.append([label, '', c, p, c - p, _chg_pct(c, p)])
+
+
+def report_pl_ifrs18(f):
+    X = _Fx(f)
+    df, dt = _period(f)
+    pdf, pdt = _prior(f, df, dt)
+    cur, prev = _ifrs_parts(f, df, dt, X), _ifrs_parts(f, pdf, pdt, X)
+    rows = []
+    rc, rp = _stmt_section(rows, 'Revenue', cur['REVENUE'], prev['REVENUE'], 'Total revenue')
+    cc, cp = _stmt_section(rows, 'Cost of sales', cur['COGS'], prev['COGS'], 'Total cost of sales')
+    gc, gp = rc - cc, rp - cp
+    _stmt_line(rows, 'Gross profit', gc, gp)
+    oc, op = _stmt_section(rows, 'Operating expenses', cur['OPEX'], prev['OPEX'], 'Total operating expenses')
+    opc, opp = gc - oc, gp - op
+    _stmt_line(rows, 'Operating profit', opc, opp)
+    ic, ip = _stmt_section(rows, 'Investing income and expenses', cur['INVESTING'], prev['INVESTING'],
+                           'Total investing income and expenses')
+    bc, bp = opc + ic, opp + ip
+    _stmt_line(rows, 'Profit before financing and income taxes', bc, bp)
+    fc, fp = _stmt_section(rows, 'Financing income and expenses', cur['FINANCING'], prev['FINANCING'],
+                           'Total financing income and expenses')
+    tc, tp = _stmt_section(rows, 'Income tax expense', cur['INCOME_TAX'], prev['INCOME_TAX'], 'Total income tax expense')
+    nc, npv = bc + fc - tc, bp + fp - tp
+    _stmt_line(rows, 'Profit for the year', nc, npv)
+    return {'title': _ccy_title('Statement of Profit or Loss', X),
+            'columns': ['Line', 'Account', f'{df} to {dt}', f'{pdf} to {pdt}', 'Change', 'Change %'], 'rows': rows,
+            'summary': {'currency': X.ccy, 'revenue': rc, 'previous_revenue': rp, 'gross_profit': gc, 'operating_profit': opc,
+                        'profit_for_year': nc, 'previous_profit_for_year': npv, 'income_tax': tc,
+                        'margin_pct': _pct(nc, rc), 'period': f'{df} to {dt}', 'previous_period': f'{pdf} to {pdt}'}}
+
+
+_PL_LABEL = {'REVENUE': 'Revenue', 'COGS': 'Cost of sales', 'OPEX': 'Operating expenses', 'INVESTING': 'Investing income and expenses',
+             'FINANCING': 'Financing income and expenses', 'INCOME_TAX': 'Income tax expense'}
+
+
+def report_pl_classification(f):
+    """Which line of the statement each revenue and expense account lands on, so an accountant can check it."""
+    order = list(_PL_LABEL)
+    X = _Fx(f)
+    df, dt = _period(f)
+    bal = {a.id: abs(c - d) * X.f(a.company_id, dt)
+           for a, (d, c) in svc._account_balances(f['company_ids'], df, dt, ('REVENUE', 'EXPENSE'), True).items()}
+    accts = m.Account.objects.filter(company_id__in=f['company_ids'], account_type__in=('REVENUE', 'EXPENSE'), is_active=True) \
+        .select_related('company').order_by('company__code', 'code')
+    items = []
+    for a in accts:
+        sec, basis, review = _pl_section(a)
+        items.append((order.index(sec), a.company.code, a.code, a.name, a.account_type.title(), _PL_LABEL[sec], basis, review,
+                      q2(bal.get(a.id, D0))))
+    items.sort(key=lambda x: (x[0], x[1], x[2]))
+    rows = [[i[5], i[1], i[2], i[3], i[4], i[6], i[8], 'Please check' if i[7] else ''] for i in items]
+    review = sum(1 for i in items if i[7])
+    return {'title': 'Profit and Loss: Where Each Account Is Placed',
+            'columns': ['Statement line', 'Entity', 'Code', 'Account', 'Type', 'How it was placed', 'Amount in the period', 'Check'],
+            'rows': rows,
+            'summary': {'accounts': len(rows), 'tagged': sum(1 for i in items if i[6] == 'Tagged'),
+                        'by_name': sum(1 for i in items if i[6] == 'Name rule'),
+                        'by_default': sum(1 for i in items if i[6] in ('Default', 'Account type')), 'to_check': review}}
 
 
 def _bs_parts(f, on, X):
@@ -3418,6 +3536,7 @@ def register(R):
     F, Rr = svc._F, svc._R
     AP = tuple(dict.fromkeys(tuple(F) + ('PROCUREMENT_MANAGER',)))
     R.update({
+        'pl-ifrs18': (report_pl_ifrs18, F), 'pl-classification': (report_pl_classification, F),
         'pl-comparison': (report_pl_comparison, F), 'balance-comparison': (report_balance_comparison, F),
         'cash-flow-forecast': (report_cash_flow_forecast, F), 'fx-realized': (report_fx_realized, F),
         'fx-unrealized': (report_fx_unrealized, F),
