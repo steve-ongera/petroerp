@@ -99,6 +99,8 @@ const INFO = {
   'income-tax': ['Income tax estimate', 'An estimate of income tax from the profit and loss. Check rates and allowances with your tax adviser.'],
   'income-tax-detail': ['Income tax estimate by month', 'The income tax estimate month by month, with the set-off of loss months.'],
   'vat-summary': ['VAT summary', 'VAT charged on sales against VAT paid on purchases, per entity.'],
+  'pl-ifrs18': ['Statement of profit or loss', 'Revenue down to profit for the year in the IFRS 18 order: operating profit, investing, financing and income tax, against the period before.'],
+  'pl-classification': ['Where each account is placed', 'Every revenue and expense account with the statement line it lands on and why, so an accountant can check or correct it.'],
   'pl-comparison': ['Profit and loss comparison', 'This period against the one before it, line by line, with the change in USD and in %.'],
   'balance-comparison': ['Balance sheet comparison', 'What we own, owe and are worth now, against the earlier date.'],
   'cash-flow-forecast': ['Cash flow forecast', 'Week by week: cash we expect to collect and pay, from open invoices and bills.'],
@@ -257,6 +259,8 @@ const META = {
   'income-tax': { label: 'Line', measure: 'Amount', kind: 'bar', noNotes: true, kpis: [['profit_before_tax', 'Profit before tax', 'money'], ['estimated_tax', 'Estimated tax', 'money'], ['profit_after_tax', 'Profit after tax', 'money'], ['effective_pct', 'Effective rate', 'pct']] },
   'income-tax-detail': { label: 'Month', measure: 'Profit before tax', kind: 'line', noNotes: true, kpis: [['profit_before_tax', 'Profit before tax', 'money'], ['estimated_tax', 'Estimated tax', 'money'], ['profit_after_tax', 'Profit after tax', 'money']] },
   'vat-summary': { label: 'Entity', pick: 2, kind: 'bar', kpis: [['output', 'VAT charged', 'money'], ['input', 'VAT paid', 'money'], ['net', 'Net VAT', 'money']] },
+  'pl-ifrs18': { label: 'Account', pick: 2, kind: 'bar', kpis: [['revenue', 'Revenue', 'money'], ['gross_profit', 'Gross profit', 'money'], ['operating_profit', 'Operating profit', 'money'], ['profit_for_year', 'Profit for the year', 'money'], ['margin_pct', 'Net margin', 'pct']] },
+  'pl-classification': { label: 'Account', measure: 'Amount in the period', kind: 'hbar', noNotes: true, noChart: true, kpis: [['accounts', 'Accounts', 'int'], ['tagged', 'Tagged by you', 'int'], ['by_name', 'Placed by name', 'int'], ['by_default', 'Left in operating', 'int'], ['to_check', 'To check', 'int']] },
   'pl-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['revenue', 'Revenue', 'money'], ['gross_profit', 'Gross profit', 'money'], ['net_profit', 'Net profit', 'money'], ['margin_pct', 'Net margin', 'pct']] },
   'balance-comparison': { label: 'Account', pick: 2, kind: 'bar', kpis: [['assets', 'Assets', 'money'], ['liabilities', 'Liabilities', 'money'], ['equity', 'Equity', 'money']] },
   'cash-flow-forecast': { label: 'Period', measure: 'Closing cash', pick: 2, kind: 'bar', kpis: [['opening_cash', 'Cash now', 'money'], ['expected_collections', 'To collect', 'money'], ['expected_payments', 'To pay', 'money'], ['projected_cash', 'Projected cash', 'money'], ['lowest_cash', 'Lowest point', 'money']] },
@@ -345,7 +349,7 @@ const REPORT_FILTERS = {
   'adjusted-trial-balance': ['asof'], 'account-listing': ['asof'], 'journal-listing': ['period'],
   'audit-trail': ['period', 'model', 'action'], 'fixed-asset-listing': ['asof'], 'income-tax': ['period', 'taxrate'], 'vat-summary': ['period'],
   'trial-balance': ['period'], 'bank-reconciliation': ['asof'], vat: ['period'],
-  'pl-comparison': ['period', 'compare'], 'balance-comparison': ['period', 'compare'], 'cash-flow-forecast': ['days'],
+  'pl-ifrs18': ['period', 'compare'], 'pl-classification': ['period'], 'pl-comparison': ['period', 'compare'], 'balance-comparison': ['period', 'compare'], 'cash-flow-forecast': ['days'],
   'fx-realized': ['period'], 'fx-unrealized': ['asof'], 'entity-profitability': ['period', 'country'],
   'vendor-balances': ['asof', 'supplier', 'transporter'], 'unpaid-bills': ['asof', 'supplier', 'transporter'],
   'ap-aging-detail': ['asof', 'supplier', 'transporter'],
@@ -425,7 +429,7 @@ const REPORT_ICON = {
   'reconciliation-history': 'bi-clock-history', 'income-tax-detail': 'bi-calendar3', 'mileage-summary': 'bi-speedometer2', 'mileage-detail': 'bi-signpost-split',
   'adjusted-trial-balance': 'bi-list-columns-reverse', 'account-listing': 'bi-list-ol', 'journal-listing': 'bi-journal-text', 'audit-trail': 'bi-shield-check',
   'fixed-asset-listing': 'bi-building-gear', 'income-tax': 'bi-percent', 'vat-summary': 'bi-receipt',
-  'pl-comparison': 'bi-graph-up-arrow', 'balance-comparison': 'bi-bank', 'cash-flow-forecast': 'bi-cash-coin', 'fx-realized': 'bi-currency-exchange',
+  'pl-ifrs18': 'bi-file-earmark-bar-graph', 'pl-classification': 'bi-tags', 'pl-comparison': 'bi-graph-up-arrow', 'balance-comparison': 'bi-bank', 'cash-flow-forecast': 'bi-cash-coin', 'fx-realized': 'bi-currency-exchange',
   'fx-unrealized': 'bi-arrow-left-right', 'entity-profitability': 'bi-buildings', 'vendor-balances': 'bi-people', 'unpaid-bills': 'bi-receipt',
   'ap-aging-detail': 'bi-hourglass-split', 'purchases-by-vendor': 'bi-shop', 'purchases-by-product': 'bi-fuel-pump', 'open-purchase-orders': 'bi-box-seam',
   'po-vs-actual': 'bi-arrows-collapse-vertical', 'haulier-performance': 'bi-truck', 'haulier-trips': 'bi-signpost-split', 'trip-performance': 'bi-speedometer2',
@@ -449,7 +453,7 @@ const RATE_RE = /%|pct|margin|per l|\/l|rate|price|density/i;
 const PCT_RE = /%|pct/i;
 const PRECISE_RE = /per l|\/l|price|rate|density/i;
 // Subtotals are matched by name, so a customer called "Total Energies" stays a normal row.
-const TOTAL_RE = /^(gross|net)\s+(profit|loss|income|cash|assets|change|increase|decrease|movement)|^total\s+(revenue|income|expenses?|assets?|liabilit|equity|cost|sales|purchases|current|non-?current|operating|other|debit|credit|receivable|payable|cash|capital|profit|loss)/i;
+const TOTAL_RE = /^(gross|net)\s+(profit|loss|income|cash|assets|change|increase|decrease|movement)|^operating\s+profit|^profit\s+(before|after|for)\s|^total\s+(investing|financing|income\s+tax|revenue|income|expenses?|assets?|liabilit|equity|cost|sales|purchases|current|non-?current|operating|other|debit|credit|receivable|payable|cash|capital|profit|loss)/i;
 const TOTAL_EXACT = /^(grand\s+)?totals?$/i;
 /** Best column to chart first, in order of how useful it usually is. */
 const MAIN_ORDER = [/contribution/i, /profit/i, /revenue|sales/i, /amount|balance|outstanding|^total/i, /value|debit|litres/i, /cost/i];
